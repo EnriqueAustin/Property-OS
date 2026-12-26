@@ -1,4 +1,5 @@
 import {
+  HttpException,
   BadRequestException,
   Injectable,
   Logger,
@@ -42,6 +43,8 @@ function mapOtaToSource(otaName?: string): string {
   if (n.includes('expedia')) return 'expedia';
   return 'manual';
 }
+
+type RevisionOutcome = 'imported' | 'cancelled' | 'skipped' | 'conflict' | 'failed';
 
 @Injectable()
 export class ChannexService {
@@ -399,11 +402,17 @@ export class ChannexService {
       const feed = await this.client.getBookingRevisionsFeed(channel.channex_property_id);
       let imported = 0;
       let conflicts = 0;
+      let failed = 0;
 
       for (const resource of feed.data || []) {
         const outcome = await this.processRevision(channel, resource);
         if (outcome === 'imported' || outcome === 'cancelled') imported++;
         if (outcome === 'conflict') conflicts++;
+
+        if (outcome === 'failed') {
+          failed++;
+          continue; // unacknowledged, so Channex offers it again on the next poll
+        }
 
         // Acknowledge so Channex drops it from the feed (best-effort).
         const revId = resource.attributes.revision_id || resource.id;
@@ -416,6 +425,10 @@ export class ChannexService {
 
       log.bookings_imported = imported;
       log.conflicts_found = conflicts;
+      if (failed) {
+        log.status = SyncStatus.FAILED;
+        log.error_message = `${failed} booking update(s) could not be saved and will be tried again`;
+      }
       channel.last_sync_at = new Date();
       await this.channelsRepo.save(channel);
     } catch (err: any) {
@@ -458,7 +471,7 @@ export class ChannexService {
   async processRevision(
     channel: Channel,
     resource: ChannexResource<ChannexRevisionAttributes>,
-  ): Promise<'imported' | 'cancelled' | 'skipped' | 'conflict'> {
+  ): Promise<RevisionOutcome> {
     const attrs = resource.attributes;
     const revisionId = attrs.revision_id || resource.id;
 
@@ -504,7 +517,7 @@ export class ChannexService {
       this.logger.error(
         `Failed to process Channex revision ${revisionId}: ${err.message}`,
       );
-      return 'conflict';
+      return 'failed';
     }
   }
 
@@ -579,7 +592,8 @@ export class ChannexService {
       ledger.booking_id = booking?.id;
       return 'imported';
     } catch (err: any) {
-      // The SERIALIZABLE/GiST path rejects double-bookings; treat as a conflict.
+      // Only a refusal by the booking rules is a conflict; anything else may work next time.
+      if (!(err instanceof HttpException)) throw err;
       this.logger.warn(
         `Channex booking create rejected (reservation ${attrs.unique_id}): ${err.message}`,
       );

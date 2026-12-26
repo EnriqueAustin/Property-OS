@@ -6,6 +6,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { runSerializable } from '../../common/serializable';
 import { PricingService } from '../pricing/pricing.service';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -466,7 +467,7 @@ export class ChannelsService {
     if (picked === 'conflict') return 'conflict';
     const { mapping, room: availableRoom } = picked;
 
-    const created = await this.dataSource.transaction('SERIALIZABLE', async (manager) => {
+    const created = await runSerializable(this.dataSource, async (manager) => {
       const guest = await this.findOrCreateChannelGuest(
         manager,
         channel,

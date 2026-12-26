@@ -181,14 +181,14 @@ describe('FrontdeskService', () => {
     });
 
     it('uses the property timezone for the date (SAST is ahead of UTC)', async () => {
-      jest.useFakeTimers().setSystemTime(new Date('2026-10-14T23:30:00Z')); // 01:30 on the 15th in Johannesburg
+      jest.useFakeTimers({ doNotFake: ['setTimeout'] }).setSystemTime(new Date('2026-10-14T23:30:00Z')); // 01:30 on the 15th in Johannesburg
       bookingsRepo.find.mockResolvedValue([]);
       const result = await service.getTodayBoard('prop-1');
       expect(result.date).toBe('2026-10-15');
     });
 
     it('flags overdue departures (still checked in after check-out date)', async () => {
-      jest.useFakeTimers().setSystemTime(new Date('2026-06-05T08:00:00Z'));
+      jest.useFakeTimers({ doNotFake: ['setTimeout'] }).setSystemTime(new Date('2026-06-05T08:00:00Z'));
       const overdue = mockBooking({ id: 'b-over', status: BookingStatus.CHECKED_IN, check_out: '2026-06-03' });
       bookingsRepo.find.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([overdue]);
 
@@ -439,7 +439,7 @@ describe('FrontdeskService', () => {
 
   describe('moveBooking', () => {
     beforeEach(() => {
-      jest.useFakeTimers().setSystemTime(new Date('2026-05-20T08:00:00Z'));
+      jest.useFakeTimers({ doNotFake: ['setTimeout'] }).setSystemTime(new Date('2026-05-20T08:00:00Z'));
       fakeManager.findOne.mockResolvedValue(mockBooking({ check_in: '2026-06-01', check_out: '2026-06-03' }));
       targetRoom = {
         id: 'room-2',
@@ -553,8 +553,15 @@ describe('FrontdeskService', () => {
       );
     });
 
-    it('maps serialization failures to 409', async () => {
+    it('tries again after one serialization failure', async () => {
       fakeManager.update.mockRejectedValueOnce({ code: '40001' });
+      await expect(
+        service.moveBooking('prop-1', 'booking-1', { roomId: 'room-2' }, OWNER),
+      ).resolves.toMatchObject({ bookingId: 'booking-1' });
+    });
+
+    it('answers 409 when the serialization failures continue', async () => {
+      for (let i = 0; i < 6; i++) mockDataSource.transaction.mockRejectedValueOnce({ code: '40001' });
       await expect(service.moveBooking('prop-1', 'booking-1', { roomId: 'room-2' }, OWNER)).rejects.toThrow(
         ConflictException,
       );

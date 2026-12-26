@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import { ChannexService } from './channex.service';
 import {
   ChannexRevision,
@@ -176,5 +177,31 @@ describe('ChannexService — revision idempotency', () => {
     expect(revisionStore.get('rev-9')?.processing_status).toBe(
       ChannexRevisionProcessing.FAILED,
     );
+  });
+
+  describe('acknowledging the feed', () => {
+    const poll = async (error: Error) => {
+      const client = {
+        getBookingRevisionsFeed: jest.fn().mockResolvedValue({ data: [newRevision('rev-1')] }),
+        ackBookingRevision: jest.fn(),
+      };
+      const saves = { create: (x: any) => x, save: jest.fn(async (x: any) => x) };
+      Object.assign(service as any, { client, syncLogsRepo: saves, channelsRepo: saves });
+      jest.spyOn(service as any, 'getChannexChannel').mockResolvedValue(channel);
+      bookingsService.createBooking.mockRejectedValue(error);
+      return { log: await service.pollRevisions('ch-1', 'prop-1'), client };
+    };
+
+    it('keeps a booking on offer when saving it failed', async () => {
+      const { log, client } = await poll(new Error('connection lost'));
+      expect(client.ackBookingRevision).not.toHaveBeenCalled();
+      expect(log.status).toBe('failed');
+    });
+
+    it('acknowledges a booking the rules refuse, as a conflict', async () => {
+      const { log, client } = await poll(new ConflictException('taken'));
+      expect(client.ackBookingRevision).toHaveBeenCalledWith('rev-1');
+      expect(log.conflicts_found).toBe(1);
+    });
   });
 });

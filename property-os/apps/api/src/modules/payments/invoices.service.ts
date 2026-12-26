@@ -196,10 +196,10 @@ export class InvoicesService {
     // collide. The counter row lock still serialises concurrent allocations.
     const rows = await manager.query(
       `INSERT INTO invoice_sequences (property_id, year, kind, last_value)
-       VALUES ($1, $2, $3, 1 + COALESCE((
+       VALUES ($1, $2::int, $3::varchar, 1 + COALESCE((
          SELECT MAX(substring(invoice_number from '^[A-Z]+-[0-9]{4}-([0-9]+)$')::int)
          FROM invoices
-         WHERE property_id = $1 AND invoice_number LIKE $3 || '-' || $2::text || '-%'
+         WHERE property_id = $1 AND invoice_number LIKE $3::varchar || '-' || $2::int::text || '-%'
        ), 0))
        ON CONFLICT (property_id, year, kind)
        DO UPDATE SET last_value = GREATEST(invoice_sequences.last_value + 1, EXCLUDED.last_value)

@@ -8,6 +8,7 @@ import {
   Optional,
   forwardRef,
 } from '@nestjs/common';
+import { runSerializable } from '../../common/serializable';
 import { AuditService } from '../audit/audit.service';
 import { FolioItem, FolioCategory } from '../frontdesk/entities/folio-item.entity';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -176,7 +177,7 @@ export class BookingsService {
     const nightDates = this.dateRange(dto.checkIn, dto.checkOut);
 
     const overrideAudit: Array<{ bookingId: string; referenceNumber: string; calculated: number; total: number }> = [];
-    const created = await this.dataSource.transaction('SERIALIZABLE', async (manager) => {
+    const created = await runSerializable(this.dataSource, async (manager) => {
       overrideAudit.length = 0; // transaction callback may be retried
       await opts.beforeCreate?.(manager);
       const guest = await this.findOrCreateGuest(manager, dto.propertyId, dto.guest, { isPublic });
@@ -1061,7 +1062,7 @@ export class BookingsService {
         }
       }
 
-      const result = await this.dataSource.transaction('SERIALIZABLE', async (manager) => {
+      const result = await runSerializable(this.dataSource, async (manager) => {
         // Release old availability
         await manager.query(
           `UPDATE room_availability
@@ -1717,6 +1718,9 @@ export class BookingsService {
       },
       property: {
         name: booking.property?.name,
+        slug: booking.property?.slug,
+        coverImage: booking.property?.cover_image_url ?? null,
+        logoUrl: booking.property?.logo_url ?? null,
         address: booking.property?.address_line1,
         city: booking.property?.city,
         phone: booking.property?.phone,

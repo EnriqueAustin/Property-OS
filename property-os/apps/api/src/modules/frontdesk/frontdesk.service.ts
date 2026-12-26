@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { runSerializable } from '../../common/serializable';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, EntityManager, Repository } from 'typeorm';
@@ -435,7 +436,7 @@ export class FrontdeskService {
   async moveBooking(propertyId: string, bookingId: string, dto: MoveBookingDto, actor: FrontdeskActor = {}) {
     const today = await this.propertyToday(propertyId);
 
-    const result = await this.dataSource.transaction('SERIALIZABLE', async (manager) => {
+    const result = await runSerializable(this.dataSource, async (manager) => {
       const booking = await manager.findOne(Booking, {
         where: { id: bookingId, property_id: propertyId },
       });

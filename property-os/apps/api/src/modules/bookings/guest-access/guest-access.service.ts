@@ -175,6 +175,20 @@ export class GuestAccessService {
     return this.issueSession(booking, booking.guest?.email ?? row.email);
   }
 
+  /**
+   * A session for someone who has just booked, or null when the property already
+   * knew this guest: a session opens stored details, so they use the emailed link.
+   * A new guest row is written in the booking's own transaction, so both share now().
+   */
+  async issueFirstSession(bookingId: string) {
+    const booking = await this.bookingsRepo
+      .createQueryBuilder('b')
+      .innerJoinAndSelect('b.guest', 'g')
+      .where('b.id = :bookingId AND g.created_at = b.created_at', { bookingId })
+      .getOne();
+    return booking?.guest.email ? this.issueSession(booking, booking.guest.email) : null;
+  }
+
   /** Mints a guest session. Callers must already have proof the caller is this booking's guest. */
   async issueSession(
     booking: Pick<Booking, 'id' | 'property_id' | 'reference_number'>,

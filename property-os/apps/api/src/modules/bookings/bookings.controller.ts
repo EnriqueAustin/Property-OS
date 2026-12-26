@@ -11,6 +11,7 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { GuestAccessService } from './guest-access/guest-access.service';
 import { Throttle } from '@nestjs/throttler';
 import { BookingsService } from './bookings.service';
 import { AbandonedBookingService } from './abandoned-booking.service';
@@ -47,6 +48,7 @@ export class BookingsController {
   constructor(
     private readonly bookings: BookingsService,
     private readonly abandonedBookings: AbandonedBookingService,
+    private readonly guestAccess: GuestAccessService,
   ) {}
 
   // --- Admin endpoints (auth required) ------------------------------------
@@ -190,8 +192,10 @@ export class BookingsController {
   @Public()
   @Throttle({ default: { ttl: 60000, limit: 30 } })
   @Post('public/bookings')
-  publicBooking(@Body() dto: PublicBookingDto) {
-    return masked(this.bookings.createPublicBooking(dto));
+  async publicBooking(@Body() dto: PublicBookingDto) {
+    const result = await masked(this.bookings.createPublicBooking(dto));
+    const bookingId = result.bookings?.[0]?.id ?? result.id;
+    return { ...result, guestSession: await this.guestAccess.issueFirstSession(bookingId) };
   }
 
   // Full booking details require a redeemed magic-link guest session (audit S4).
