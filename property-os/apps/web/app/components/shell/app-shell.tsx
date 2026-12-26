@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
@@ -77,6 +77,13 @@ export function AppShell({ children }: { children: ReactNode }) {
   const rest = places.slice(PHONE_TABS);
   const inRest = !!current && rest.includes(current);
 
+  const activeTab = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    const li = activeTab.current;
+    const strip = li?.closest('nav');
+    if (li && strip) strip.scrollLeft = li.offsetLeft - (strip.clientWidth - li.offsetWidth) / 2;
+  }, [page?.href, current?.pages?.length]);
+
   return (
     <div className="min-h-dvh bg-bg">
       <a href="#content" className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-md focus:bg-surface focus:px-4 focus:py-3">
@@ -117,12 +124,12 @@ export function AppShell({ children }: { children: ReactNode }) {
       <main id="content" className="px-4 pb-24 pt-5 md:px-8 md:pt-7 lg:ml-56 lg:pb-10">
         <div className="mx-auto max-w-7xl">
           {current?.pages && current.pages.length > 1 && (
-            <nav aria-label={current.label} className="-mx-4 mb-6 overflow-x-auto border-b border-border px-4 [scrollbar-width:none] md:mx-0 md:px-0 print:hidden">
+            <nav aria-label={current.label} className="relative -mx-4 mb-6 overflow-x-auto border-b border-border px-4 [scrollbar-width:none] md:mx-0 md:px-0 print:hidden">
               <ul className="flex gap-1">
                 {current.pages.map((t) => {
                   const active = t.href === page?.href;
                   return (
-                    <li key={t.href}>
+                    <li key={t.href} ref={active ? activeTab : undefined}>
                       <Link
                         href={t.href}
                         aria-current={active ? 'page' : undefined}
