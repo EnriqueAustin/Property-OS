@@ -101,6 +101,7 @@ export class AuthController {
 
   @Public()
   @Post('refresh')
+  @Throttle({ default: { ttl: 60000, limit: 60 } })
   async refresh(
     @Body() dto: RefreshTokenDto,
     @Req() req: ExpressRequest,
@@ -299,11 +300,14 @@ export class AuthController {
   }
 
   @Get('profile')
+  @Throttle({ default: { ttl: 60000, limit: 120 } })
   getProfile(@Request() req) {
     return req.user;
   }
 
+  // Read on every page load, by all staff behind the property's one IP.
   @Get('me')
+  @Throttle({ default: { ttl: 60000, limit: 120 } })
   async getMe(@Request() req) {
     return this.authService.getUser(req.user.sub ?? req.user.userId);
   }

@@ -8,9 +8,24 @@ const CSRF_VALUE = 'propertyos';
 // The real tokens live in httpOnly cookies the browser attaches automatically.
 const AUTHED_FLAG = 'pos_authed';
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+const SESSION_EXPIRED = 'Your session has ended. Please sign in again.';
+const UNREACHABLE = "We can't reach the server. Check your connection and try again.";
+
+type RefreshResult = 'ok' | 'expired' | 'unavailable';
+
 class ApiClient {
   private authed = false;
-  private refreshPromise: Promise<void> | null = null;
+  private refreshPromise: Promise<RefreshResult> | null = null;
 
   constructor() {
     this.migrateLegacyStorage();
@@ -73,18 +88,19 @@ class ApiClient {
     this.setToken(null);
   }
 
-  private async tryRefresh(): Promise<boolean> {
+  private async tryRefresh(): Promise<RefreshResult> {
     try {
       const res = await fetch(`${API_URL}/auth/refresh`, {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json', [CSRF_HEADER]: CSRF_VALUE },
       });
-      if (!res.ok) return false;
+      if (res.status === 401 || res.status === 403) return 'expired';
+      if (!res.ok) return 'unavailable';
       this.setToken('cookie');
-      return true;
+      return 'ok';
     } catch {
-      return false;
+      return 'unavailable';
     }
   }
 
@@ -103,27 +119,28 @@ class ApiClient {
       ...((options.headers as Record<string, string>) || {}),
     };
 
-    const doFetch = () => fetch(`${API_URL}${path}`, { ...options, credentials: 'include', headers });
+    const doFetch = async () => {
+      try {
+        return await fetch(`${API_URL}${path}`, { ...options, credentials: 'include', headers });
+      } catch {
+        throw new ApiError(UNREACHABLE, 0);
+      }
+    };
 
     let res = await doFetch();
 
     if (res.status === 401) {
       if (!this.refreshPromise) {
-        this.refreshPromise = this.tryRefresh().then((ok) => {
+        this.refreshPromise = this.tryRefresh().finally(() => {
           this.refreshPromise = null;
-          if (!ok) throw new Error('refresh_failed');
         });
       }
-      try {
-        await this.refreshPromise;
-        res = await doFetch();
-      } catch {
-        this.handleExpired();
-        throw new Error('Session expired — please sign in again');
-      }
+      const refreshed = await this.refreshPromise;
+      if (refreshed === 'unavailable') throw new ApiError(UNREACHABLE, 0);
+      if (refreshed === 'ok') res = await doFetch();
       if (res.status === 401) {
         this.handleExpired();
-        throw new Error('Session expired — please sign in again');
+        throw new ApiError(SESSION_EXPIRED, 401);
       }
     }
 
@@ -131,7 +148,7 @@ class ApiClient {
       const body = await res.json().catch(() => ({}));
       const details = body.error?.details;
       const msg = details && Array.isArray(details) ? details.join(', ') : (body.error?.message || body.message || `Request failed: ${res.status}`);
-      throw new Error(msg);
+      throw new ApiError(msg, res.status);
     }
 
     if (res.status === 204) return undefined as T;

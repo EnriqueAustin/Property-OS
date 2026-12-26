@@ -1,7 +1,7 @@
 'use client';
 
 import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
-import { api } from './api';
+import { api, ApiError } from './api';
 
 interface User {
   id: string;
@@ -47,6 +47,8 @@ interface AuthContextType {
   role: string | null;
   permissions: string[];
   permissionsLoading: boolean;
+  /** Set when the account couldn't be loaded for a reason other than being signed out. */
+  loadError: string | null;
   can: (permission: string) => boolean;
 }
 
@@ -60,21 +62,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [role, setRole] = useState<string | null>(null);
   const [permissions, setPermissions] = useState<string[]>([]);
   const [permissionsLoading, setPermissionsLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadProperties = useCallback(async (): Promise<Property[]> => {
-    try {
-      const res = await api.get<Property[] | { data: Property[] }>('/properties');
-      const list = Array.isArray(res) ? res : (res.data || []);
-      setProperties(list);
-      const saved = typeof window !== 'undefined' ? localStorage.getItem('pos_property_id') : null;
-      const match = list.find((p: Property) => p.id === saved) || list[0] || null;
-      setProperty(match);
-      return list;
-    } catch {
-      setProperties([]);
-      setProperty(null);
-      return [];
-    }
+    const res = await api.get<Property[] | { data: Property[] }>('/properties');
+    const list = Array.isArray(res) ? res : (res.data || []);
+    setProperties(list);
+    const saved = typeof window !== 'undefined' ? localStorage.getItem('pos_property_id') : null;
+    const match = list.find((p: Property) => p.id === saved) || list[0] || null;
+    setProperty(match);
+    return list;
   }, []);
 
   const loadUser = useCallback(async (): Promise<User> => {
@@ -126,8 +123,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setUser(u);
         return loadProperties();
       })
-      .catch(() => {
-        api.setToken(null);
+      .catch((e: unknown) => {
+        // Only a real 401 ends the session; a rate limit or dropped connection must not.
+        if (e instanceof ApiError && e.status === 401) api.setToken(null);
+        else setLoadError(e instanceof Error ? e.message : 'Something went wrong loading your account.');
       })
       .finally(() => setLoading(false));
   }, [loadProperties, loadUser]);
@@ -150,10 +149,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setRole(res.role);
         setPermissions(res.permissions || []);
       })
-      .catch(() => {
+      .catch((e: unknown) => {
         if (cancelled) return;
         setRole(null);
         setPermissions([]);
+        setLoadError(e instanceof Error ? e.message : 'Something went wrong loading your account.');
       })
       .finally(() => {
         if (!cancelled) setPermissionsLoading(false);
@@ -242,6 +242,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         role,
         permissions,
         permissionsLoading,
+        loadError,
         can,
       }}
     >
