@@ -63,7 +63,8 @@ export class HousekeepingService {
       .leftJoinAndSelect('t.booking', 'booking')
       .where('t.property_id = :propertyId', { propertyId })
       .orderBy('t.due_date', 'ASC')
-      .addOrderBy("CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END", 'ASC');
+      .addOrderBy("CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END", 'ASC')
+      .addOrderBy('t.id', 'ASC');
 
     if (filters?.status) {
       qb.andWhere('t.status = :status', { status: filters.status });
