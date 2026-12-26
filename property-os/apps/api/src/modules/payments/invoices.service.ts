@@ -71,22 +71,27 @@ export class InvoicesService {
 
     const invoiceType = options?.type ?? InvoiceType.TAX_INVOICE;
     const vatRate = options?.vatRate ?? 15;
-    const includeVat = options?.includeVat !== false;
+    // Only a VAT-registered business may charge VAT.
+    const includeVat = !!property.vat_number && options?.includeVat !== false;
 
-    // Idempotent: a booking has at most one active tax invoice.
-    if (invoiceType === InvoiceType.TAX_INVOICE) {
-      const existing = await this.invoicesRepo.findOne({
-        where: {
-          booking_id: bookingId,
-          property_id: propertyId,
-          invoice_type: InvoiceType.TAX_INVOICE,
-        },
+    // A booking has at most one active invoice.
+    const findActive = async (repo: Repository<Invoice>) => {
+      if (invoiceType !== InvoiceType.TAX_INVOICE) return null;
+      const latest = await repo.findOne({
+        where: { booking_id: bookingId, property_id: propertyId, invoice_type: InvoiceType.TAX_INVOICE },
         order: { created_at: 'DESC' },
       });
-      if (existing && existing.status !== InvoiceStatus.CANCELLED) return existing;
-    }
+      return latest && latest.status !== InvoiceStatus.CANCELLED ? latest : null;
+    };
+    const existing = await findActive(this.invoicesRepo);
+    if (existing) return existing;
 
-    const saved = await this.dataSource.transaction(async (manager) => {
+    const { saved, isNew } = await this.dataSource.transaction(async (manager) => {
+      // Simultaneous requests queue here, so the second one finds the first one's invoice.
+      await manager.query(`SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId]);
+      const issued = await findActive(manager.getRepository(Invoice));
+      if (issued) return { saved: issued, isNew: false };
+
       const ledger = await computeLedger(manager, propertyId, booking);
       if (ledger.totalCents <= 0) {
         throw new BadRequestException('Booking has no charges to invoice');
@@ -133,10 +138,12 @@ export class InvoicesService {
             .join(', '),
           email: property.email || '',
           phone: property.phone || '',
+          vat_number: includeVat ? property.vat_number! : undefined,
         },
       });
-      return manager.save(Invoice, invoice);
+      return { saved: await manager.save(Invoice, invoice), isNew: true };
     });
+    if (!isNew) return saved;
 
     this.eventEmitter.emit(
       PAYMENT_EVENTS.INVOICE_GENERATED,
@@ -327,8 +334,6 @@ export class InvoicesService {
     });
     if (!property) throw new NotFoundException('Property not found');
 
-    const vatRate = 15;
-
     return this.dataSource.transaction(async (manager) => {
       // Lock the invoices being credited so concurrent credit notes cannot over-credit.
       const originals: Invoice[] = await manager
@@ -364,7 +369,8 @@ export class InvoicesService {
 
       const issueDate = todayInTz(property.timezone);
       const invoiceNumber = await this.nextNumber(manager, propertyId, 'CN', issueDate);
-      const vatCents = vatFromGrossCents(amountCents, vatRate);
+      const vatRate = Number(original.vat_rate);
+      const vatCents = vatRate > 0 ? vatFromGrossCents(amountCents, vatRate) : 0;
 
       const invoice = manager.create(Invoice, {
         invoice_number: invoiceNumber,
@@ -400,6 +406,7 @@ export class InvoicesService {
           address: [property.address_line1, property.city, property.province, property.postal_code]
             .filter(Boolean)
             .join(', '),
+          vat_number: original.property_details?.vat_number,
         },
       });
       return manager.save(Invoice, invoice);

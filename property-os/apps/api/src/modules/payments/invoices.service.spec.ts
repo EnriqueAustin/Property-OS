@@ -80,6 +80,7 @@ const mockProperty = {
   email: 'info@seaside.co.za',
   phone: '+2721123',
   timezone: 'Africa/Johannesburg',
+  vat_number: '4123456789',
 };
 
 describe('InvoicesService', () => {
@@ -109,6 +110,7 @@ describe('InvoicesService', () => {
 
     service = module.get<InvoicesService>(InvoicesService);
     jest.clearAllMocks();
+    fakeManager.getRepository.mockReturnValue(invoicesRepo);
   });
 
   describe('generateInvoice', () => {
@@ -181,6 +183,12 @@ describe('InvoicesService', () => {
       expect(result.vat_rate).toBe(0);
       expect(result.vat_amount).toBe(0);
       expect(result.subtotal).toBe(3000);
+    });
+
+    it('charges no VAT when the property is not VAT-registered, even if asked to', async () => {
+      propertiesRepo.findOne.mockResolvedValue({ ...mockProperty, vat_number: null });
+      const result = await service.generateInvoice('prop-1', 'booking-1', { includeVat: true });
+      expect([result.vat_rate, result.vat_amount, result.subtotal]).toEqual([0, 0, result.total]);
     });
 
     it('returns the existing active tax invoice instead of creating another', async () => {
@@ -406,7 +414,7 @@ describe('InvoicesService', () => {
     beforeEach(() => {
       sequences = {};
       originals = [
-        { id: 'inv-1', invoice_number: 'INV-2026-0001', total: 3000, status: InvoiceStatus.PAID, invoice_type: InvoiceType.TAX_INVOICE },
+        { id: 'inv-1', invoice_number: 'INV-2026-0001', total: 3000, vat_rate: '15.00', status: InvoiceStatus.PAID, invoice_type: InvoiceType.TAX_INVOICE },
       ];
       priorCredits = [];
       const qb: any = {
@@ -434,6 +442,12 @@ describe('InvoicesService', () => {
       expect(result.subtotal).toBe(434.78);
       expect(Object.keys(sequences).every((k) => k.endsWith('|CN'))).toBe(true);
       expect(result.line_items[0].description).toContain('Refund');
+    });
+
+    it('credits no VAT when the invoice charged none', async () => {
+      originals[0].vat_rate = '0.00';
+      const result = await service.generateCreditNote('prop-1', 'booking-1', 500);
+      expect([result.vat_rate, result.vat_amount, result.subtotal]).toEqual([0, 0, 500]);
     });
 
     it.each([0, -500, NaN])('rejects amount %p', async (amt) => {
