@@ -8,7 +8,7 @@ export const metadata: Metadata = {
   alternates: { canonical: '/legal/cookies' },
 };
 
-const h2 = 'text-lg font-semibold text-slate-900 pt-2';
+const h2 = 'text-lg font-semibold text-ink pt-2';
 
 export default function CookiesPage() {
   return (

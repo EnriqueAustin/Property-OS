@@ -14,7 +14,7 @@ export function ThemeToggle() {
   const { theme, setTheme } = useTheme();
 
   return (
-    <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800" aria-label="Theme">
+    <div className="grid grid-cols-3 gap-1 rounded-lg bg-sunken p-1" aria-label="Theme">
       {OPTIONS.map((option) => {
         const Icon = option.icon;
         const active = theme === option.value;
@@ -26,8 +26,8 @@ export function ThemeToggle() {
             onClick={() => setTheme(option.value)}
             className={`flex h-8 items-center justify-center rounded-md transition-colors ${
               active
-                ? 'bg-white text-primary shadow-sm dark:bg-slate-700'
-                : 'text-muted hover:text-slate-900 dark:hover:text-slate-100'
+                ? 'bg-surface text-primary shadow-sm'
+                : 'text-muted hover:text-ink'
             }`}
             title={option.label}
             aria-label={option.label}

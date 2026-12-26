@@ -84,7 +84,7 @@ export default function AdminOverviewPage() {
             ) : (
               <ol className="flex h-36 items-end gap-1.5">
                 {weeks.map((w) => (
-                  <li key={w.week} className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1" aria-label={`Week of ${w.week.slice(0, 10)}: ${w.count} new`}>
+                  <li key={w.week} className="flex h-full min-w-0 max-w-16 flex-1 flex-col items-center justify-end gap-1" aria-label={`Week of ${w.week.slice(0, 10)}: ${w.count} new`}>
                     <span className="tabular text-xs text-muted">{w.count}</span>
                     <div className="w-full rounded-t bg-primary" style={{ height: `${(w.count / maxWeek) * 100}%`, minHeight: w.count > 0 ? 4 : 0 }} />
                     <span className="max-w-full truncate text-xs text-muted">{formatDate(w.week.slice(0, 10))}</span>

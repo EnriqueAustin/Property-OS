@@ -322,10 +322,10 @@ export function HelpPanel() {
       {open && (
         <>
           <div className="fixed inset-0 z-40 bg-black/20" onClick={() => setOpen(false)} />
-          <div className="fixed right-0 top-0 z-50 h-full w-80 max-w-[85vw] bg-white shadow-xl flex flex-col animate-slide-in">
+          <div className="fixed right-0 top-0 z-50 h-full w-80 max-w-[85vw] bg-surface shadow-xl flex flex-col animate-slide-in">
             <div className="flex items-center justify-between p-4 border-b border-border">
               <h2 className="text-lg font-semibold">Help</h2>
-              <button onClick={() => setOpen(false)} className="p-1 text-muted hover:text-slate-900 rounded">
+              <button onClick={() => setOpen(false)} className="p-1 text-muted hover:text-ink rounded">
                 <X size={18} />
               </button>
             </div>
@@ -350,10 +350,10 @@ export function HelpPanel() {
                     <p className="text-sm text-muted py-4 text-center">No results found</p>
                   )}
                   {allTips.map((tip, i) => (
-                    <div key={i} className="p-3 bg-slate-50 rounded-lg">
+                    <div key={i} className="p-3 bg-sunken rounded-lg">
                       <p className="text-xs text-muted mb-1">{tip.section}</p>
-                      <p className="text-sm font-medium text-slate-900">{tip.title}</p>
-                      <p className="text-sm text-slate-600 mt-1">{tip.body}</p>
+                      <p className="text-sm font-medium text-ink">{tip.title}</p>
+                      <p className="text-sm text-muted mt-1">{tip.body}</p>
                     </div>
                   ))}
                 </div>
@@ -364,9 +364,9 @@ export function HelpPanel() {
                   <h3 className="text-sm font-semibold text-primary mb-3">{section.heading}</h3>
                   <div className="space-y-3">
                     {section.tips.map((tip, i) => (
-                      <div key={i} className="p-3 bg-blue-50/50 rounded-lg border border-blue-100">
-                        <p className="text-sm font-medium text-slate-900">{tip.title}</p>
-                        <p className="text-sm text-slate-600 mt-1">{tip.body}</p>
+                      <div key={i} className="p-3 bg-info-soft rounded-lg border border-info/30">
+                        <p className="text-sm font-medium text-ink">{tip.title}</p>
+                        <p className="text-sm text-muted mt-1">{tip.body}</p>
                       </div>
                     ))}
                   </div>
@@ -381,7 +381,7 @@ export function HelpPanel() {
                 <div id="shortcuts" className="mt-6">
                   <button
                     onClick={() => setShowShortcuts(!showShortcuts)}
-                    className="flex items-center gap-2 text-sm font-medium text-slate-700 hover:text-primary w-full"
+                    className="flex items-center gap-2 text-sm font-medium text-muted hover:text-primary w-full"
                   >
                     <ChevronRight size={14} className={`transition-transform ${showShortcuts ? 'rotate-90' : ''}`} />
                     Keyboard shortcuts
@@ -390,10 +390,10 @@ export function HelpPanel() {
                     <div className="mt-2 space-y-2">
                       {SHORTCUTS.map((s, i) => (
                         <div key={i} className="flex items-center justify-between text-sm py-1.5 px-2">
-                          <span className="text-slate-600">{s.desc}</span>
+                          <span className="text-muted">{s.desc}</span>
                           <span className="flex gap-1">
                             {s.keys.map((k) => (
-                              <kbd key={k} className="px-1.5 py-0.5 text-xs bg-slate-100 border border-slate-200 rounded font-mono">{k}</kbd>
+                              <kbd key={k} className="px-1.5 py-0.5 text-xs bg-sunken border border-border rounded font-mono">{k}</kbd>
                             ))}
                           </span>
                         </div>
@@ -421,7 +421,7 @@ export function HelpPanel() {
             </div>
 
             <div className="p-3 border-t border-border text-center">
-              <p className="text-xs text-muted">Press <kbd className="px-1 py-0.5 bg-slate-100 border border-slate-200 rounded text-xs font-mono">?</kbd> to toggle help</p>
+              <p className="text-xs text-muted">Press <kbd className="px-1 py-0.5 bg-sunken border border-border rounded text-xs font-mono">?</kbd> to toggle help</p>
             </div>
           </div>
         </>
