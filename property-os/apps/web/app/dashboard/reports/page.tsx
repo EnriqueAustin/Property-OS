@@ -1,10 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { BarChart3, TrendingUp, BedDouble, Globe, Receipt, AlertCircle, CreditCard, Download, Printer } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
+import { Button, DataList, ErrorState, Field, Money, PageHeader, Panel, Select, Skeleton } from '../../components/ui';
 import { useAuth } from '../../lib/auth-context';
-import { formatDate, formatCurrency } from '../../lib/format';
 import { api } from '../../lib/api';
+import { todayYmd } from '../../lib/dates';
+import { PeriodPicker, periodLabel, periodName, thisMonth, type Period } from '../financial/period';
+import { Bars, Fact } from './parts';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
 
@@ -15,7 +18,7 @@ interface OccupancyData {
 }
 
 interface RevenueData {
-  overall: { totalRevenue: number; paymentCount: number };
+  overall: { totalRevenue?: number; paymentRevenue?: number; paymentCount: number; bookedValueOfArrivals?: number; arrivalsCount?: number };
   periods: { period: string; revenue: number; paymentCount: number }[];
   byProvider: { provider: string; revenue: number; paymentCount: number }[];
 }
@@ -27,26 +30,9 @@ interface SourceData {
   avgBookingValue: number;
 }
 
-interface FinancialData {
-  grossRevenue: number;
-  totalRefunds: number;
-  netRevenue: number;
-  vatRate: number;
-  vatAmount: number;
-  revenueExVat: number;
-  depositsCollected: number;
-  balancesCollected: number;
-  fullPayments: number;
-  completedPayments: number;
-  failedPayments: number;
-  pendingPayments: number;
-}
-
 interface KpiData {
-  occupancyRate: number;
   adr: number;
   revpar: number;
-  totalRevenue: number;
   nightsSold: number;
   totalNightsAvailable: number;
   totalBookings: number;
@@ -55,8 +41,8 @@ interface KpiData {
 
 interface YoyMonth {
   month: number;
-  currentYear: { occupancyRate: number; nightsSold: number; revenue: number };
-  previousYear: { occupancyRate: number; nightsSold: number; revenue: number };
+  currentYear: { occupancyRate: number; revenue: number };
+  previousYear: { occupancyRate: number; revenue: number };
 }
 
 interface YoyData {
@@ -65,513 +51,262 @@ interface YoyData {
   months: YoyMonth[];
 }
 
-interface OutstandingData {
-  totalOutstanding: number;
-  bookingCount: number;
-  aging: { within7Days: number; within30Days: number; over30Days: number };
-  bookings: { bookingId: string; referenceNumber: string; checkIn: string; totalPrice: number; paid: number; balance: number }[];
+interface Loaded {
+  occupancy: OccupancyData;
+  revenue: RevenueData;
+  sources: SourceData[];
+  kpi: KpiData;
 }
 
-function defaultRange() {
-  const now = new Date();
-  const start = new Date(now.getFullYear(), now.getMonth(), 1);
-  const end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-  return {
-    startDate: start.toISOString().slice(0, 10),
-    endDate: end.toISOString().slice(0, 10),
-  };
-}
+const PROVIDER: Record<string, string> = { payfast: 'PayFast', eft: 'EFT', cash: 'Cash', card_manual: 'Card machine' };
+const SOURCE: Record<string, string> = {
+  direct: 'Your own booking page',
+  walk_in: 'Walk-in',
+  phone: 'Phone',
+  manual: 'Entered by staff',
+  booking_com: 'Booking.com',
+  airbnb: 'Airbnb',
+  expedia: 'Expedia',
+  lekkeslaap: 'LekkeSlaap',
+  safarinow: 'SafariNow',
+};
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const EXPORTS = [
+  { type: 'occupancy', label: 'Occupancy' },
+  { type: 'revenue', label: 'Payments received' },
+  { type: 'bookings-by-source', label: 'Bookings by source' },
+  { type: 'financial-summary', label: 'Money summary' },
+  { type: 'tax', label: 'VAT by month' },
+  { type: 'outstanding-balances', label: 'Money still owed' },
+  { type: 'payment-methods', label: 'Payment methods' },
+];
+
+const received = (r: RevenueData) => r.overall.totalRevenue ?? r.overall.paymentRevenue ?? 0;
+const pct = (n: number) => `${Number(n).toLocaleString('en-ZA', { maximumFractionDigits: 1 })}%`;
 
 export default function ReportsPage() {
   const { property } = useAuth();
-  const [startDate, setStartDate] = useState(defaultRange().startDate);
-  const [endDate, setEndDate] = useState(defaultRange().endDate);
+  const propertyId = property?.id;
+  const [period, setPeriod] = useState<Period>(thisMonth);
   const [groupBy, setGroupBy] = useState('month');
-  const [loading, setLoading] = useState(true);
-  const [occupancy, setOccupancy] = useState<OccupancyData | null>(null);
-  const [revenue, setRevenue] = useState<RevenueData | null>(null);
-  const [sources, setSources] = useState<SourceData[]>([]);
-  const [financial, setFinancial] = useState<FinancialData | null>(null);
-  const [outstanding, setOutstanding] = useState<OutstandingData | null>(null);
-  const [kpi, setKpi] = useState<KpiData | null>(null);
+  const [data, setData] = useState<Loaded | null>(null);
+  const [error, setError] = useState('');
+  const [yoyYear, setYoyYear] = useState(() => Number(todayYmd().slice(0, 4)));
   const [yoy, setYoy] = useState<YoyData | null>(null);
-  const [yoyYear, setYoyYear] = useState(new Date().getFullYear());
-  const [reportError, setReportError] = useState('');
+  const [yoyError, setYoyError] = useState('');
+  const [exportType, setExportType] = useState('occupancy');
 
-  const fetchReports = async () => {
-    if (!property) return;
-    setLoading(true);
-    const params = `startDate=${startDate}&endDate=${endDate}&groupBy=${groupBy}`;
+  const load = useCallback(async () => {
+    if (!propertyId) return;
+    setData(null);
+    setError('');
+    const q = `startDate=${period.startDate}&endDate=${period.endDate}`;
+    const base = `/properties/${propertyId}/reports`;
     try {
-      const [occ, rev, src, fin, out, kpiData, yoyData] = await Promise.all([
-        api.get<OccupancyData>(`/properties/${property.id}/reports/occupancy?${params}`),
-        api.get<RevenueData>(`/properties/${property.id}/reports/revenue?${params}`),
-        api.get<SourceData[]>(`/properties/${property.id}/reports/bookings-by-source?startDate=${startDate}&endDate=${endDate}`),
-        api.get<FinancialData>(`/properties/${property.id}/reports/financial-summary?startDate=${startDate}&endDate=${endDate}`),
-        api.get<OutstandingData>(`/properties/${property.id}/reports/outstanding-balances`),
-        api.get<KpiData>(`/properties/${property.id}/reports/kpi?startDate=${startDate}&endDate=${endDate}`),
-        api.get<YoyData>(`/properties/${property.id}/reports/year-over-year?year=${yoyYear}`),
+      const [occupancy, revenue, sources, kpi] = await Promise.all([
+        api.get<OccupancyData>(`${base}/occupancy?${q}&groupBy=${groupBy}`),
+        api.get<RevenueData>(`${base}/revenue?${q}&groupBy=${groupBy}`),
+        api.get<SourceData[]>(`${base}/bookings-by-source?${q}`),
+        api.get<KpiData>(`${base}/kpi?${q}`),
       ]);
-      setOccupancy(occ);
-      setRevenue(rev);
-      setSources(Array.isArray(src) ? src : []);
-      setFinancial(fin);
-      setOutstanding(out);
-      setKpi(kpiData);
-      setYoy(yoyData);
-    } catch (err: any) {
-      setReportError(err.message || 'Failed to load reports');
-    } finally {
-      setLoading(false);
+      setData({ occupancy, revenue, sources: Array.isArray(sources) ? sources : [], kpi });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "The reports didn't load.");
     }
+  }, [propertyId, period, groupBy]);
+
+  const loadYoy = useCallback(async () => {
+    if (!propertyId) return;
+    setYoy(null);
+    setYoyError('');
+    try {
+      setYoy(await api.get<YoyData>(`/properties/${propertyId}/reports/year-over-year?year=${yoyYear}`));
+    } catch (err) {
+      setYoyError(err instanceof Error ? err.message : "The year comparison didn't load.");
+    }
+  }, [propertyId, yoyYear]);
+
+  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void loadYoy(); }, [loadYoy]);
+
+  const download = () => {
+    if (!propertyId) return;
+    const params = new URLSearchParams({ type: exportType, startDate: period.startDate, endDate: period.endDate, groupBy });
+    window.open(`${API_URL}/properties/${propertyId}/reports/export/csv?${params}`, '_blank');
   };
 
-  useEffect(() => {
-    fetchReports();
-  }, [property, startDate, endDate, groupBy]);
-
-  const maxBarValue = (values: number[]) => Math.max(...values, 1);
-
-  const downloadCsv = (type: string) => {
-    if (!property) return;
-    const params = `type=${type}&startDate=${startDate}&endDate=${endDate}&groupBy=${groupBy}`;
-    window.open(`${API_URL}/properties/${property.id}/reports/export/csv?${params}`, '_blank');
-  };
+  const label = periodLabel(period);
+  const bookingsMade = data ? data.kpi.totalBookings : 0;
 
   return (
-    <div className="max-w-7xl mx-auto">
-      {reportError && <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm flex items-center gap-2"><AlertCircle size={16} />{reportError}</div>}
-      <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between mb-6">
-        <div>
-          <h2 className="text-2xl font-bold">Reports</h2>
-          <p className="text-sm text-muted mt-1">Occupancy, revenue, and booking source analytics.</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <input
-            type="date"
-            value={startDate}
-            onChange={(e) => setStartDate(e.target.value)}
-            className="px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-          />
-          <span className="text-muted text-sm">to</span>
-          <input
-            type="date"
-            value={endDate}
-            onChange={(e) => setEndDate(e.target.value)}
-            className="px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-          />
-          <select
-            value={groupBy}
-            onChange={(e) => setGroupBy(e.target.value)}
-            className="px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-          >
-            <option value="day">Daily</option>
-            <option value="week">Weekly</option>
-            <option value="month">Monthly</option>
-          </select>
-          <button
-            onClick={() => window.print()}
-            className="flex items-center gap-2 px-3 py-2 text-sm border border-border rounded-lg hover:bg-slate-50 print:hidden"
-          >
-            <Printer size={16} /> Print PDF
-          </button>
-          <div className="relative group print:hidden">
-            <button className="flex items-center gap-2 px-3 py-2 text-sm border border-border rounded-lg hover:bg-slate-50">
-              <Download size={16} /> Export CSV
-            </button>
-            <div className="absolute right-0 top-full mt-1 bg-white border border-border rounded-lg shadow-lg py-1 hidden group-hover:block z-10 min-w-[180px]">
-              {[
-                { type: 'occupancy', label: 'Occupancy' },
-                { type: 'revenue', label: 'Revenue' },
-                { type: 'bookings-by-source', label: 'Booking Sources' },
-                { type: 'financial-summary', label: 'Financial Summary' },
-                { type: 'tax', label: 'Tax Report' },
-                { type: 'outstanding-balances', label: 'Outstanding Balances' },
-                { type: 'payment-methods', label: 'Payment Methods' },
-              ].map((r) => (
-                <button
-                  key={r.type}
-                  onClick={() => downloadCsv(r.type)}
-                  className="block w-full text-left px-4 py-2 text-sm hover:bg-slate-50"
-                >
-                  {r.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
+    <div className="mx-auto max-w-5xl space-y-6">
+      <PageHeader
+        title="Reports"
+        description={<>How full you were and where bookings came from. Cash and VAT are on the <Link href="/dashboard/financial" className="text-primary underline">money summary</Link>.</>}
+        actions={<Button variant="secondary" onClick={() => window.print()} className="print:hidden">Print</Button>}
+      />
+      <div className="space-y-3 print:hidden">
+        <PeriodPicker value={period} onChange={setPeriod} />
+        <Field label="Group by" className="w-40">
+          <Select value={groupBy} onChange={(e) => setGroupBy(e.target.value)}>
+            <option value="day">Day</option>
+            <option value="week">Week</option>
+            <option value="month">Month</option>
+          </Select>
+        </Field>
       </div>
 
-      {loading ? (
-        <div className="p-12 text-center text-muted">Loading reports...</div>
+      {error ? (
+        <div className="rounded-lg border border-border bg-surface"><ErrorState message={error} onRetry={load} /></div>
+      ) : !data ? (
+        <div role="status" aria-label="Loading" className="space-y-4">
+          <Skeleton className="h-56 w-full" />
+          <Skeleton className="h-40 w-full" />
+        </div>
       ) : (
         <>
-          {/* KPI Summary */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-            <div className="bg-white rounded-xl p-5 border border-border shadow-sm">
-              <div className="flex items-center justify-between mb-3">
-                <span className="text-sm text-muted">Occupancy Rate</span>
-                <div className="w-9 h-9 rounded-lg flex items-center justify-center text-primary bg-primary/10">
-                  <BedDouble size={18} />
-                </div>
-              </div>
-              <p className="text-2xl font-bold">{occupancy?.overall.occupancyRate ?? 0}%</p>
-              <p className="text-xs text-muted mt-1">{occupancy?.overall.totalNightsSold ?? 0} of {occupancy?.overall.totalNightsAvailable ?? 0} nights sold</p>
-            </div>
+          <Panel title={`The numbers, ${label}`} description="Each line says what it counts.">
+            <dl className="divide-y divide-border">
+              <Fact label="Occupancy" value={pct(data.occupancy.overall.occupancyRate)}>
+                {data.occupancy.overall.totalNightsSold} of {data.occupancy.overall.totalNightsAvailable} room nights were booked.
+              </Fact>
+              <Fact label="Payments received" value={<Money amount={received(data.revenue)} />}>
+                {data.revenue.overall.paymentCount} payments marked as paid in the period, before refunds.
+              </Fact>
+              <Fact label="Bookings made" value={bookingsMade}>
+                Bookings created in the period, leaving out cancelled and no-show ones. Not the same as stays in the period.
+              </Fact>
+              <Fact label="Average booking value" value={<Money amount={data.kpi.avgBookingValue} />}>
+                Total price of those {bookingsMade} bookings divided by {bookingsMade}. Includes the whole stay, whether or not it is paid.
+              </Fact>
+              <Fact label="Average room rate" value={<Money amount={data.kpi.adr} />}>
+                Payments received divided by room nights booked.
+              </Fact>
+              <Fact label="Revenue per available room" value={<Money amount={data.kpi.revpar} />}>
+                Payments received divided by every room night you had on sale, sold or not.
+              </Fact>
+              {data.revenue.overall.bookedValueOfArrivals !== undefined && (
+                <Fact label="Value of stays arriving" value={<Money amount={data.revenue.overall.bookedValueOfArrivals} />}>
+                  {data.revenue.overall.arrivalsCount ?? 0} bookings with a check-in in the period, paid or not.
+                </Fact>
+              )}
+            </dl>
+          </Panel>
 
-            <div className="bg-white rounded-xl p-5 border border-border shadow-sm">
-              <div className="flex items-center justify-between mb-3">
-                <span className="text-sm text-muted">Total Revenue</span>
-                <div className="w-9 h-9 rounded-lg flex items-center justify-center text-accent bg-accent/10">
-                  <TrendingUp size={18} />
-                </div>
-              </div>
-              <p className="text-2xl font-bold">{formatCurrency(revenue?.overall.totalRevenue ?? 0)}</p>
-              <p className="text-xs text-muted mt-1">{revenue?.overall.paymentCount ?? 0} payments</p>
-            </div>
-
-            <div className="bg-white rounded-xl p-5 border border-border shadow-sm">
-              <div className="flex items-center justify-between mb-3">
-                <span className="text-sm text-muted">Total Bookings</span>
-                <div className="w-9 h-9 rounded-lg flex items-center justify-center text-warning bg-warning/10">
-                  <BarChart3 size={18} />
-                </div>
-              </div>
-              <p className="text-2xl font-bold">{sources.reduce((s, r) => s + r.bookingCount, 0)}</p>
-              <p className="text-xs text-muted mt-1">across {sources.length} source{sources.length !== 1 ? 's' : ''}</p>
-            </div>
-
-            <div className="bg-white rounded-xl p-5 border border-border shadow-sm">
-              <div className="flex items-center justify-between mb-3">
-                <span className="text-sm text-muted">Avg Booking Value</span>
-                <div className="w-9 h-9 rounded-lg flex items-center justify-center text-danger bg-danger/10">
-                  <Globe size={18} />
-                </div>
-              </div>
-              <p className="text-2xl font-bold">
-                {formatCurrency(sources.length > 0
-                  ? Math.round(sources.reduce((s, r) => s + r.totalRevenue, 0) / sources.reduce((s, r) => s + r.bookingCount, 0) || 0)
-                  : 0)}
-              </p>
-              <p className="text-xs text-muted mt-1">per booking</p>
-            </div>
+          <div className="grid gap-6 lg:grid-cols-2">
+            <Panel title="Occupancy over time" description={`Share of room nights booked, by ${groupBy}.`}>
+              <Bars
+                label="Occupancy"
+                empty="No room nights in this period."
+                rows={data.occupancy.periods.map((p) => ({ key: p.period, name: periodName(p.period), value: p.occupancyRate, text: pct(p.occupancyRate) }))}
+                max={100}
+              />
+            </Panel>
+            <Panel title="Payments received over time" description={`Paid payments, by ${groupBy}.`}>
+              <Bars
+                label="Payments received"
+                empty="No payments in this period."
+                rows={data.revenue.periods.map((p) => ({ key: p.period, name: periodName(p.period), value: p.revenue, text: <Money amount={p.revenue} /> }))}
+              />
+            </Panel>
           </div>
 
-          {/* RevPAR / ADR KPIs */}
-          {kpi && (
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-              <div className="bg-white rounded-xl p-5 border border-border shadow-sm">
-                <span className="text-sm text-muted">ADR</span>
-                <p className="text-2xl font-bold mt-1">{formatCurrency(kpi.adr)}</p>
-                <p className="text-xs text-muted mt-1">Average Daily Rate</p>
-              </div>
-              <div className="bg-white rounded-xl p-5 border border-border shadow-sm">
-                <span className="text-sm text-muted">RevPAR</span>
-                <p className="text-2xl font-bold mt-1">{formatCurrency(kpi.revpar)}</p>
-                <p className="text-xs text-muted mt-1">Revenue Per Available Room</p>
-              </div>
-              <div className="bg-white rounded-xl p-5 border border-border shadow-sm">
-                <span className="text-sm text-muted">Nights Sold</span>
-                <p className="text-2xl font-bold mt-1">{kpi.nightsSold.toLocaleString()}</p>
-                <p className="text-xs text-muted mt-1">of {kpi.totalNightsAvailable.toLocaleString()} available</p>
-              </div>
-              <div className="bg-white rounded-xl p-5 border border-border shadow-sm">
-                <span className="text-sm text-muted">Avg Booking Value</span>
-                <p className="text-2xl font-bold mt-1">{formatCurrency(kpi.avgBookingValue)}</p>
-                <p className="text-xs text-muted mt-1">{kpi.totalBookings} bookings</p>
-              </div>
-            </div>
-          )}
+          <Panel flush title="By room type" description={`Share of each room type's nights booked, ${label}.`}>
+            <DataList
+              label="Occupancy by room type"
+              rows={data.occupancy.byRoomType}
+              rowKey={(r) => r.roomType}
+              columns={[
+                { key: 'n', header: 'Room type', cell: (r) => r.roomType },
+                { key: 's', header: 'Nights booked', align: 'right', cell: (r) => r.nightsSold },
+                { key: 'o', header: 'Occupancy', align: 'right', cell: (r) => pct(r.occupancyRate) },
+              ]}
+              phone={(r) => ({ title: r.roomType, aside: pct(r.occupancyRate), detail: `${r.nightsSold} nights booked` })}
+              empty={{ title: 'No rooms set up yet', body: 'Add rooms and room types to see occupancy.' }}
+            />
+          </Panel>
 
-          <div className="grid gap-6 lg:grid-cols-2 mb-8">
-            {/* Occupancy by Period */}
-            <div className="bg-white rounded-xl border border-border shadow-sm">
-              <div className="p-5 border-b border-border">
-                <h3 className="font-semibold">Occupancy by Period</h3>
-              </div>
-              {(occupancy?.periods.length ?? 0) === 0 ? (
-                <div className="p-8 text-center text-muted text-sm">No occupancy data for this range.</div>
-              ) : (
-                <div className="p-5 space-y-3">
-                  {occupancy!.periods.map((p) => (
-                    <div key={p.period}>
-                      <div className="flex justify-between text-sm mb-1">
-                        <span className="text-slate-700">{p.period}</span>
-                        <span className="font-medium">{p.occupancyRate}%</span>
-                      </div>
-                      <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-primary rounded-full transition-all"
-                          style={{ width: `${Math.min(p.occupancyRate, 100)}%` }}
-                        />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+          <Panel flush title="Where bookings came from" description={`Bookings made in ${label}, leaving out cancelled and no-show ones.`}>
+            <DataList
+              label="Bookings by source"
+              rows={data.sources}
+              rowKey={(s) => s.source}
+              columns={[
+                { key: 'n', header: 'Source', cell: (s) => SOURCE[s.source] ?? (s.source || 'Unknown') },
+                { key: 'c', header: 'Bookings', align: 'right', cell: (s) => s.bookingCount },
+                { key: 'a', header: 'Average booking', align: 'right', cell: (s) => <Money amount={s.avgBookingValue} /> },
+                { key: 't', header: 'Total price', align: 'right', cell: (s) => <Money amount={s.totalRevenue} /> },
+              ]}
+              phone={(s) => ({
+                title: SOURCE[s.source] ?? (s.source || 'Unknown'),
+                aside: <Money amount={s.totalRevenue} className="font-medium" />,
+                detail: <>{s.bookingCount} {s.bookingCount === 1 ? 'booking' : 'bookings'}, average <Money amount={s.avgBookingValue} /></>,
+              })}
+              empty={{ title: 'No bookings made in this period', body: 'Pick a wider period to see more.' }}
+            />
+          </Panel>
 
-            {/* Revenue by Period */}
-            <div className="bg-white rounded-xl border border-border shadow-sm">
-              <div className="p-5 border-b border-border">
-                <h3 className="font-semibold">Revenue by Period</h3>
-              </div>
-              {(revenue?.periods.length ?? 0) === 0 ? (
-                <div className="p-8 text-center text-muted text-sm">No revenue data for this range.</div>
-              ) : (
-                <div className="p-5 space-y-3">
-                  {revenue!.periods.map((p) => {
-                    const max = maxBarValue(revenue!.periods.map((x) => x.revenue));
-                    return (
-                      <div key={p.period}>
-                        <div className="flex justify-between text-sm mb-1">
-                          <span className="text-slate-700">{p.period}</span>
-                          <span className="font-medium">{formatCurrency(p.revenue)}</span>
-                        </div>
-                        <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
-                          <div
-                            className="h-full bg-accent rounded-full transition-all"
-                            style={{ width: `${(p.revenue / max) * 100}%` }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="grid gap-6 lg:grid-cols-3 mb-8">
-            {/* Occupancy by Room Type */}
-            <div className="bg-white rounded-xl border border-border shadow-sm">
-              <div className="p-5 border-b border-border">
-                <h3 className="font-semibold">By Room Type</h3>
-              </div>
-              {(occupancy?.byRoomType.length ?? 0) === 0 ? (
-                <div className="p-8 text-center text-muted text-sm">No room type data.</div>
-              ) : (
-                <div className="divide-y divide-border">
-                  {occupancy!.byRoomType.map((r) => (
-                    <div key={r.roomType} className="p-4 flex items-center justify-between">
-                      <div>
-                        <p className="text-sm font-medium">{r.roomType}</p>
-                        <p className="text-xs text-muted">{r.nightsSold} nights sold</p>
-                      </div>
-                      <span className="text-sm font-semibold">{r.occupancyRate}%</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Revenue by Provider */}
-            <div className="bg-white rounded-xl border border-border shadow-sm">
-              <div className="p-5 border-b border-border">
-                <h3 className="font-semibold">By Payment Provider</h3>
-              </div>
-              {(revenue?.byProvider.length ?? 0) === 0 ? (
-                <div className="p-8 text-center text-muted text-sm">No payment data.</div>
-              ) : (
-                <div className="divide-y divide-border">
-                  {revenue!.byProvider.map((p) => (
-                    <div key={p.provider} className="p-4 flex items-center justify-between">
-                      <div>
-                        <p className="text-sm font-medium capitalize">{p.provider || 'Unknown'}</p>
-                        <p className="text-xs text-muted">{p.paymentCount} payments</p>
-                      </div>
-                      <span className="text-sm font-semibold">{formatCurrency(p.revenue)}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Bookings by Source */}
-            <div className="bg-white rounded-xl border border-border shadow-sm">
-              <div className="p-5 border-b border-border">
-                <h3 className="font-semibold">By Booking Source</h3>
-              </div>
-              {sources.length === 0 ? (
-                <div className="p-8 text-center text-muted text-sm">No booking data.</div>
-              ) : (
-                <div className="divide-y divide-border">
-                  {sources.map((s) => (
-                    <div key={s.source} className="p-4">
-                      <div className="flex items-center justify-between mb-1">
-                        <p className="text-sm font-medium capitalize">{s.source || 'Unknown'}</p>
-                        <span className="text-sm font-semibold">{formatCurrency(s.totalRevenue)}</span>
-                      </div>
-                      <div className="flex gap-3 text-xs text-muted">
-                        <span>{s.bookingCount} bookings</span>
-                        <span>Avg {formatCurrency(s.avgBookingValue)}</span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Financial Summary */}
-          {financial && (
-            <div className="mb-8">
-              <h3 className="text-lg font-semibold mb-3 flex items-center gap-2"><Receipt size={18} /> Financial Summary</h3>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                <div className="bg-white rounded-xl border border-border shadow-sm p-4">
-                  <p className="text-sm text-muted">Gross Revenue</p>
-                  <p className="text-xl font-bold mt-1">{formatCurrency(financial.grossRevenue)}</p>
-                </div>
-                <div className="bg-white rounded-xl border border-border shadow-sm p-4">
-                  <p className="text-sm text-muted">Refunds</p>
-                  <p className="text-xl font-bold mt-1 text-danger">-{formatCurrency(financial.totalRefunds)}</p>
-                </div>
-                <div className="bg-white rounded-xl border border-border shadow-sm p-4">
-                  <p className="text-sm text-muted">Net Revenue</p>
-                  <p className="text-xl font-bold mt-1 text-accent">{formatCurrency(financial.netRevenue)}</p>
-                </div>
-                <div className="bg-white rounded-xl border border-border shadow-sm p-4">
-                  <p className="text-sm text-muted">VAT ({financial.vatRate}%)</p>
-                  <p className="text-xl font-bold mt-1">{formatCurrency(financial.vatAmount)}</p>
-                  <p className="text-xs text-muted mt-1">Ex-VAT: {formatCurrency(financial.revenueExVat)}</p>
-                </div>
-              </div>
-              <div className="grid grid-cols-3 md:grid-cols-6 gap-3 mt-3">
-                <div className="bg-white rounded-lg border border-border p-3 text-center">
-                  <p className="text-xs text-muted">Deposits</p>
-                  <p className="text-sm font-semibold">{formatCurrency(financial.depositsCollected)}</p>
-                </div>
-                <div className="bg-white rounded-lg border border-border p-3 text-center">
-                  <p className="text-xs text-muted">Balances</p>
-                  <p className="text-sm font-semibold">{formatCurrency(financial.balancesCollected)}</p>
-                </div>
-                <div className="bg-white rounded-lg border border-border p-3 text-center">
-                  <p className="text-xs text-muted">Full Payments</p>
-                  <p className="text-sm font-semibold">{formatCurrency(financial.fullPayments)}</p>
-                </div>
-                <div className="bg-white rounded-lg border border-border p-3 text-center">
-                  <p className="text-xs text-muted">Completed</p>
-                  <p className="text-sm font-semibold text-accent">{financial.completedPayments}</p>
-                </div>
-                <div className="bg-white rounded-lg border border-border p-3 text-center">
-                  <p className="text-xs text-muted">Failed</p>
-                  <p className="text-sm font-semibold text-danger">{financial.failedPayments}</p>
-                </div>
-                <div className="bg-white rounded-lg border border-border p-3 text-center">
-                  <p className="text-xs text-muted">Pending</p>
-                  <p className="text-sm font-semibold text-amber-600">{financial.pendingPayments}</p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Outstanding Balances */}
-          {outstanding && outstanding.bookingCount > 0 && (
-            <div className="mb-8">
-              <h3 className="text-lg font-semibold mb-3 flex items-center gap-2"><AlertCircle size={18} /> Outstanding Balances</h3>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">
-                <div className="bg-white rounded-xl border border-border shadow-sm p-4">
-                  <p className="text-sm text-muted">Total Outstanding</p>
-                  <p className="text-xl font-bold mt-1 text-danger">{formatCurrency(outstanding.totalOutstanding)}</p>
-                  <p className="text-xs text-muted mt-1">{outstanding.bookingCount} bookings</p>
-                </div>
-                <div className="bg-white rounded-xl border border-border shadow-sm p-4">
-                  <p className="text-sm text-muted">Due within 7 days</p>
-                  <p className="text-xl font-bold mt-1">{formatCurrency(outstanding.aging.within7Days)}</p>
-                </div>
-                <div className="bg-white rounded-xl border border-border shadow-sm p-4">
-                  <p className="text-sm text-muted">Due 8-30 days</p>
-                  <p className="text-xl font-bold mt-1">{formatCurrency(outstanding.aging.within30Days)}</p>
-                </div>
-                <div className="bg-white rounded-xl border border-border shadow-sm p-4">
-                  <p className="text-sm text-muted">Due 30+ days</p>
-                  <p className="text-xl font-bold mt-1">{formatCurrency(outstanding.aging.over30Days)}</p>
-                </div>
-              </div>
-              {outstanding.bookings.length > 0 && (
-                <div className="bg-white rounded-xl border border-border shadow-sm overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-sm">
-                      <thead>
-                        <tr className="border-b border-border bg-slate-50">
-                          <th className="text-left py-3 px-4 font-medium text-muted">Reference</th>
-                          <th className="text-left py-3 px-4 font-medium text-muted">Check-in</th>
-                          <th className="text-right py-3 px-4 font-medium text-muted">Total</th>
-                          <th className="text-right py-3 px-4 font-medium text-muted">Paid</th>
-                          <th className="text-right py-3 px-4 font-medium text-muted">Balance</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border">
-                        {outstanding.bookings.slice(0, 10).map((b) => (
-                          <tr key={b.bookingId} className="hover:bg-slate-50">
-                            <td className="py-3 px-4 font-medium">{b.referenceNumber}</td>
-                            <td className="py-3 px-4">{formatDate(typeof b.checkIn === 'string' && b.checkIn.includes('T') ? b.checkIn.slice(0, 10) : b.checkIn)}</td>
-                            <td className="py-3 px-4 text-right">{formatCurrency(b.totalPrice)}</td>
-                            <td className="py-3 px-4 text-right">{formatCurrency(b.paid)}</td>
-                            <td className="py-3 px-4 text-right font-medium text-danger">{formatCurrency(b.balance)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-          {/* Year-over-Year Comparison */}
-          {yoy && (
-            <div className="bg-white rounded-xl border border-border shadow-sm mt-8">
-              <div className="p-5 border-b border-border flex items-center justify-between">
-                <h3 className="text-lg font-semibold">Year-over-Year Comparison</h3>
-                <div className="flex items-center gap-2">
-                  <button onClick={() => setYoyYear(yoyYear - 1)} className="px-2 py-1 text-sm hover:bg-slate-100 rounded">&larr;</button>
-                  <span className="text-sm font-medium">{yoy.comparedTo} vs {yoy.year}</span>
-                  <button onClick={() => setYoyYear(yoyYear + 1)} className="px-2 py-1 text-sm hover:bg-slate-100 rounded">&rarr;</button>
-                </div>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-border bg-slate-50">
-                      <th className="text-left py-3 px-4 font-medium text-muted">Month</th>
-                      <th className="text-right py-3 px-4 font-medium text-muted">Occ {yoy.comparedTo}</th>
-                      <th className="text-right py-3 px-4 font-medium text-muted">Occ {yoy.year}</th>
-                      <th className="text-right py-3 px-4 font-medium text-muted">Change</th>
-                      <th className="text-right py-3 px-4 font-medium text-muted">Rev {yoy.comparedTo}</th>
-                      <th className="text-right py-3 px-4 font-medium text-muted">Rev {yoy.year}</th>
-                      <th className="text-right py-3 px-4 font-medium text-muted">Change</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {yoy.months.map((m) => {
-                      const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-                      const occDiff = m.currentYear.occupancyRate - m.previousYear.occupancyRate;
-                      const revDiff = m.previousYear.revenue > 0
-                        ? Math.round(((m.currentYear.revenue - m.previousYear.revenue) / m.previousYear.revenue) * 100)
-                        : m.currentYear.revenue > 0 ? 100 : 0;
-                      return (
-                        <tr key={m.month} className="hover:bg-slate-50">
-                          <td className="py-3 px-4 font-medium">{MONTHS[m.month - 1]}</td>
-                          <td className="py-3 px-4 text-right">{m.previousYear.occupancyRate}%</td>
-                          <td className="py-3 px-4 text-right">{m.currentYear.occupancyRate}%</td>
-                          <td className={`py-3 px-4 text-right font-medium ${occDiff > 0 ? 'text-green-600' : occDiff < 0 ? 'text-red-600' : 'text-slate-400'}`}>
-                            {occDiff > 0 ? '+' : ''}{occDiff.toFixed(1)}pp
-                          </td>
-                          <td className="py-3 px-4 text-right">{formatCurrency(m.previousYear.revenue)}</td>
-                          <td className="py-3 px-4 text-right">{formatCurrency(m.currentYear.revenue)}</td>
-                          <td className={`py-3 px-4 text-right font-medium ${revDiff > 0 ? 'text-green-600' : revDiff < 0 ? 'text-red-600' : 'text-slate-400'}`}>
-                            {revDiff > 0 ? '+' : ''}{revDiff}%
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
+          <Panel flush title="How guests paid" description={`Payments received by method, ${label}.`}>
+            <DataList
+              label="Payments by method"
+              rows={data.revenue.byProvider}
+              rowKey={(p) => p.provider}
+              columns={[
+                { key: 'n', header: 'Method', cell: (p) => PROVIDER[p.provider] ?? (p.provider || 'Unknown') },
+                { key: 'c', header: 'Payments', align: 'right', cell: (p) => p.paymentCount },
+                { key: 'a', header: 'Total', align: 'right', cell: (p) => <Money amount={p.revenue} /> },
+              ]}
+              phone={(p) => ({ title: PROVIDER[p.provider] ?? (p.provider || 'Unknown'), aside: <Money amount={p.revenue} className="font-medium" />, detail: `${p.paymentCount} payments` })}
+              empty={{ title: 'No payments in this period' }}
+            />
+          </Panel>
         </>
       )}
+
+      <Panel
+        flush
+        title={yoy ? `${yoy.year} compared with ${yoy.comparedTo}` : 'Year compared with last year'}
+        description="Occupancy and payments received, month by month."
+        actions={
+          <span className="flex items-center gap-1 print:hidden">
+            <Button size="sm" variant="secondary" onClick={() => setYoyYear(yoyYear - 1)} aria-label="Previous year">{yoyYear - 1}</Button>
+            <Button size="sm" variant="secondary" onClick={() => setYoyYear(yoyYear + 1)} aria-label="Next year">{yoyYear + 1}</Button>
+          </span>
+        }
+      >
+        <DataList
+          label="Year compared with last year"
+          rows={yoy?.months ?? null}
+          rowKey={(m) => String(m.month)}
+          loading={!yoy && !yoyError}
+          error={yoyError}
+          onRetry={loadYoy}
+          columns={[
+            { key: 'm', header: 'Month', cell: (m) => MONTHS[m.month - 1] },
+            { key: 'op', header: yoy ? `Occupancy ${yoy.comparedTo}` : 'Occupancy before', align: 'right', cell: (m) => pct(m.previousYear.occupancyRate) },
+            { key: 'oc', header: yoy ? `Occupancy ${yoy.year}` : 'Occupancy now', align: 'right', cell: (m) => pct(m.currentYear.occupancyRate) },
+            { key: 'rp', header: yoy ? `Received ${yoy.comparedTo}` : 'Received before', align: 'right', cell: (m) => <Money amount={m.previousYear.revenue} /> },
+            { key: 'rc', header: yoy ? `Received ${yoy.year}` : 'Received now', align: 'right', cell: (m) => <Money amount={m.currentYear.revenue} /> },
+          ]}
+          phone={(m) => ({
+            title: MONTHS[m.month - 1],
+            aside: <Money amount={m.currentYear.revenue} className="font-medium" />,
+            detail: <>{pct(m.currentYear.occupancyRate)} full, was {pct(m.previousYear.occupancyRate)} and <Money amount={m.previousYear.revenue} /></>,
+          })}
+          empty={{ title: 'No data for that year' }}
+        />
+      </Panel>
+
+      <Panel title="Download for your accountant" description={`A CSV file for ${label}.`} className="print:hidden">
+        <div className="flex flex-wrap items-end gap-3">
+          <Field label="Report" className="w-60">
+            <Select value={exportType} onChange={(e) => setExportType(e.target.value)}>
+              {EXPORTS.map((r) => <option key={r.type} value={r.type}>{r.label}</option>)}
+            </Select>
+          </Field>
+          <Button variant="secondary" onClick={download}>Download CSV</Button>
+        </div>
+      </Panel>
     </div>
   );
 }

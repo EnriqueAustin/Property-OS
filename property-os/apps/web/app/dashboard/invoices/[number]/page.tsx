@@ -1,11 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
+import { Printer } from 'lucide-react';
+import { Button, ErrorState, LinkButton, Money, Skeleton, Status } from '../../../components/ui';
+import type { Tone } from '../../../components/ui';
 import { api } from '../../../lib/api';
 import { useAuth } from '../../../lib/auth-context';
-import { formatCurrency, formatDate } from '../../../lib/format';
-import { Printer } from 'lucide-react';
+import { formatDate } from '../../../lib/format';
 
 interface InvoiceLineItem {
   description: string;
@@ -33,6 +35,17 @@ interface InvoiceData {
   booking?: { reference_number: string; check_in: string; check_out: string; nights: number };
 }
 
+const STATUS: Record<string, [string, Tone]> = {
+  draft: ['Draft', 'neutral'],
+  issued: ['Unpaid', 'attention'],
+  paid: ['Paid', 'positive'],
+  partially_paid: ['Part paid', 'attention'],
+  overdue: ['Overdue', 'critical'],
+  cancelled: ['Cancelled', 'neutral'],
+};
+
+const TITLE: Record<string, string> = { credit_note: 'Credit note', proforma: 'Proforma invoice' };
+
 export default function InvoicePrintPage() {
   const params = useParams();
   const searchParams = useSearchParams();
@@ -40,160 +53,147 @@ export default function InvoicePrintPage() {
   const [invoice, setInvoice] = useState<InvoiceData | null>(null);
   const [error, setError] = useState('');
 
-  useEffect(() => {
+  const load = useCallback(() => {
     const propertyId = searchParams.get('propertyId') || property?.id;
     const bookingId = searchParams.get('bookingId');
     const number = decodeURIComponent(String(params?.number ?? ''));
-    if (!propertyId) return; // wait for the active property to load
+    if (!propertyId) return;
     if (!number && !bookingId) {
-      setError('Missing invoice number');
+      setError('This link has no invoice number.');
       return;
     }
-    // Load by invoice number (numbers are unique per property); fall back to the booking's invoice.
-    const path = number && number !== 'undefined'
-      ? `/properties/${propertyId}/invoices/by-number/${encodeURIComponent(number)}`
-      : `/properties/${propertyId}/bookings/${bookingId}/invoice`;
-    api.get<InvoiceData>(path)
-      .then((data) => setInvoice(data))
-      .catch((err: any) => setError(err.message || 'Failed to load invoice'));
+    setError('');
+    const path =
+      number && number !== 'undefined'
+        ? `/properties/${propertyId}/invoices/by-number/${encodeURIComponent(number)}`
+        : `/properties/${propertyId}/bookings/${bookingId}/invoice`;
+    api
+      .get<InvoiceData>(path)
+      .then(setInvoice)
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : "The invoice didn't load."));
   }, [params, searchParams, property]);
 
+  useEffect(load, [load]);
+
   if (error) {
-    return <div className="flex items-center justify-center min-h-screen"><p className="text-danger">{error}</p></div>;
+    return (
+      <div className="mx-auto max-w-3xl">
+        <ErrorState title="This invoice didn't load" message={error} onRetry={load} />
+      </div>
+    );
   }
   if (!invoice) {
-    return <div className="flex items-center justify-center min-h-screen"><p className="text-slate-500">Loading invoice...</p></div>;
+    return (
+      <div className="mx-auto max-w-3xl space-y-4 rounded-lg border border-border bg-surface p-6" role="status" aria-label="Loading invoice">
+        <Skeleton className="h-6 w-1/3" />
+        <Skeleton className="h-4 w-1/2" />
+        <Skeleton className="h-32 w-full" />
+      </div>
+    );
   }
 
-  const balanceDue = Math.round((Number(invoice.total) - Number(invoice.amount_paid)) * 100) / 100;
-  // subtotal is stored ex VAT (subtotal + VAT = total). Older rows stored the gross figure, so
-  // derive ex VAT from the total when the parts do not add up.
-  const subtotalExVat =
-    Math.abs(Number(invoice.subtotal) + Number(invoice.vat_amount) - Number(invoice.total)) < 0.02
-      ? Number(invoice.subtotal)
-      : Math.round((Number(invoice.total) - Number(invoice.vat_amount)) * 100) / 100;
-  const typeLabel = invoice.invoice_type === 'credit_note' ? 'CREDIT NOTE' : invoice.invoice_type === 'proforma' ? 'PROFORMA INVOICE' : 'TAX INVOICE';
-  const statusColors: Record<string, string> = {
-    paid: 'text-green-700 bg-green-50',
-    issued: 'text-blue-700 bg-blue-50',
-    partially_paid: 'text-amber-700 bg-amber-50',
-    overdue: 'text-red-700 bg-red-50',
-    cancelled: 'text-slate-500 bg-slate-100',
-  };
+  const cur = invoice.currency;
+  const total = Number(invoice.total);
+  const vat = Number(invoice.vat_amount);
+  const paid = Number(invoice.amount_paid);
+  const balanceDue = Math.round((total - paid) * 100) / 100;
+  // Older rows stored the gross figure as subtotal, so derive ex-VAT from the total when the parts do not add up.
+  const exVat = Math.abs(Number(invoice.subtotal) + vat - total) < 0.02 ? Number(invoice.subtotal) : Math.round((total - vat) * 100) / 100;
+  const [statusLabel, statusTone] = STATUS[invoice.status] ?? [invoice.status.replace(/_/g, ' '), 'neutral' as Tone];
+  const p = invoice.property_details;
+  const g = invoice.guest_details;
 
   return (
-    <div className="min-h-screen bg-slate-100 print:bg-white">
-      <div className="print:hidden sticky top-0 z-10 bg-white border-b border-slate-200 p-4 flex justify-between items-center">
-        <h1 className="text-lg font-semibold text-slate-900">Invoice {invoice.invoice_number}</h1>
-        <button
-          onClick={() => window.print()}
-          className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 text-white rounded-lg text-sm font-medium hover:bg-slate-800"
-        >
-          <Printer size={16} /> Print / Save as PDF
-        </button>
+    <div className="mx-auto max-w-3xl">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 print:hidden">
+        <LinkButton href="/dashboard/invoices" variant="quiet">All invoices</LinkButton>
+        <Button onClick={() => window.print()} icon={<Printer size={16} aria-hidden />}>Print or save as PDF</Button>
       </div>
 
-      <div className="max-w-[800px] mx-auto my-8 print:my-0 bg-white shadow-lg print:shadow-none p-10">
-        {/* Header */}
-        <div className="flex justify-between items-start mb-10">
+      <article className="rounded-lg border border-border bg-surface p-5 print:border-0 print:p-0 print:text-black md:p-10">
+        <header className="flex flex-wrap items-start justify-between gap-6">
           <div>
-            <h2 className="text-2xl font-bold text-slate-900">{invoice.property_details.name}</h2>
-            <p className="text-sm text-slate-500 mt-1 whitespace-pre-line">{invoice.property_details.address}</p>
-            {invoice.property_details.phone && <p className="text-sm text-slate-500">{invoice.property_details.phone}</p>}
-            {invoice.property_details.email && <p className="text-sm text-slate-500">{invoice.property_details.email}</p>}
-            {invoice.property_details.vat_number && <p className="text-sm text-slate-500">VAT: {invoice.property_details.vat_number}</p>}
-          </div>
-          <div className="text-right">
-            <h3 className="text-xl font-bold text-slate-900">{typeLabel}</h3>
-            <p className="text-sm text-slate-500 mt-1">#{invoice.invoice_number}</p>
-            <span className={`inline-block mt-2 px-2 py-0.5 rounded text-xs font-medium uppercase ${statusColors[invoice.status] || 'text-slate-600 bg-slate-100'}`}>
-              {invoice.status.replace('_', ' ')}
-            </span>
-          </div>
-        </div>
-
-        {/* Bill To + Dates */}
-        <div className="grid grid-cols-2 gap-8 mb-8">
-          <div>
-            <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">Bill To</p>
-            <p className="font-medium text-slate-900">{invoice.guest_details.name}</p>
-            {invoice.guest_details.email && <p className="text-sm text-slate-500">{invoice.guest_details.email}</p>}
-            {invoice.guest_details.phone && <p className="text-sm text-slate-500">{invoice.guest_details.phone}</p>}
-          </div>
-          <div className="text-right">
-            <div className="space-y-1">
-              <p className="text-sm"><span className="text-slate-400">Issue Date:</span> <span className="text-slate-900">{formatDate(invoice.issue_date)}</span></p>
-              <p className="text-sm"><span className="text-slate-400">Due Date:</span> <span className="text-slate-900">{formatDate(invoice.due_date)}</span></p>
-              {invoice.booking && (
-                <>
-                  <p className="text-sm"><span className="text-slate-400">Booking Ref:</span> <span className="font-mono text-slate-900">{invoice.booking.reference_number}</span></p>
-                  <p className="text-sm"><span className="text-slate-400">Stay:</span> <span className="text-slate-900">{formatDate(invoice.booking.check_in)} — {formatDate(invoice.booking.check_out)}</span></p>
-                </>
-              )}
+            <h1 className="text-2xl font-semibold">{p.name}</h1>
+            <div className="mt-1 text-sm text-muted print:text-black">
+              <p className="whitespace-pre-line">{p.address}</p>
+              {p.phone && <p>{p.phone}</p>}
+              {p.email && <p>{p.email}</p>}
+              {p.vat_number && <p>VAT number {p.vat_number}</p>}
             </div>
           </div>
+          <div className="sm:text-right">
+            <p className="text-xl font-semibold">{TITLE[invoice.invoice_type] ?? 'Tax invoice'}</p>
+            <p className="mt-1 text-sm text-muted print:text-black">No. {invoice.invoice_number}</p>
+            <Status value={invoice.status} label={statusLabel} tone={statusTone} className="mt-2 print:hidden" />
+          </div>
+        </header>
+
+        <div className="mt-8 grid gap-6 sm:grid-cols-2">
+          <div>
+            <h2 className="text-sm font-medium text-muted print:text-black">Billed to</h2>
+            <p className="mt-1 font-medium">{g.name}</p>
+            <div className="text-sm text-muted print:text-black">
+              {g.email && <p>{g.email}</p>}
+              {g.phone && <p>{g.phone}</p>}
+              {g.address && <p className="whitespace-pre-line">{g.address}</p>}
+            </div>
+          </div>
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm sm:justify-items-end">
+            <dt className="text-muted print:text-black">Issued</dt>
+            <dd>{formatDate(invoice.issue_date.slice(0, 10))}</dd>
+            <dt className="text-muted print:text-black">Due</dt>
+            <dd>{formatDate(invoice.due_date.slice(0, 10))}</dd>
+            {invoice.booking && (
+              <>
+                <dt className="text-muted print:text-black">Booking</dt>
+                <dd>{invoice.booking.reference_number}</dd>
+                <dt className="text-muted print:text-black">Stay</dt>
+                <dd>{formatDate(invoice.booking.check_in)} to {formatDate(invoice.booking.check_out)} ({invoice.booking.nights} {invoice.booking.nights === 1 ? 'night' : 'nights'})</dd>
+              </>
+            )}
+          </dl>
         </div>
 
-        {/* Line Items */}
-        <table className="w-full mb-8">
+        <table className="mt-8 w-full text-sm">
           <thead>
-            <tr className="border-b-2 border-slate-200">
-              <th className="text-left py-3 text-xs font-semibold text-slate-400 uppercase tracking-wider">Description</th>
-              <th className="text-right py-3 text-xs font-semibold text-slate-400 uppercase tracking-wider w-20">Qty</th>
-              <th className="text-right py-3 text-xs font-semibold text-slate-400 uppercase tracking-wider w-32">Unit Price</th>
-              <th className="text-right py-3 text-xs font-semibold text-slate-400 uppercase tracking-wider w-32">Amount</th>
+            <tr className="border-b border-border text-left text-muted print:text-black">
+              <th scope="col" className="py-2 font-medium">Description</th>
+              <th scope="col" className="w-12 py-2 text-right font-medium">Qty</th>
+              <th scope="col" className="hidden w-28 py-2 text-right font-medium sm:table-cell">Price each</th>
+              <th scope="col" className="w-28 py-2 text-right font-medium">Amount</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody className="divide-y divide-border">
             {invoice.line_items.map((item, i) => (
-              <tr key={i} className="border-b border-slate-100">
-                <td className="py-3 text-sm text-slate-700">{item.description}</td>
-                <td className="py-3 text-sm text-slate-700 text-right">{item.quantity}</td>
-                <td className="py-3 text-sm text-slate-700 text-right">{formatCurrency(item.unit_price, invoice.currency)}</td>
-                <td className="py-3 text-sm text-slate-900 font-medium text-right">{formatCurrency(item.total, invoice.currency)}</td>
+              <tr key={i}>
+                <td className="py-3 pr-2">{item.description}</td>
+                <td className="py-3 text-right tabular">{item.quantity}</td>
+                <td className="hidden py-3 text-right sm:table-cell"><Money amount={item.unit_price} currency={cur} /></td>
+                <td className="py-3 text-right"><Money amount={item.total} currency={cur} /></td>
               </tr>
             ))}
           </tbody>
         </table>
 
-        {/* Totals */}
-        <div className="flex justify-end">
-          <div className="w-72 space-y-2">
-            <div className="flex justify-between text-sm">
-              <span className="text-slate-500">Subtotal (excl. VAT)</span>
-              <span className="text-slate-900">{formatCurrency(subtotalExVat, invoice.currency)}</span>
-            </div>
-            {Number(invoice.vat_amount) > 0 && (
-              <div className="flex justify-between text-sm">
-                <span className="text-slate-500">VAT ({invoice.vat_rate}%)</span>
-                <span className="text-slate-900">{formatCurrency(Number(invoice.vat_amount), invoice.currency)}</span>
-              </div>
-            )}
-            <div className="flex justify-between text-sm font-bold border-t border-slate-200 pt-2">
-              <span className="text-slate-900">Total</span>
-              <span className="text-slate-900">{formatCurrency(Number(invoice.total), invoice.currency)}</span>
-            </div>
-            {Number(invoice.amount_paid) > 0 && (
-              <div className="flex justify-between text-sm">
-                <span className="text-slate-500">Amount Paid</span>
-                <span className="text-green-600">-{formatCurrency(Number(invoice.amount_paid), invoice.currency)}</span>
-              </div>
-            )}
-            {balanceDue > 0 && (
-              <div className="flex justify-between text-sm font-bold border-t border-slate-200 pt-2">
-                <span className="text-slate-900">Balance Due</span>
-                <span className="text-red-600">{formatCurrency(balanceDue, invoice.currency)}</span>
-              </div>
-            )}
-          </div>
-        </div>
+        <dl className="ml-auto mt-6 w-full max-w-xs space-y-2 text-sm">
+          <Row label="Subtotal before VAT" amount={exVat} currency={cur} />
+          {vat > 0 && <Row label={`VAT at ${invoice.vat_rate}%`} amount={vat} currency={cur} />}
+          <Row label="Total" amount={total} currency={cur} strong />
+          {paid > 0 && <Row label="Paid so far" amount={-paid} currency={cur} />}
+          {balanceDue > 0 && <Row label="Still to pay" amount={balanceDue} currency={cur} strong />}
+        </dl>
 
-        {/* Footer */}
-        <div className="mt-12 pt-6 border-t border-slate-200 text-center text-xs text-slate-400">
-          <p>Thank you for your stay at {invoice.property_details.name}</p>
-          <p className="mt-1">Generated by PropertyOS</p>
-        </div>
-      </div>
+        <p className="mt-10 border-t border-border pt-4 text-center text-sm text-muted print:text-black">Thank you for staying at {p.name}.</p>
+      </article>
+    </div>
+  );
+}
+
+function Row({ label, amount, currency, strong }: { label: string; amount: number; currency: string; strong?: boolean }) {
+  return (
+    <div className={strong ? 'flex justify-between border-t border-border pt-2 font-semibold' : 'flex justify-between'}>
+      <dt>{label}</dt>
+      <dd><Money amount={amount} currency={currency} /></dd>
     </div>
   );
 }

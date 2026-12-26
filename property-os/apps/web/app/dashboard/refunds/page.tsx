@@ -1,9 +1,11 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, RotateCcw, CheckCircle, XCircle, Clock } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Button, DataList, Dialog, Field, Money, Notice, PageHeader, Panel, Select, Status, Textarea } from '../../components/ui';
+import type { Tone } from '../../components/ui';
 import { useAuth } from '../../lib/auth-context';
 import { api } from '../../lib/api';
+import { formatDateTime } from '../../lib/format';
 
 interface Refund {
   id: string;
@@ -13,195 +15,237 @@ interface Refund {
   reason: string;
   reason_details: string | null;
   created_at: string;
-  completed_at: string | null;
   requested_by?: string | null;
   booking: { reference_number: string } | null;
   original_payment: { amount: number; provider: string } | null;
 }
 
+interface Meta {
+  page: number;
+  totalPages: number;
+  total: number;
+}
+
+type Action = 'approve' | 'reject' | 'process';
+
+const STATUS: Record<string, [string, Tone]> = {
+  requested: ['Needs approval', 'attention'],
+  approved: ['Approved, not paid out', 'info'],
+  processing: ['Paying out', 'info'],
+  completed: ['Paid back', 'positive'],
+  rejected: ['Rejected', 'neutral'],
+  failed: ['Failed', 'critical'],
+};
+
+const PROVIDER: Record<string, string> = { payfast: 'PayFast', eft: 'EFT', cash: 'cash', card_manual: 'card machine' };
+
+const reasonLabel = (r: string) => {
+  const text = r.replace(/_/g, ' ');
+  return text.charAt(0).toUpperCase() + text.slice(1);
+};
+
 export default function RefundsPage() {
-  const { property, user } = useAuth();
-  const [refunds, setRefunds] = useState<Refund[]>([]);
-  const [meta, setMeta] = useState({ page: 1, totalPages: 1, total: 0 });
-  const [loading, setLoading] = useState(true);
+  const { property, user, can } = useAuth();
+  const propertyId = property?.id;
+  const canManage = can('payments:manage');
+  const [refunds, setRefunds] = useState<Refund[] | null>(null);
+  const [meta, setMeta] = useState<Meta>({ page: 1, totalPages: 1, total: 0 });
   const [status, setStatus] = useState('');
   const [page, setPage] = useState(1);
-  const [actionLoading, setActionLoading] = useState<string | null>(null);
-  const [fetchError, setFetchError] = useState('');
+  const [error, setError] = useState('');
   const [capability, setCapability] = useState<{ payfastApiEnabled: boolean; message: string } | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState('');
+  const [pending, setPending] = useState<{ action: 'reject' | 'process'; refund: Refund } | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const [dialogError, setDialogError] = useState('');
 
-  const fetchRefunds = () => {
-    if (!property) return;
-    setLoading(true);
+  const load = useCallback(async () => {
+    if (!propertyId) return;
+    setRefunds(null);
+    setError('');
     const params = new URLSearchParams({ page: String(page), limit: '20' });
     if (status) params.set('status', status);
-    api.get<{ data: Refund[]; meta: any }>(`/properties/${property.id}/refunds?${params}`)
-      .then((res) => {
-        setRefunds(res.data || []);
-        setMeta(res.meta || { page: 1, totalPages: 1, total: 0 });
-      })
-      .catch((err: any) => { setFetchError(err.message || 'Failed to load refunds'); })
-      .finally(() => setLoading(false));
-  };
+    try {
+      const res = await api.get<{ data: Refund[]; meta: Meta }>(`/properties/${propertyId}/refunds?${params}`);
+      setRefunds(res.data ?? []);
+      setMeta(res.meta ?? { page: 1, totalPages: 1, total: 0 });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Refunds didn't load.");
+    }
+  }, [propertyId, page, status]);
 
-  useEffect(() => { fetchRefunds(); }, [property, page, status]);
+  useEffect(() => { void load(); }, [load]);
 
   useEffect(() => {
-    if (!property) return;
-    api.get<{ payfastApiEnabled: boolean; message: string }>(`/properties/${property.id}/refunds/capability`)
+    if (!propertyId) return;
+    api
+      .get<{ payfastApiEnabled: boolean; message: string }>(`/properties/${propertyId}/refunds/capability`)
       .then(setCapability)
       .catch(() => setCapability(null));
-  }, [property]);
+  }, [propertyId]);
 
-  const handleAction = async (refundId: string, action: 'approve' | 'reject' | 'process') => {
-    if (!property) return;
-    setActionLoading(refundId);
+  const run = async (action: Action, refund: Refund, body: object = {}) => {
+    if (!propertyId) return false;
+    setBusyId(refund.id);
+    setActionError('');
     try {
-      const body = action === 'reject' ? { reason: 'Rejected by admin' } : {};
-      await api.patch(`/properties/${property.id}/refunds/${refundId}/${action}`, body);
-      fetchRefunds();
-    } catch (err: any) {
-      alert(err.message);
+      await api.patch(`/properties/${propertyId}/refunds/${refund.id}/${action}`, body);
+      await load();
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'That did not work.';
+      if (pending) setDialogError(message);
+      else setActionError(message);
+      return false;
     } finally {
-      setActionLoading(null);
+      setBusyId(null);
     }
   };
 
-  const statusBadge = (s: string) => {
-    const map: Record<string, string> = {
-      requested: 'bg-warning/10 text-warning',
-      approved: 'bg-primary/10 text-primary',
-      processing: 'bg-primary/10 text-primary',
-      completed: 'bg-accent/10 text-accent',
-      rejected: 'bg-danger/10 text-danger',
-      failed: 'bg-danger/10 text-danger',
-    };
-    return map[s] || 'bg-slate-100 text-slate-600';
+  const closeDialog = () => {
+    setPending(null);
+    setRejectReason('');
+    setDialogError('');
   };
 
-  const reasonLabel = (r: string) => r.replace(/_/g, ' ');
+  const confirm = async () => {
+    if (!pending) return;
+    if (pending.action === 'reject' && !rejectReason.trim()) {
+      setDialogError('Say why, so the guest can be told.');
+      return;
+    }
+    const done = await run(pending.action, pending.refund, pending.action === 'reject' ? { reason: rejectReason.trim() } : {});
+    if (done) closeDialog();
+  };
+
+  const own = (r: Refund) => !!user && r.requested_by === user.id;
+
+  const actions = (r: Refund) => {
+    if (!canManage) return null;
+    if (r.status === 'requested') {
+      return (
+        <span className="flex flex-wrap gap-2">
+          <Button
+            size="sm"
+            loading={busyId === r.id}
+            disabled={own(r)}
+            title={own(r) ? 'Another staff member must approve a refund you requested' : undefined}
+            onClick={() => run('approve', r)}
+          >
+            Approve
+          </Button>
+          <Button size="sm" variant="secondary" onClick={() => setPending({ action: 'reject', refund: r })}>Reject</Button>
+        </span>
+      );
+    }
+    if (r.status === 'approved') {
+      return <Button size="sm" onClick={() => setPending({ action: 'process', refund: r })}>Pay out</Button>;
+    }
+    return null;
+  };
+
+  const who = (r: Refund) => r.booking?.reference_number ?? 'this booking';
 
   return (
-    <div className="max-w-6xl mx-auto">
-      <div className="flex items-center justify-between mb-6">
-        <div>
-          <h2 className="text-2xl font-bold">Refund Management</h2>
-          <p className="text-sm text-muted mt-1">Review, approve, and process refund requests.</p>
-        </div>
-      </div>
-
-      {fetchError && <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm">{fetchError}</div>}
+    <div className="mx-auto max-w-5xl space-y-6">
+      <PageHeader title="Refunds" description="Money going back to guests. The person who asks for a refund cannot approve it." />
 
       {capability && (
-        <div className={`mb-6 p-3 rounded-lg text-sm border ${capability.payfastApiEnabled ? 'bg-accent/10 text-accent border-accent/20' : 'bg-warning/10 text-warning border-warning/20'}`}>
-          <span className="font-medium">{capability.payfastApiEnabled ? 'Automatic PayFast refunds enabled. ' : 'Manual refund mode. '}</span>
+        <Notice tone={capability.payfastApiEnabled ? 'positive' : 'attention'}>
+          <span className="font-medium">{capability.payfastApiEnabled ? 'PayFast pays card refunds back automatically. ' : 'You pay refunds back by hand. '}</span>
           {capability.message}
-        </div>
+        </Notice>
       )}
+      {actionError && <Notice tone="critical">{actionError}</Notice>}
 
-      <div className="mb-6">
-        <select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }} className="px-3 py-2 border border-border rounded-lg text-sm">
-          <option value="">All Status</option>
-          <option value="requested">Requested</option>
-          <option value="approved">Approved</option>
-          <option value="processing">Processing</option>
-          <option value="completed">Completed</option>
-          <option value="rejected">Rejected</option>
-        </select>
-      </div>
-
-      <div className="bg-white rounded-xl border border-border shadow-sm overflow-x-auto">
-        {loading ? (
-          <div className="p-8 text-center text-muted">Loading...</div>
-        ) : refunds.length === 0 ? (
-          <div className="p-12 text-center">
-            <RotateCcw className="mx-auto text-slate-300 mb-3" size={40} />
-            <p className="text-muted">No refunds found.</p>
+      <Panel
+        flush
+        title="Refund requests"
+        description={status ? `Showing ${STATUS[status]?.[0].toLowerCase() ?? status}, newest first.` : 'Newest first.'}
+        actions={
+          <Field label="Show" className="w-48">
+            <Select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}>
+              <option value="">All refunds</option>
+              <option value="requested">Needs approval</option>
+              <option value="approved">Approved, not paid out</option>
+              <option value="processing">Paying out</option>
+              <option value="completed">Paid back</option>
+              <option value="rejected">Rejected</option>
+            </Select>
+          </Field>
+        }
+      >
+        <DataList
+          label="Refunds"
+          rows={refunds}
+          rowKey={(r) => r.id}
+          loading={!refunds && !error}
+          error={error}
+          onRetry={load}
+          empty={{ title: status ? 'No refunds with that status' : 'No refunds yet', body: status ? 'Try a different filter.' : 'Refunds are requested from a booking and show up here for approval.' }}
+          columns={[
+            { key: 'booking', header: 'Booking', cell: (r) => r.booking?.reference_number ?? '–' },
+            { key: 'amount', header: 'Refund', align: 'right', cell: (r) => <Money amount={r.amount} currency={r.currency} /> },
+            { key: 'orig', header: 'Original payment', wideOnly: true, cell: (r) => (r.original_payment ? <><Money amount={r.original_payment.amount} currency={r.currency} /> by {PROVIDER[r.original_payment.provider] ?? r.original_payment.provider}</> : '–') },
+            { key: 'reason', header: 'Reason', cell: (r) => reasonLabel(r.reason) },
+            { key: 'status', header: 'Status', cell: (r) => <RefundStatus value={r.status} /> },
+            { key: 'date', header: 'Asked', wideOnly: true, cell: (r) => formatDateTime(r.created_at) },
+            { key: 'act', header: '', cell: actions },
+          ]}
+          phone={(r) => ({
+            title: `${r.booking?.reference_number ?? 'Refund'} · ${reasonLabel(r.reason)}`,
+            aside: <Money amount={r.amount} currency={r.currency} className="font-medium" />,
+            detail: (
+              <>
+                <RefundStatus value={r.status} /> {formatDateTime(r.created_at)}
+                {actions(r) && <span className="mt-2 block">{actions(r)}</span>}
+              </>
+            ),
+          })}
+        />
+        {meta.totalPages > 1 && (
+          <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-3 text-sm text-muted md:px-5">
+            <Button variant="secondary" size="sm" disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous</Button>
+            <span>Page {meta.page} of {meta.totalPages}</span>
+            <Button variant="secondary" size="sm" disabled={page >= meta.totalPages} onClick={() => setPage(page + 1)}>Next</Button>
           </div>
-        ) : (
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-muted border-b border-border">
-                <th className="px-5 py-3 font-medium">Booking</th>
-                <th className="px-5 py-3 font-medium">Refund Amount</th>
-                <th className="px-5 py-3 font-medium">Original Payment</th>
-                <th className="px-5 py-3 font-medium">Reason</th>
-                <th className="px-5 py-3 font-medium">Status</th>
-                <th className="px-5 py-3 font-medium">Date</th>
-                <th className="px-5 py-3 font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {refunds.map((r) => (
-                <tr key={r.id} className="border-b border-border last:border-0 hover:bg-slate-50">
-                  <td className="px-5 py-3 font-mono text-xs">{r.booking?.reference_number || '—'}</td>
-                  <td className="px-5 py-3 font-medium text-danger">{r.currency} {Number(r.amount).toLocaleString()}</td>
-                  <td className="px-5 py-3 text-muted">
-                    {r.original_payment ? `${r.currency} ${Number(r.original_payment.amount).toLocaleString()} (${r.original_payment.provider})` : '—'}
-                  </td>
-                  <td className="px-5 py-3 capitalize text-xs">{reasonLabel(r.reason)}</td>
-                  <td className="px-5 py-3">
-                    <span className={`inline-block px-2 py-0.5 rounded-full text-xs font-medium capitalize ${statusBadge(r.status)}`}>
-                      {r.status}
-                    </span>
-                  </td>
-                  <td className="px-5 py-3 text-muted">{new Date(r.created_at).toLocaleDateString()}</td>
-                  <td className="px-5 py-3">
-                    <div className="flex gap-1">
-                      {r.status === 'requested' && (
-                        <>
-                          <button
-                            onClick={() => handleAction(r.id, 'approve')}
-                            disabled={actionLoading === r.id || (!!user && r.requested_by === user.id)}
-                            className="p-1.5 rounded text-accent hover:bg-accent/10 disabled:opacity-40"
-                            title={
-                              user && r.requested_by === user.id
-                                ? 'Another staff member must approve a refund you requested'
-                                : 'Approve'
-                            }
-                          >
-                            <CheckCircle size={16} />
-                          </button>
-                          <button
-                            onClick={() => handleAction(r.id, 'reject')}
-                            disabled={actionLoading === r.id}
-                            className="p-1.5 rounded text-danger hover:bg-danger/10 disabled:opacity-40"
-                            title="Reject"
-                          >
-                            <XCircle size={16} />
-                          </button>
-                        </>
-                      )}
-                      {r.status === 'approved' && (
-                        <button
-                          onClick={() => handleAction(r.id, 'process')}
-                          disabled={actionLoading === r.id}
-                          className="px-3 py-1 rounded text-xs font-medium bg-primary text-white hover:bg-primary/90 disabled:opacity-40"
-                        >
-                          Process
-                        </button>
-                      )}
-                      {(r.status === 'completed' || r.status === 'rejected') && (
-                        <span className="text-xs text-muted">—</span>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
         )}
-      </div>
+      </Panel>
 
-      {meta.totalPages > 1 && (
-        <div className="flex items-center justify-between mt-4 text-sm text-muted">
-          <span>Page {meta.page} of {meta.totalPages}</span>
-          <div className="flex gap-2">
-            <button onClick={() => setPage(page - 1)} disabled={page <= 1} className="p-2 rounded border border-border disabled:opacity-40"><ChevronLeft size={16} /></button>
-            <button onClick={() => setPage(page + 1)} disabled={page >= meta.totalPages} className="p-2 rounded border border-border disabled:opacity-40"><ChevronRight size={16} /></button>
+      <Dialog
+        open={!!pending}
+        onClose={closeDialog}
+        title={pending?.action === 'reject' ? 'Reject this refund?' : 'Pay this refund out?'}
+        footer={
+          <>
+            <Button variant="secondary" onClick={closeDialog}>Cancel</Button>
+            <Button variant={pending?.action === 'reject' ? 'danger' : 'primary'} loading={!!pending && busyId === pending.refund.id} onClick={confirm}>
+              {pending?.action === 'reject' ? 'Reject refund' : 'Pay out refund'}
+            </Button>
+          </>
+        }
+      >
+        {pending && (
+          <div className="space-y-4">
+            <p className="text-sm">
+              <Money amount={pending.refund.amount} currency={pending.refund.currency} /> for booking {who(pending.refund)}.
+              {pending.action === 'process' && ' This sends the money back to the guest and cannot be undone.'}
+            </p>
+            {pending.action === 'reject' && (
+              <Field label="Reason">
+                <Textarea value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} />
+              </Field>
+            )}
+            {dialogError && <Notice tone="critical">{dialogError}</Notice>}
           </div>
-        </div>
-      )}
+        )}
+      </Dialog>
     </div>
   );
+}
+
+function RefundStatus({ value }: { value: string }) {
+  const [label, tone] = STATUS[value] ?? [value, 'neutral' as Tone];
+  return <Status value={value} label={label} tone={tone} />;
 }

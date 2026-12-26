@@ -7,18 +7,15 @@ import { useAuth } from '../../../lib/auth-context';
 import { api } from '../../../lib/api';
 
 /**
- * OAuth landing page for accounting providers (Xero, Sage, ...).
- *
- * The provider redirects the browser here with `code` and `state`. The state
- * is `<connectionId>.<nonce>`; we forward both to the API callback route
- * (which verifies the nonce and exchanges the code) and then return to
- * /dashboard/accounting with a status message.
+ * OAuth landing page for accounting providers. The provider redirects here with `code` and `state`
+ * (`<connectionId>.<nonce>`); both go to the API callback, which checks the nonce and swaps the
+ * code, then we return to /dashboard/accounting with the result in the query string.
  */
 function AccountingCallbackInner() {
   const router = useRouter();
   const params = useSearchParams();
   const { property } = useAuth();
-  const [message, setMessage] = useState('Finishing connection…');
+  const [message, setMessage] = useState('Finishing the connection');
   const started = useRef(false);
 
   useEffect(() => {
@@ -37,10 +34,9 @@ function AccountingCallbackInner() {
     const connectionId = state.split('.')[0];
     if (!code || !connectionId) {
       started.current = true;
-      done(`error=${encodeURIComponent('Missing authorisation code from provider')}`);
+      done(`error=${encodeURIComponent('The accounting software did not send back a sign-in code.')}`);
       return;
     }
-    // Wait for the auth context to load the active property.
     if (!property) return;
     started.current = true;
 
@@ -48,15 +44,15 @@ function AccountingCallbackInner() {
     api
       .get(`/properties/${property.id}/accounting/connections/${connectionId}/callback?${qs}`)
       .then(() => done('connected=true'))
-      .catch((err: any) => {
-        setMessage('Connection failed');
-        done(`error=${encodeURIComponent(err?.message || 'Connection failed')}`);
+      .catch((err: unknown) => {
+        setMessage('The connection failed');
+        done(`error=${encodeURIComponent(err instanceof Error ? err.message : 'The connection failed')}`);
       });
   }, [params, property, router]);
 
   return (
-    <div className="max-w-md mx-auto mt-20 text-center">
-      <Loader2 className="mx-auto mb-4 animate-spin text-primary" size={32} />
+    <div role="status" className="mx-auto mt-20 max-w-md text-center">
+      <Loader2 className="mx-auto mb-4 animate-spin text-primary" size={32} aria-hidden />
       <p className="text-sm text-muted">{message}</p>
     </div>
   );

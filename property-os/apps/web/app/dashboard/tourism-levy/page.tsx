@@ -1,14 +1,16 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { Landmark, Save } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Button, DataList, ErrorState, Field, Input, Money, Notice, PageHeader, Panel, Select, Skeleton } from '../../components/ui';
 import { useAuth } from '../../lib/auth-context';
 import { api } from '../../lib/api';
+import { todayYmd } from '../../lib/dates';
 
-// Mirrors TourismLevySettings entity / UpdateTourismLevySettingsDto.
+type LevyType = 'per_night' | 'per_guest_per_night' | 'percentage';
+
 interface LevySettings {
   enabled: boolean;
-  levy_type: 'per_night' | 'per_guest_per_night' | 'percentage';
+  levy_type: LevyType;
   levy_amount: number;
   levy_percent: number;
   levy_name: string;
@@ -18,246 +20,197 @@ interface LevySettings {
 
 interface MonthlyReport {
   month: number;
+  monthName?: string;
   bookingCount: number;
   totalLevy: number;
   guestNights: number;
 }
 
+const DEFAULTS: LevySettings = {
+  enabled: false,
+  levy_type: 'per_guest_per_night',
+  levy_amount: 1,
+  levy_percent: 0,
+  levy_name: 'Tourism levy',
+  exempt_children_under: null,
+  include_in_total: true,
+};
+
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
 export default function TourismLevyPage() {
-  const { property } = useAuth();
-  const [settings, setSettings] = useState<LevySettings>({
-    enabled: false,
-    levy_type: 'per_guest_per_night',
-    levy_amount: 1,
-    levy_percent: 0,
-    levy_name: 'Tourism Levy',
-    exempt_children_under: 12,
-    include_in_total: true,
-  });
-  const [monthlyReport, setMonthlyReport] = useState<MonthlyReport[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [success, setSuccess] = useState('');
+  const { property, can } = useAuth();
+  const propertyId = property?.id;
+  const canSeeSettings = can('settings:view');
+  const canEdit = can('settings:manage');
+  const [year, setYear] = useState(() => Number(todayYmd().slice(0, 4)));
+  const [settings, setSettings] = useState<LevySettings | null>(null);
+  const [months, setMonths] = useState<MonthlyReport[] | null>(null);
   const [error, setError] = useState('');
-  const [reportYear, setReportYear] = useState(new Date().getFullYear());
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState('');
 
-  const fetchData = async () => {
-    if (!property) return;
-    try {
-      const [settingsData, reportData] = await Promise.all([
-        api.get<any>(`/properties/${property.id}/tourism-levy/settings`),
-        api.get<{ months?: MonthlyReport[] } | MonthlyReport[]>(`/properties/${property.id}/tourism-levy/report/monthly?year=${reportYear}`),
-      ]);
-      if (settingsData) {
-        // decimal columns arrive as strings
-        setSettings({
-          enabled: !!settingsData.enabled,
-          levy_type: settingsData.levy_type || 'per_night',
-          levy_amount: Number(settingsData.levy_amount) || 0,
-          levy_percent: Number(settingsData.levy_percent) || 0,
-          levy_name: settingsData.levy_name || 'Tourism Levy',
-          exempt_children_under: settingsData.exempt_children_under ?? null,
-          include_in_total: settingsData.include_in_total ?? true,
-        });
-      }
-      const months = Array.isArray(reportData) ? reportData : reportData?.months;
-      setMonthlyReport(Array.isArray(months) ? months : []);
-    } catch (err: any) { setError(err.message || 'Failed to load tourism levy data'); } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => { fetchData(); }, [property, reportYear]);
-
-  const handleSave = async () => {
-    if (!property) return;
-    setSaving(true);
+  const loadReport = useCallback(async () => {
+    if (!propertyId) return;
+    setMonths(null);
     setError('');
-    setSuccess('');
     try {
-      await api.patch(`/properties/${property.id}/tourism-levy/settings`, {
+      const res = await api.get<{ months?: MonthlyReport[] } | MonthlyReport[]>(`/properties/${propertyId}/tourism-levy/report/monthly?year=${year}`);
+      const list = Array.isArray(res) ? res : res?.months;
+      setMonths(Array.isArray(list) ? list : []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "The levy report didn't load.");
+    }
+  }, [propertyId, year]);
+
+  useEffect(() => { void loadReport(); }, [loadReport]);
+
+  useEffect(() => {
+    if (!propertyId || !canSeeSettings) return;
+    api
+      .get<Partial<LevySettings> | null>(`/properties/${propertyId}/tourism-levy/settings`)
+      .then((s) =>
+        setSettings(
+          s
+            ? {
+                enabled: !!s.enabled,
+                levy_type: s.levy_type ?? 'per_night',
+                levy_amount: Number(s.levy_amount) || 0,
+                levy_percent: Number(s.levy_percent) || 0,
+                levy_name: s.levy_name || DEFAULTS.levy_name,
+                exempt_children_under: s.exempt_children_under ?? null,
+                include_in_total: s.include_in_total ?? true,
+              }
+            : DEFAULTS,
+        ),
+      )
+      .catch((err: unknown) => {
+        setSettings(DEFAULTS);
+        setSaveError(err instanceof Error ? err.message : "Your levy settings didn't load.");
+      });
+  }, [propertyId, canSeeSettings]);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!propertyId || !settings) return;
+    setSaving(true);
+    setSaved(false);
+    setSaveError('');
+    try {
+      await api.patch(`/properties/${propertyId}/tourism-levy/settings`, {
         enabled: settings.enabled,
         levy_type: settings.levy_type,
         levy_amount: Number(settings.levy_amount) || 0,
         levy_percent: Number(settings.levy_percent) || 0,
-        levy_name: settings.levy_name.trim() || 'Tourism Levy',
-        ...(settings.exempt_children_under != null
-          ? { exempt_children_under: Number(settings.exempt_children_under) || 0 }
-          : {}),
+        levy_name: settings.levy_name.trim() || DEFAULTS.levy_name,
+        ...(settings.exempt_children_under != null ? { exempt_children_under: Number(settings.exempt_children_under) || 0 } : {}),
         include_in_total: settings.include_in_total,
       });
-      setSuccess('Tourism levy settings saved.');
-      setTimeout(() => setSuccess(''), 3000);
-    } catch (err: any) {
-      setError(err.message);
+      setSaved(true);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "The settings weren't saved.");
     } finally {
       setSaving(false);
     }
   };
 
-  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const set = (patch: Partial<LevySettings>) => {
+    setSaved(false);
+    setSettings((s) => (s ? { ...s, ...patch } : s));
+  };
 
-  const totalLevy = monthlyReport.reduce((s, m) => s + (m.totalLevy || 0), 0);
-  const totalBookings = monthlyReport.reduce((s, m) => s + (m.bookingCount || 0), 0);
-
-  if (loading) return <div className="p-12 text-center text-muted">Loading tourism levy settings...</div>;
+  const total = (months ?? []).reduce((sum, m) => sum + (m.totalLevy || 0), 0);
+  const charged = (months ?? []).reduce((sum, m) => sum + (m.bookingCount || 0), 0);
 
   return (
-    <div className="max-w-4xl mx-auto">
-      <div className="mb-6">
-        <h2 className="text-2xl font-bold">Tourism Levy</h2>
-        <p className="text-sm text-muted mt-1">Configure and track tourism levy charges for your property.</p>
-      </div>
+    <div className="mx-auto max-w-3xl space-y-6">
+      <PageHeader title="Tourism levy" description="What you charge guests on top of the room rate, and what you have charged so far, to pay over to the municipality or tourism board." />
 
-      {error && <div className="mb-4 p-3 bg-red-50 text-red-700 rounded-lg text-sm">{error}</div>}
-      {success && <div className="mb-4 p-3 bg-green-50 text-green-700 rounded-lg text-sm">{success}</div>}
-
-      <div className="bg-white rounded-xl border border-border p-6 shadow-sm mb-6">
-        <h3 className="text-lg font-semibold mb-4">Levy Settings</h3>
-        <div className="space-y-4">
-          <label className="flex items-center gap-3">
-            <input
-              type="checkbox"
-              checked={settings.enabled}
-              onChange={(e) => setSettings({ ...settings, enabled: e.target.checked })}
-              className="rounded"
-            />
-            <span className="text-sm font-medium">Enable tourism levy on bookings</span>
-          </label>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Levy Type</label>
-              <select
-                value={settings.levy_type}
-                onChange={(e) => setSettings({ ...settings, levy_type: e.target.value as any })}
-                className="w-full px-3 py-2 border border-border rounded-lg text-sm"
-              >
-                <option value="per_night">Per night (flat)</option>
-                <option value="per_guest_per_night">Per guest per night</option>
-                <option value="percentage">Percentage of booking</option>
-              </select>
-            </div>
-            {settings.levy_type === 'percentage' ? (
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Percentage (%)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min={0}
-                  max={100}
-                  value={settings.levy_percent}
-                  onChange={(e) => setSettings({ ...settings, levy_percent: Number(e.target.value) })}
-                  className="w-full px-3 py-2 border border-border rounded-lg text-sm"
-                />
-              </div>
-            ) : (
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Amount (ZAR)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min={0}
-                  value={settings.levy_amount}
-                  onChange={(e) => setSettings({ ...settings, levy_amount: Number(e.target.value) })}
-                  className="w-full px-3 py-2 border border-border rounded-lg text-sm"
-                />
-              </div>
-            )}
-            <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Exempt children under (age)</label>
-              <input
-                type="number"
-                min={0}
-                value={settings.exempt_children_under ?? ''}
-                onChange={(e) => setSettings({
-                  ...settings,
-                  exempt_children_under: e.target.value === '' ? null : Number(e.target.value),
-                })}
-                className="w-full px-3 py-2 border border-border rounded-lg text-sm"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">Levy name (shown on invoice)</label>
-            <input
-              value={settings.levy_name}
-              maxLength={100}
-              onChange={(e) => setSettings({ ...settings, levy_name: e.target.value })}
-              className="w-full px-3 py-2 border border-border rounded-lg text-sm"
-            />
-          </div>
-
-          <label className="flex items-center gap-3">
-            <input
-              type="checkbox"
-              checked={settings.include_in_total}
-              onChange={(e) => setSettings({ ...settings, include_in_total: e.target.checked })}
-              className="rounded"
-            />
-            <span className="text-sm font-medium">Include levy in the booking total</span>
-          </label>
-
-          <button
-            onClick={handleSave}
-            disabled={saving}
-            className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-primary rounded-lg hover:bg-primary/90 disabled:opacity-50"
-          >
-            <Save size={16} /> {saving ? 'Saving...' : 'Save Settings'}
-          </button>
-        </div>
-      </div>
-
-      <div className="bg-white rounded-xl border border-border p-6 shadow-sm">
-        <div className="flex items-center justify-between mb-4">
-          <h3 className="text-lg font-semibold">Monthly Report</h3>
-          <div className="flex items-center gap-2">
-            <button onClick={() => setReportYear(reportYear - 1)} className="px-2 py-1 text-sm hover:bg-slate-100 rounded">&larr;</button>
-            <span className="text-sm font-medium">{reportYear}</span>
-            <button onClick={() => setReportYear(reportYear + 1)} className="px-2 py-1 text-sm hover:bg-slate-100 rounded">&rarr;</button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 gap-4 mb-4">
-          <div className="bg-slate-50 rounded-lg p-3">
-            <p className="text-xs text-muted">Total Levy Collected</p>
-            <p className="text-xl font-bold">R{totalLevy.toFixed(2)}</p>
-          </div>
-          <div className="bg-slate-50 rounded-lg p-3">
-            <p className="text-xs text-muted">Total Bookings</p>
-            <p className="text-xl font-bold">{totalBookings}</p>
-          </div>
-        </div>
-
-        {monthlyReport.length === 0 ? (
-          <div className="text-center py-8">
-            <Landmark size={32} className="mx-auto text-slate-300 mb-2" />
-            <p className="text-sm text-muted">No levy data for {reportYear}.</p>
-          </div>
-        ) : (
-          <table className="w-full text-sm">
-            <thead className="bg-slate-50 border-b border-border">
-              <tr>
-                <th className="text-left px-4 py-2 font-medium text-slate-500">Month</th>
-                <th className="text-right px-4 py-2 font-medium text-slate-500">Bookings</th>
-                <th className="text-right px-4 py-2 font-medium text-slate-500">Guest Nights</th>
-                <th className="text-right px-4 py-2 font-medium text-slate-500">Levy Amount</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {monthlyReport.map((m) => (
-                <tr key={m.month} className="hover:bg-slate-50/50">
-                  <td className="px-4 py-2.5">{MONTHS[m.month - 1]} {reportYear}</td>
-                  <td className="px-4 py-2.5 text-right">{m.bookingCount}</td>
-                  <td className="px-4 py-2.5 text-right">{m.guestNights}</td>
-                  <td className="px-4 py-2.5 text-right font-medium">R{(m.totalLevy || 0).toFixed(2)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+      <Panel
+        flush
+        title={`Levy charged in ${year}`}
+        description="Levy added to bookings, grouped by the month of check-in. It counts bookings the levy was charged on, whether or not the guest has paid."
+        actions={
+          <span className="flex items-center gap-1">
+            <Button size="sm" variant="secondary" onClick={() => setYear(year - 1)} aria-label={`Show ${year - 1}`}>{year - 1}</Button>
+            <Button size="sm" variant="secondary" onClick={() => setYear(year + 1)} aria-label={`Show ${year + 1}`}>{year + 1}</Button>
+          </span>
+        }
+      >
+        {months && months.length > 0 && (
+          <p className="border-b border-border px-4 py-3 text-sm md:px-5">
+            <Money amount={total} className="font-semibold" /> across {charged} {charged === 1 ? 'booking' : 'bookings'} in {year}.
+          </p>
         )}
-      </div>
+        {error ? (
+          <ErrorState message={error} onRetry={loadReport} />
+        ) : (
+          <DataList
+            label={`Tourism levy by month, ${year}`}
+            rows={months}
+            rowKey={(m) => String(m.month)}
+            columns={[
+              { key: 'm', header: 'Month', cell: (m) => MONTHS[m.month - 1] },
+              { key: 'b', header: 'Bookings', align: 'right', cell: (m) => m.bookingCount },
+              { key: 'g', header: 'Guest nights', align: 'right', cell: (m) => m.guestNights },
+              { key: 'l', header: 'Levy', align: 'right', cell: (m) => <Money amount={m.totalLevy} /> },
+            ]}
+            phone={(m) => ({
+              title: MONTHS[m.month - 1],
+              aside: <Money amount={m.totalLevy} className="font-medium" />,
+              detail: `${m.bookingCount} ${m.bookingCount === 1 ? 'booking' : 'bookings'}, ${m.guestNights} guest nights`,
+            })}
+            empty={{ title: `No levy charged in ${year}`, body: 'Turn the levy on below and it will be added to new bookings.' }}
+          />
+        )}
+      </Panel>
+
+      {canSeeSettings && (
+        <Panel title="Levy settings" description="Changes apply to new bookings. Bookings already made keep the levy they were charged.">
+          {!settings ? (
+            <div role="status" aria-label="Loading" className="space-y-3"><Skeleton className="h-11 w-full" /><Skeleton className="h-11 w-full" /></div>
+          ) : (
+            <form onSubmit={save} className="space-y-4">
+              {saved && <Notice tone="positive">Levy settings saved.</Notice>}
+              {saveError && <Notice tone="critical">{saveError}</Notice>}
+              <label className="flex min-h-11 items-center gap-3 text-sm font-medium">
+                <input type="checkbox" className="size-5" checked={settings.enabled} disabled={!canEdit} onChange={(e) => set({ enabled: e.target.checked })} />
+                Charge a tourism levy on bookings
+              </label>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field label="How it is worked out">
+                  <Select value={settings.levy_type} disabled={!canEdit} onChange={(e) => set({ levy_type: e.target.value as LevyType })}>
+                    <option value="per_night">Per room night</option>
+                    <option value="per_guest_per_night">Per guest per night</option>
+                    <option value="percentage">Percentage of the booking</option>
+                  </Select>
+                </Field>
+                {settings.levy_type === 'percentage' ? (
+                  <Field label="Percentage">
+                    <Input type="number" inputMode="decimal" step="0.01" min={0} max={100} disabled={!canEdit} value={settings.levy_percent} onChange={(e) => set({ levy_percent: Number(e.target.value) })} />
+                  </Field>
+                ) : (
+                  <Field label="Amount in rand">
+                    <Input type="number" inputMode="decimal" step="0.01" min={0} disabled={!canEdit} value={settings.levy_amount} onChange={(e) => set({ levy_amount: Number(e.target.value) })} />
+                  </Field>
+                )}
+                <Field label="No levy for children under" optional hint="Age in years. Leave empty to charge for every child.">
+                  <Input type="number" inputMode="numeric" min={0} disabled={!canEdit} value={settings.exempt_children_under ?? ''} onChange={(e) => set({ exempt_children_under: e.target.value === '' ? null : Number(e.target.value) })} />
+                </Field>
+                <Field label="Name on the invoice">
+                  <Input maxLength={100} disabled={!canEdit} value={settings.levy_name} onChange={(e) => set({ levy_name: e.target.value })} />
+                </Field>
+              </div>
+              <label className="flex min-h-11 items-center gap-3 text-sm">
+                <input type="checkbox" className="size-5" checked={settings.include_in_total} disabled={!canEdit} onChange={(e) => set({ include_in_total: e.target.checked })} />
+                Add the levy to the price the guest pays
+              </label>
+              {canEdit ? <Button type="submit" loading={saving}>Save levy settings</Button> : <p className="text-sm text-muted">Only the owner or a manager can change these.</p>}
+            </form>
+          )}
+        </Panel>
+      )}
     </div>
   );
 }

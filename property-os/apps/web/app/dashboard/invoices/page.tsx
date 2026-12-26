@@ -1,9 +1,11 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, FileText, Download, XCircle } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Button, DataList, Dialog, Field, Money, Notice, PageHeader, Panel, Select, Status } from '../../components/ui';
+import type { Tone } from '../../components/ui';
 import { useAuth } from '../../lib/auth-context';
 import { api } from '../../lib/api';
+import { formatDate } from '../../lib/format';
 
 interface Invoice {
   id: string;
@@ -11,10 +13,6 @@ interface Invoice {
   invoice_type: string;
   status: string;
   issue_date: string;
-  due_date: string;
-  subtotal: number;
-  vat_rate: number;
-  vat_amount: number;
   total: number;
   amount_paid: number;
   currency: string;
@@ -22,160 +20,169 @@ interface Invoice {
   booking: { reference_number: string } | null;
 }
 
+interface Meta {
+  page: number;
+  totalPages: number;
+  total: number;
+}
+
+const STATUS: Record<string, [string, Tone]> = {
+  draft: ['Draft', 'neutral'],
+  issued: ['Unpaid', 'attention'],
+  paid: ['Paid', 'positive'],
+  partially_paid: ['Part paid', 'attention'],
+  overdue: ['Overdue', 'critical'],
+  cancelled: ['Cancelled', 'neutral'],
+};
+
+const TYPE: Record<string, string> = { tax_invoice: 'Tax invoice', proforma: 'Proforma', credit_note: 'Credit note' };
+const typeLabel = (t: string) => TYPE[t] ?? t.replace(/_/g, ' ');
+
 export default function InvoicesPage() {
-  const { property } = useAuth();
-  const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [meta, setMeta] = useState({ page: 1, totalPages: 1, total: 0 });
-  const [loading, setLoading] = useState(true);
+  const { property, can } = useAuth();
+  const propertyId = property?.id;
+  const [invoices, setInvoices] = useState<Invoice[] | null>(null);
+  const [meta, setMeta] = useState<Meta>({ page: 1, totalPages: 1, total: 0 });
   const [status, setStatus] = useState('');
   const [page, setPage] = useState(1);
-  const [fetchError, setFetchError] = useState('');
+  const [error, setError] = useState('');
+  const [cancelling, setCancelling] = useState<Invoice | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [cancelError, setCancelError] = useState('');
 
-  const fetchInvoices = () => {
-    if (!property) return;
-    setLoading(true);
+  const load = useCallback(async () => {
+    if (!propertyId) return;
+    setInvoices(null);
+    setError('');
     const params = new URLSearchParams({ page: String(page), limit: '20' });
     if (status) params.set('status', status);
-    api.get<{ data: Invoice[]; meta: any }>(`/properties/${property.id}/invoices?${params}`)
-      .then((res) => {
-        setInvoices(res.data || []);
-        setMeta(res.meta || { page: 1, totalPages: 1, total: 0 });
-      })
-      .catch((err: any) => { setFetchError(err.message || 'Failed to load invoices'); })
-      .finally(() => setLoading(false));
+    try {
+      const res = await api.get<{ data: Invoice[]; meta: Meta }>(`/properties/${propertyId}/invoices?${params}`);
+      setInvoices(res.data ?? []);
+      setMeta(res.meta ?? { page: 1, totalPages: 1, total: 0 });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Invoices didn't load.");
+    }
+  }, [propertyId, page, status]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const closeCancel = () => {
+    setCancelling(null);
+    setCancelError('');
   };
 
-  useEffect(() => { fetchInvoices(); }, [property, page, status]);
-
-  const cancelInvoice = async (invoiceId: string) => {
-    if (!property || !confirm('Cancel this invoice?')) return;
+  const cancelInvoice = async () => {
+    if (!propertyId || !cancelling) return;
+    setBusy(true);
+    setCancelError('');
     try {
-      await api.patch(`/properties/${property.id}/invoices/${invoiceId}/cancel`);
-      fetchInvoices();
-    } catch (err: any) {
-      alert(err.message);
+      await api.patch(`/properties/${propertyId}/invoices/${cancelling.id}/cancel`);
+      closeCancel();
+      await load();
+    } catch (err) {
+      setCancelError(err instanceof Error ? err.message : "The invoice wasn't cancelled.");
+    } finally {
+      setBusy(false);
     }
   };
 
-  const statusBadge = (s: string) => {
-    const map: Record<string, string> = {
-      draft: 'bg-slate-100 text-slate-600',
-      issued: 'bg-primary/10 text-primary',
-      paid: 'bg-accent/10 text-accent',
-      partially_paid: 'bg-warning/10 text-warning',
-      overdue: 'bg-danger/10 text-danger',
-      cancelled: 'bg-slate-100 text-slate-400',
-    };
-    return map[s] || 'bg-slate-100 text-slate-600';
-  };
-
-  const typeBadge = (t: string) => {
-    if (t === 'credit_note') return 'bg-danger/10 text-danger';
-    if (t === 'proforma') return 'bg-slate-100 text-slate-600';
-    return 'bg-primary/10 text-primary';
-  };
-
-  const formatCurrency = (amount: number, currency: string) => {
-    const symbols: Record<string, string> = { ZAR: 'R', USD: '$', EUR: '€', GBP: '£' };
-    return `${symbols[currency] || currency} ${Number(amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
-  };
+  const canCancel = can('payments:manage');
+  const open = (inv: Invoice) => `/dashboard/invoices/${encodeURIComponent(inv.invoice_number)}`;
 
   return (
-    <div className="max-w-6xl mx-auto">
-      <div className="flex items-center justify-between mb-6">
-        <div>
-          <h2 className="text-2xl font-bold">Invoices</h2>
-          <p className="text-sm text-muted mt-1">Tax invoices, proforma invoices, and credit notes.</p>
-        </div>
-      </div>
+    <div className="mx-auto max-w-5xl space-y-6">
+      <PageHeader title="Invoices" description="Tax invoices, proforma invoices and credit notes. Make one from a booking." />
 
-      {fetchError && <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm">{fetchError}</div>}
-
-      <div className="mb-6">
-        <select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }} className="px-3 py-2 border border-border rounded-lg text-sm">
-          <option value="">All Status</option>
-          <option value="issued">Issued</option>
-          <option value="paid">Paid</option>
-          <option value="partially_paid">Partially Paid</option>
-          <option value="overdue">Overdue</option>
-          <option value="cancelled">Cancelled</option>
-        </select>
-      </div>
-
-      <div className="bg-white rounded-xl border border-border shadow-sm overflow-x-auto">
-        {loading ? (
-          <div className="p-8 text-center text-muted">Loading...</div>
-        ) : invoices.length === 0 ? (
-          <div className="p-12 text-center">
-            <FileText className="mx-auto text-slate-300 mb-3" size={40} />
-            <p className="text-muted">No invoices found.</p>
-            <p className="text-xs text-muted mt-1">Invoices are generated from booking details.</p>
+      <Panel
+        flush
+        title="All invoices"
+        description={status ? `Showing ${STATUS[status]?.[0].toLowerCase() ?? status} invoices, newest first.` : 'Newest first. Open one to print it or save it as a PDF.'}
+        actions={
+          <Field label="Show" className="w-44">
+            <Select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}>
+              <option value="">All invoices</option>
+              <option value="issued">Unpaid</option>
+              <option value="paid">Paid</option>
+              <option value="partially_paid">Part paid</option>
+              <option value="overdue">Overdue</option>
+              <option value="cancelled">Cancelled</option>
+            </Select>
+          </Field>
+        }
+      >
+        <DataList
+          label="Invoices"
+          rows={invoices}
+          rowKey={(i) => i.id}
+          loading={!invoices && !error}
+          error={error}
+          onRetry={load}
+          href={open}
+          openLabel={(i) => `Open invoice ${i.invoice_number}`}
+          empty={{ title: status ? 'No invoices with that status' : 'No invoices yet', body: status ? 'Try a different filter.' : 'Open a booking and choose to make an invoice.' }}
+          columns={[
+            { key: 'number', header: 'Invoice', cell: (i) => i.invoice_number },
+            { key: 'type', header: 'Type', cell: (i) => typeLabel(i.invoice_type) },
+            { key: 'guest', header: 'Billed to', cell: (i) => i.guest_details?.name ?? '–' },
+            { key: 'booking', header: 'Booking', wideOnly: true, cell: (i) => i.booking?.reference_number ?? '–' },
+            { key: 'issued', header: 'Issued', cell: (i) => formatDate(i.issue_date.slice(0, 10)) },
+            { key: 'status', header: 'Status', cell: (i) => <InvoiceStatus value={i.status} /> },
+            { key: 'total', header: 'Total', align: 'right', cell: (i) => <Money amount={i.total} currency={i.currency} /> },
+            {
+              key: 'act',
+              header: '',
+              cell: (i) =>
+                canCancel && i.status !== 'cancelled' ? (
+                  <Button size="sm" variant="quiet" onClick={() => setCancelling(i)} aria-label={`Cancel invoice ${i.invoice_number}`}>Cancel</Button>
+                ) : null,
+            },
+          ]}
+          phone={(i) => ({
+            title: `${i.guest_details?.name ?? i.invoice_number}`,
+            aside: <Money amount={i.total} currency={i.currency} className="font-medium" />,
+            detail: (
+              <>
+                {i.invoice_number} · {typeLabel(i.invoice_type)} · {formatDate(i.issue_date.slice(0, 10))} <InvoiceStatus value={i.status} />
+              </>
+            ),
+          })}
+        />
+        {meta.totalPages > 1 && (
+          <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-3 text-sm text-muted md:px-5">
+            <Button variant="secondary" size="sm" disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous</Button>
+            <span>Page {meta.page} of {meta.totalPages}</span>
+            <Button variant="secondary" size="sm" disabled={page >= meta.totalPages} onClick={() => setPage(page + 1)}>Next</Button>
           </div>
-        ) : (
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-muted border-b border-border">
-                <th className="px-5 py-3 font-medium">Invoice #</th>
-                <th className="px-5 py-3 font-medium">Type</th>
-                <th className="px-5 py-3 font-medium">Booking</th>
-                <th className="px-5 py-3 font-medium">Guest</th>
-                <th className="px-5 py-3 font-medium">Amount</th>
-                <th className="px-5 py-3 font-medium">VAT</th>
-                <th className="px-5 py-3 font-medium">Paid</th>
-                <th className="px-5 py-3 font-medium">Status</th>
-                <th className="px-5 py-3 font-medium">Issued</th>
-                <th className="px-5 py-3 font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {invoices.map((inv) => (
-                <tr key={inv.id} className="border-b border-border last:border-0 hover:bg-slate-50">
-                  <td className="px-5 py-3 font-mono text-xs font-medium">{inv.invoice_number}</td>
-                  <td className="px-5 py-3">
-                    <span className={`inline-block px-2 py-0.5 rounded-full text-xs font-medium capitalize ${typeBadge(inv.invoice_type)}`}>
-                      {inv.invoice_type.replace(/_/g, ' ')}
-                    </span>
-                  </td>
-                  <td className="px-5 py-3 font-mono text-xs">{inv.booking?.reference_number || '—'}</td>
-                  <td className="px-5 py-3 text-xs">{inv.guest_details?.name || '—'}</td>
-                  <td className="px-5 py-3 font-medium">{formatCurrency(inv.total, inv.currency)}</td>
-                  <td className="px-5 py-3 text-muted text-xs">{formatCurrency(inv.vat_amount, inv.currency)} ({inv.vat_rate}%)</td>
-                  <td className="px-5 py-3 text-xs">{formatCurrency(inv.amount_paid, inv.currency)}</td>
-                  <td className="px-5 py-3">
-                    <span className={`inline-block px-2 py-0.5 rounded-full text-xs font-medium capitalize ${statusBadge(inv.status)}`}>
-                      {inv.status.replace(/_/g, ' ')}
-                    </span>
-                  </td>
-                  <td className="px-5 py-3 text-muted">{new Date(inv.issue_date).toLocaleDateString()}</td>
-                  <td className="px-5 py-3">
-                    <div className="flex gap-1">
-                      {inv.status !== 'cancelled' && (
-                        <button
-                          onClick={() => cancelInvoice(inv.id)}
-                          className="p-1.5 rounded text-danger hover:bg-danger/10"
-                          title="Cancel"
-                        >
-                          <XCircle size={16} />
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
         )}
-      </div>
+      </Panel>
 
-      {meta.totalPages > 1 && (
-        <div className="flex items-center justify-between mt-4 text-sm text-muted">
-          <span>Page {meta.page} of {meta.totalPages}</span>
-          <div className="flex gap-2">
-            <button onClick={() => setPage(page - 1)} disabled={page <= 1} className="p-2 rounded border border-border disabled:opacity-40"><ChevronLeft size={16} /></button>
-            <button onClick={() => setPage(page + 1)} disabled={page >= meta.totalPages} className="p-2 rounded border border-border disabled:opacity-40"><ChevronRight size={16} /></button>
+      <Dialog
+        open={!!cancelling}
+        onClose={closeCancel}
+        title={cancelling ? `Cancel invoice ${cancelling.invoice_number}?` : 'Cancel invoice'}
+        footer={
+          <>
+            <Button variant="secondary" onClick={closeCancel}>Keep invoice</Button>
+            <Button variant="danger" loading={busy} onClick={cancelInvoice}>Cancel invoice</Button>
+          </>
+        }
+      >
+        {cancelling && (
+          <div className="space-y-3">
+            <p className="text-sm">
+              {typeLabel(cancelling.invoice_type)} for {cancelling.guest_details?.name ?? 'this guest'},{' '}
+              <Money amount={cancelling.total} currency={cancelling.currency} />. A cancelled invoice stays on record but no longer counts.
+            </p>
+            {cancelError && <Notice tone="critical">{cancelError}</Notice>}
           </div>
-        </div>
-      )}
+        )}
+      </Dialog>
     </div>
   );
+}
+
+function InvoiceStatus({ value }: { value: string }) {
+  const [label, tone] = STATUS[value] ?? [value, 'neutral' as Tone];
+  return <Status value={value} label={label} tone={tone} />;
 }
