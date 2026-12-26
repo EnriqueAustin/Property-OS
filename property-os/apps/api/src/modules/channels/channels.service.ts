@@ -7,6 +7,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { runSerializable } from '../../common/serializable';
+import { generateBookingReference } from '../bookings/booking-reference';
 import { PricingService } from '../pricing/pricing.service';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -482,11 +483,7 @@ export class ChannelsService {
       // are not revenue, so they are priced at zero.
       const isBlock = ChannelsService.BLOCK_SUMMARY.test(event.summary || '');
       const rate = isBlock ? 0 : Number(roomType?.base_price || 0);
-      const year = new Date().getFullYear();
-      const count = await manager.count(Booking, {
-        where: { property_id: channel.property_id },
-      });
-      const refNum = `POS-${year}-${String(count + 1).padStart(4, '0')}`;
+      const refNum = await generateBookingReference(manager);
 
       const booking = manager.create(Booking, {
         property_id: channel.property_id,

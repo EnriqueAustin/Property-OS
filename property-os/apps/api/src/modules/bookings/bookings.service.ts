@@ -8,13 +8,15 @@ import {
   Optional,
   forwardRef,
 } from '@nestjs/common';
+import { LevyType } from '../tourism-levy/entities/tourism-levy-settings.entity';
+import { generateBookingReference } from './booking-reference';
 import { runSerializable } from '../../common/serializable';
 import { AuditService } from '../audit/audit.service';
 import { FolioItem, FolioCategory } from '../frontdesk/entities/folio-item.entity';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, EntityManager, In, Raw, Repository } from 'typeorm';
-import { randomUUID, randomInt } from 'crypto';
+import { randomUUID } from 'crypto';
 import { Booking, BookingSource, BookingStatus } from './entities/booking.entity';
 import { Guest } from './entities/guest.entity';
 import { RoomAvailability, AvailabilityStatus } from '../inventory/entities/room-availability.entity';
@@ -59,6 +61,8 @@ export interface AgreedQuote {
 
 export interface CreateBookingOpts {
   quote?: AgreedQuote;
+  /** What a booking site already agreed with the guest, per room (same order as roomIds). */
+  roomTotals?: number[];
   /** Run inside the booking transaction, before anything else and just before commit. */
   beforeCreate?: (manager: EntityManager) => Promise<void>;
   afterCreate?: (manager: EntityManager, booking: Booking) => Promise<void>;
@@ -241,6 +245,8 @@ export class BookingsService {
 
         const subtotal = opts.quote
           ? opts.quote.total
+          : opts.roomTotals
+          ? opts.roomTotals[idx]
           : await this.priceStay(
               room.room_type_id, dto.propertyId, dto.checkIn, nights, guestCount, modifier,
             );
@@ -285,6 +291,7 @@ export class BookingsService {
           dto.propertyId, opts.promoCode, roomSubtotal,
         );
         totalDiscount = this.round2(Number(applied.discountAmount) || 0);
+        await this.promosService.redeem(manager, dto.propertyId, opts.promoCode);
       }
 
       // ---- Total guards (C3) ----
@@ -333,7 +340,7 @@ export class BookingsService {
         const overrideNote = overrideTotals
           ? `Price override: total set to ${totalPrice.toFixed(2)} (calculated ${this.round2(net + p.extras).toFixed(2)}) by user ${opts.overrideBy ?? 'unknown'}`
           : null;
-        const refNumber = await this.generateRefNumber(manager);
+        const refNumber = await generateBookingReference(manager);
 
         const booking = manager.create(Booking, {
           property_id: dto.propertyId,
@@ -508,6 +515,18 @@ export class BookingsService {
     const settings = await this.tourismLevyService.getSettings(propertyId);
     if (!settings.enabled || settings.include_in_total === false) return 0;
     return this.tourismLevyService.calculateLevy(settings, nights, guestCount, total).levyAmount;
+  }
+
+  /** The levy as a fixed amount plus a percentage of the stay, for pages that total as the guest chooses. */
+  private async publicLevy(propertyId: string, nights: number, guestCount: number) {
+    const settings = await this.tourismLevyService.getSettings(propertyId);
+    if (!settings?.enabled || settings.include_in_total === false) return null;
+    const { levyAmount, rate } = this.tourismLevyService.calculateLevy(settings, nights, guestCount, 0);
+    return {
+      name: settings.levy_name,
+      fixed: levyAmount,
+      percent: settings.levy_type === LevyType.PERCENTAGE ? rate : 0,
+    };
   }
 
   /** Books any free room of the quoted type at the agreed price. Pending until the deposit is paid. */
@@ -789,6 +808,7 @@ export class BookingsService {
       checkOut,
       nights,
       availableRooms: result,
+      levy: await this.publicLevy(property.id, nights, guests ?? 1),
     };
   }
 
@@ -1872,30 +1892,6 @@ export class BookingsService {
       if (blocked === 0) return room;
     }
     throw new ConflictException(`No rooms of type ${roomTypeId} available for the selected dates`);
-  }
-
-  // Unambiguous alphabet: no 0/O, no 1/I to avoid transcription errors.
-  private static readonly REF_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-
-  private randomReference(): string {
-    const alphabet = BookingsService.REF_ALPHABET;
-    const block = () =>
-      Array.from({ length: 4 }, () => alphabet[randomInt(alphabet.length)]).join('');
-    return `${block()}-${block()}`;
-  }
-
-  // Generates a random, unguessable booking reference (e.g. K7QX-92PM).
-  // Retries on the (extremely unlikely) unique-constraint collision.
-  private async generateRefNumber(manager: any): Promise<string> {
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const ref = this.randomReference();
-      const existing = await manager.query(
-        `SELECT 1 FROM bookings WHERE reference_number = $1 LIMIT 1`,
-        [ref],
-      );
-      if (!existing || existing.length === 0) return ref;
-    }
-    throw new ConflictException('Could not generate a unique booking reference');
   }
 
   /** Prices a stay for one room type, applying the same rules as search. */

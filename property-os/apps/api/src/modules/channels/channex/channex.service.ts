@@ -1,6 +1,7 @@
 import {
   HttpException,
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -8,14 +9,19 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { isUUID } from 'class-validator';
-import { ILike, Not, Repository } from 'typeorm';
+import { ILike, IsNull, MoreThan, Not, Repository } from 'typeorm';
 import { ChannexClient } from './channex.client';
 import {
   ChannexAvailabilityValue,
   ChannexRestrictionValue,
   ChannexRevisionAttributes,
+  ChannexRevisionRoom,
   ChannexResource,
 } from './channex.types';
+import { Cron, CronExpression } from '@nestjs/schedule';
+import { runExclusive } from '../../../common/locks/lock.service';
+import { AlertsService } from '../../alerts/alerts.service';
+import { AlertSeverity, AlertType } from '../../alerts/entities/smart-alert.entity';
 import { Channel, ChannelStatus, ChannelType } from '../entities/channel.entity';
 import { ChannelMapping } from '../entities/channel-mapping.entity';
 import { SyncLog, SyncDirection, SyncStatus } from '../entities/sync-log.entity';
@@ -32,6 +38,7 @@ import {
 import { Property } from '../../properties/entities/property.entity';
 import { BookingsService } from '../../bookings/bookings.service';
 import { Booking, BookingStatus } from '../../bookings/entities/booking.entity';
+import { CreateBookingDto } from '../../bookings/dto/create-booking.dto';
 
 const FULL_SYNC_DAYS = 365;
 
@@ -70,6 +77,7 @@ export class ChannexService {
     private readonly availabilityRepo: Repository<RoomAvailability>,
     @InjectRepository(Property)
     private readonly propertiesRepo: Repository<Property>,
+    private readonly alerts: AlertsService,
   ) {}
 
   // --- Channel helpers ------------------------------------------------------
@@ -385,8 +393,37 @@ export class ChannexService {
 
   // --- Pull bookings (polling fallback) -------------------------------------
 
+  /** Webhooks can be missed, and failed revisions need another try. */
+  @Cron(CronExpression.EVERY_5_MINUTES)
+  async pollAllChannels(): Promise<void> {
+    if (!this.client.isConfigured()) return;
+    const channels = await this.channelsRepo.find({
+      where: { type: ChannelType.CHANNEX, status: ChannelStatus.ACTIVE },
+    });
+    for (const channel of channels) {
+      if (!channel.channex_property_id) continue;
+      await this.pollIfFree(channel).catch((err) =>
+        this.logger.error(`Scheduled Channex poll failed for ${channel.id}: ${err.message}`),
+      );
+    }
+  }
+
   /** Poll the Channex booking-revisions feed and process each new revision. */
   async pollRevisions(channelId: string, propertyId: string): Promise<SyncLog> {
+    const channel = await this.getChannexChannel(channelId, propertyId);
+    const log = await this.pollIfFree(channel);
+    if (!log) throw new ConflictException('This channel is already syncing. Try again in a minute.');
+    return log;
+  }
+
+  /** One poll per channel at a time: two together would book the same reservation twice. */
+  private pollIfFree(channel: Channel): Promise<SyncLog | undefined> {
+    return runExclusive(`channex:poll:${channel.id}`, 10 * 60 * 1000, () =>
+      this.pollFeed(channel.id, channel.property_id),
+    );
+  }
+
+  private async pollFeed(channelId: string, propertyId: string): Promise<SyncLog> {
     const channel = await this.getChannexChannel(channelId, propertyId);
     const start = Date.now();
     const log = this.syncLogsRepo.create({
@@ -452,16 +489,22 @@ export class ChannexService {
     const channels = await this.channelsRepo.find({
       where: {
         type: ChannelType.CHANNEX,
-        ...(propertyId ? { property_id: propertyId } : {}),
+        // Channex sends its own property id; our setup instructions may add ours.
+        ...(propertyId ? { channex_property_id: propertyId } : {}),
       },
-      relations: ['mappings'],
     });
+    if (propertyId && isUUID(propertyId)) {
+      const ours = await this.channelsRepo.find({
+        where: { type: ChannelType.CHANNEX, property_id: propertyId },
+      });
+      channels.push(...ours.filter((c) => !channels.some((x) => x.id === c.id)));
+    }
 
     let processed = 0;
     for (const channel of channels) {
       if (!channel.channex_property_id) continue;
-      const log = await this.pollRevisions(channel.id, channel.property_id);
-      processed += log.bookings_imported;
+      const log = await this.pollIfFree(channel);
+      processed += log?.bookings_imported ?? 0;
     }
     return { processed };
   }
@@ -475,10 +518,25 @@ export class ChannexService {
     const attrs = resource.attributes;
     const revisionId = attrs.revision_id || resource.id;
 
-    // Idempotency: claim the revision id. If it already exists, skip.
     const existing = await this.revisionsRepo.findOne({ where: { revision_id: revisionId } });
     if (existing && existing.processing_status === ChannexRevisionProcessing.PROCESSED) {
       return 'skipped';
+    }
+
+    // A later change to the same reservation has been handled since this one failed.
+    if (existing) {
+      const newer = await this.revisionsRepo.findOne({
+        where: {
+          channex_booking_id: attrs.unique_id,
+          property_id: channel.property_id,
+          created_at: MoreThan(existing.created_at),
+        },
+      });
+      if (newer) {
+        existing.processing_status = ChannexRevisionProcessing.SKIPPED;
+        await this.revisionsRepo.save(existing);
+        return 'skipped';
+      }
     }
 
     const ledger =
@@ -507,11 +565,13 @@ export class ChannexService {
           : ChannexRevisionProcessing.PROCESSED;
       if (outcome === 'conflict') {
         ledger.error_message = 'Overbooking / no available room for Channex reservation';
+        await this.alertConflict(channel, attrs);
       }
       await this.revisionsRepo.save(ledger);
       return outcome;
     } catch (err: any) {
       ledger.processing_status = ChannexRevisionProcessing.FAILED;
+      ledger.booking_id = null as unknown as string; // may point at a booking that was rolled back
       ledger.error_message = err.message;
       await this.revisionsRepo.save(ledger);
       this.logger.error(
@@ -525,41 +585,41 @@ export class ChannexService {
     channel: Channel,
     attrs: ChannexRevisionAttributes,
     ledger: ChannexRevision,
-  ): Promise<'imported' | 'cancelled' | 'conflict'> {
-    // If we already created a booking for this reservation (an earlier revision),
-    // a "modified" revision cancels the old one and creates a fresh one.
-    const prior = await this.revisionsRepo.findOne({
-      where: {
-        channex_booking_id: attrs.unique_id,
-        property_id: channel.property_id, // N8: tenant-scoped
-        processing_status: ChannexRevisionProcessing.PROCESSED,
-      },
-      order: { created_at: 'DESC' },
-    });
-    if (prior?.booking_id) {
-      await this.safeCancelBooking(prior.booking_id, channel.property_id, 'Modified via Channel');
-    }
-
-    const room = attrs.rooms?.[0];
-    const checkIn = attrs.arrival_date || room?.checkin_date;
-    const checkOut = attrs.departure_date || room?.checkout_date;
+  ): Promise<'imported' | 'conflict'> {
+    const rooms: Array<ChannexRevisionRoom | undefined> = attrs.rooms?.length ? attrs.rooms : [undefined];
+    const checkIn = attrs.arrival_date || rooms[0]?.checkin_date;
+    const checkOut = attrs.departure_date || rooms[0]?.checkout_date;
     if (!checkIn || !checkOut) {
       throw new Error('Channex revision is missing arrival/departure dates');
     }
-
-    // Resolve the PropertyOS room type from the Channex room type id on the room.
-    const mapping = this.resolveMapping(channel, room?.room_type_id, room?.rate_plan_id);
-    if (!mapping) {
-      throw new Error('No PropertyOS room-type mapping for this Channex reservation');
+    if (rooms.some((r) => (r?.checkin_date ?? checkIn) !== checkIn || (r?.checkout_date ?? checkOut) !== checkOut)) {
+      throw new Error('The rooms in this reservation have different dates. Add it by hand.');
     }
 
-    const availableRoom = await this.findAvailableRoom(mapping.room_type_id, checkIn, checkOut);
-    if (!availableRoom) {
-      // Overbooking: GiST constraint would reject this. Record and report.
-      this.logger.warn(
-        `Channex overbooking: no available ${mapping.room_type_id} room for ${checkIn}..${checkOut} (reservation ${attrs.unique_id})`,
-      );
-      return 'conflict';
+    // A modification replaces the bookings an earlier revision made.
+    const previousBookings = await this.bookingsOfReservation(channel, attrs.unique_id);
+    if (previousBookings.some((b) => ![BookingStatus.PENDING, BookingStatus.CONFIRMED].includes(b.status))) {
+      return 'conflict'; // already checked in or out: a person has to change it
+    }
+    const previous = previousBookings.map((b) => b.id);
+    const roomIds: string[] = [];
+    for (const room of rooms) {
+      const mapping = this.resolveMapping(channel, room?.room_type_id, room?.rate_plan_id);
+      if (!mapping) {
+        throw new Error('No PropertyOS room-type mapping for this Channex reservation');
+      }
+      const free = await this.findAvailableRoom(mapping.room_type_id, checkIn, checkOut, roomIds, previous);
+      if (!free) {
+        this.logger.warn(
+          `Channex overbooking: no available ${mapping.room_type_id} room for ${checkIn}..${checkOut} (reservation ${attrs.unique_id})`,
+        );
+        return 'conflict'; // any earlier booking stays as it was
+      }
+      roomIds.push(free.id);
+    }
+
+    for (const id of previous) {
+      await this.safeCancelBooking(id, channel.property_id, 'Modified via Channel');
     }
 
     const guestName = [attrs.customer?.name, attrs.customer?.surname]
@@ -567,33 +627,47 @@ export class ChannexService {
       .join(' ')
       .trim() || 'Channel Guest';
     const [firstName, ...rest] = guestName.split(' ');
+    const guestCounts = rooms.map(
+      (r) => (r?.occupancy?.adults || 0) + (r?.occupancy?.children || 0) || 1,
+    );
 
     try {
-      const created = await this.bookingsService.createBooking({
-        propertyId: channel.property_id,
-        roomId: availableRoom.id,
-        checkIn,
-        checkOut,
-        guest: {
-          firstName: firstName || 'Channel',
-          lastName: rest.join(' ') || 'Guest',
-          email: attrs.customer?.mail || undefined,
-          phone: attrs.customer?.phone || undefined,
-          country: attrs.customer?.country || undefined,
+      const created = await this.bookingsService.createBooking(
+        {
+          propertyId: channel.property_id,
+          ...(roomIds.length > 1 ? { roomIds } : { roomId: roomIds[0] }),
+          checkIn,
+          checkOut,
+          guest: {
+            firstName: firstName || 'Channel',
+            lastName: rest.join(' ') || 'Guest',
+            email: attrs.customer?.mail || undefined,
+            phone: attrs.customer?.phone || undefined,
+            country: attrs.customer?.country || undefined,
+          },
+          guestCount: guestCounts[0],
+          source: mapOtaToSource(attrs.ota_name),
+          specialRequests: attrs.notes || undefined,
+          internalNotes: `Channex ${attrs.ota_name || 'OTA'} ref ${attrs.ota_reservation_code || attrs.unique_id}`,
+        } as unknown as CreateBookingDto,
+        {
+          guestCounts,
+          roomTotals: await this.agreedRoomTotals(channel, attrs, rooms),
+          // Saved with the booking, so a crash cannot leave a booking we would import again.
+          afterCreate: async (manager, booking) => {
+            ledger.booking_id = booking.id;
+            ledger.processing_status = ChannexRevisionProcessing.PROCESSED;
+            await manager.save(ChannexRevision, ledger);
+          },
         },
-        guestCount:
-          (room?.occupancy?.adults || 0) + (room?.occupancy?.children || 0) || 1,
-        source: mapOtaToSource(attrs.ota_name),
-        specialRequests: attrs.notes || undefined,
-        internalNotes: `Channex ${attrs.ota_name || 'OTA'} ref ${attrs.ota_reservation_code || attrs.unique_id}`,
-      } as any);
+      );
 
-      const booking = Array.isArray(created) ? created[0] : created;
-      ledger.booking_id = booking?.id;
+      ledger.booking_id = (Array.isArray(created) ? created[0] : created)?.id;
       return 'imported';
     } catch (err: any) {
       // Only a refusal by the booking rules is a conflict; anything else may work next time.
-      if (!(err instanceof HttpException)) throw err;
+      // Once the earlier booking is cancelled, giving up would leave the guest with nothing.
+      if (!(err instanceof HttpException) || previous.length) throw err;
       this.logger.warn(
         `Channex booking create rejected (reservation ${attrs.unique_id}): ${err.message}`,
       );
@@ -601,25 +675,73 @@ export class ChannexService {
     }
   }
 
+  /** Active local bookings made for a Channex reservation, one per room. */
+  private async bookingsOfReservation(channel: Channel, reservationId: string): Promise<Booking[]> {
+    const prior = await this.revisionsRepo.findOne({
+      where: {
+        channex_booking_id: reservationId,
+        property_id: channel.property_id, // N8: tenant-scoped
+        processing_status: ChannexRevisionProcessing.PROCESSED,
+        booking_id: Not(IsNull()),
+      },
+      order: { created_at: 'DESC' },
+    });
+    if (!prior?.booking_id) return [];
+    const first = await this.bookingsService.getBooking(prior.booking_id, channel.property_id);
+    const all = first.group_id
+      ? await this.bookingsService.getBookingGroup(first.group_id, channel.property_id)
+      : [first];
+    return all.filter((b) => b.status !== BookingStatus.CANCELLED);
+  }
+
+  /** The price the guest agreed on the booking site, or undefined to use our own rates. */
+  private async agreedRoomTotals(
+    channel: Channel,
+    attrs: ChannexRevisionAttributes,
+    rooms: Array<ChannexRevisionRoom | undefined>,
+  ): Promise<number[] | undefined> {
+    if (attrs.currency) {
+      const property = await this.propertiesRepo.findOne({ where: { id: channel.property_id } });
+      if (property?.currency && property.currency !== attrs.currency) return undefined;
+    }
+    const perRoom = rooms.map((r) => Number(r?.amount));
+    if (perRoom.every((n) => n > 0)) return perRoom;
+    const cents = Math.round(Number(attrs.amount) * 100);
+    if (!(cents > 0)) return undefined;
+    const share = Math.floor(cents / rooms.length);
+    return rooms.map((_, i) => (i ? share : cents - share * (rooms.length - 1)) / 100);
+  }
+
+  private async alertConflict(channel: Channel, attrs: ChannexRevisionAttributes): Promise<void> {
+    const guest = [attrs.customer?.name, attrs.customer?.surname].filter(Boolean).join(' ') || 'A guest';
+    const site = attrs.ota_name || 'a booking site';
+    try {
+      await this.alerts.raiseAlert(
+        channel.property_id,
+        AlertType.CHANNEL_CONFLICT,
+        {
+          title: `A booking from ${site} needs your attention`,
+          message: `${guest} booked or changed a stay on ${site} (${attrs.arrival_date ?? '?'} to ${attrs.departure_date ?? '?'}), but it could not be saved here. Either no matching room is free or the guest has already checked in.`,
+          severity: AlertSeverity.CRITICAL,
+          metadata: { reservation: attrs.unique_id },
+          suggestedAction: 'Check the stay on the booking site, then free a room or change the booking by hand.',
+        },
+        `channex:${attrs.revision_id || attrs.unique_id}`,
+      );
+    } catch (err: any) {
+      this.logger.error(`Channel conflict alert failed: ${err.message}`);
+    }
+  }
+
   private async applyCancellation(
     channel: Channel,
     attrs: ChannexRevisionAttributes,
   ): Promise<'cancelled' | 'skipped'> {
-    const prior = await this.revisionsRepo.findOne({
-      where: {
-        channex_booking_id: attrs.unique_id,
-        property_id: channel.property_id, // N8: tenant-scoped
-        processing_status: ChannexRevisionProcessing.PROCESSED,
-      },
-      order: { created_at: 'DESC' },
-    });
-    if (!prior?.booking_id) return 'skipped';
-    const ok = await this.safeCancelBooking(
-      prior.booking_id,
-      channel.property_id,
-      'Cancelled via Channel',
-    );
-    return ok ? 'cancelled' : 'skipped';
+    let cancelled = false;
+    for (const { id } of await this.bookingsOfReservation(channel, attrs.unique_id)) {
+      if (await this.safeCancelBooking(id, channel.property_id, 'Cancelled via Channel')) cancelled = true;
+    }
+    return cancelled ? 'cancelled' : 'skipped';
   }
 
   private async safeCancelBooking(
@@ -631,7 +753,8 @@ export class ChannexService {
       await this.bookingsService.cancelBooking(bookingId, { reason }, propertyId);
       return true;
     } catch (err: any) {
-      // Already cancelled / checked out / invalid transition — not fatal.
+      if (!(err instanceof HttpException)) throw err;
+      // Already checked in or out: a person has to decide.
       this.logger.warn(`Channex cancel of booking ${bookingId} skipped: ${err.message}`);
       return false;
     }
@@ -659,6 +782,8 @@ export class ChannexService {
     roomTypeId: string,
     checkIn: string,
     checkOut: string,
+    taken: string[],
+    replacing: string[],
   ): Promise<Room | null> {
     const rooms = await this.roomsRepo.find({
       where: { room_type_id: roomTypeId, is_active: true },
@@ -666,14 +791,16 @@ export class ChannexService {
     const dates = this.dateRangeExclusiveEnd(checkIn, checkOut);
     if (dates.length === 0) return null;
 
-    for (const room of rooms) {
-      const conflicts = await this.availabilityRepo
+    for (const room of rooms.filter((r) => !taken.includes(r.id))) {
+      const query = this.availabilityRepo
         .createQueryBuilder('a')
         .where('a.room_id = :roomId', { roomId: room.id })
         .andWhere('a.date IN (:...dates)', { dates })
-        .andWhere('a.status != :available', { available: AvailabilityStatus.AVAILABLE })
-        .getCount();
-      if (conflicts === 0) return room;
+        .andWhere('a.status != :available', { available: AvailabilityStatus.AVAILABLE });
+      if (replacing.length) {
+        query.andWhere('(a.booking_id IS NULL OR a.booking_id NOT IN (:...replacing))', { replacing });
+      }
+      if ((await query.getCount()) === 0) return room;
     }
     return null;
   }

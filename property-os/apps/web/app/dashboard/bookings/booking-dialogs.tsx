@@ -60,7 +60,9 @@ export function CancelDialog({ booking, onClose, onDone }: DialogProps) {
 
 export function PaymentDialog({ booking, owed, onClose, onDone }: DialogProps & { owed: number | null }) {
   const { property } = useAuth();
-  const suggested = owed && owed > 0 ? owed : Number(booking.total_price);
+  const due = owed && owed > 0 ? owed : Number(booking.total_price);
+  const deposit = Number(booking.deposit_amount) || 0;
+  const suggested = booking.status === 'pending' && deposit > 0 ? Math.min(deposit, due) : due;
   const [amount, setAmount] = useState(String(suggested));
   const [paymentType, setPaymentType] = useState(booking.status === 'pending' ? 'deposit' : 'balance');
   const [provider, setProvider] = useState('cash');

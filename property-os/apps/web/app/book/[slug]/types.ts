@@ -45,6 +45,7 @@ export interface Availability {
   checkOut: string;
   nights: number;
   availableRooms: AvailableRoom[];
+  levy?: { name: string; fixed: number; percent: number } | null;
 }
 
 export interface RatePlan {

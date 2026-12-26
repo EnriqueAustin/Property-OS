@@ -5,7 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { runSerializable } from '../../common/serializable';
+import { isRetryableConflict, runSerializable } from '../../common/serializable';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, EntityManager, Repository } from 'typeorm';
@@ -566,8 +566,7 @@ export class FrontdeskService {
         adjustment: fromCents(adjustmentCents),
       };
     }).catch((err: any) => {
-      // 40001 = serialization failure from a concurrent booking on the same room.
-      if (err?.code === '40001') {
+      if (isRetryableConflict(err)) {
         throw new ConflictException({
           code: 'BOOK_DOUBLE_BOOKING',
           message: 'Room was just taken by another booking, please retry',

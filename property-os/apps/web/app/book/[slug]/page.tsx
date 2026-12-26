@@ -89,7 +89,7 @@ export default function BookingPage() {
 
   const chosenExtras = useMemo(() => extras.filter((e) => pickedExtras.has(e.id)), [extras, pickedExtras]);
   const totals = useMemo(
-    () => (choice && property && availability ? computeTotals({ choice, extras: chosenExtras, nights: availability.nights, guests, promo, property }) : null),
+    () => (choice && property && availability ? computeTotals({ choice, extras: chosenExtras, nights: availability.nights, guests, promo, property, levy: availability.levy }) : null),
     [choice, property, availability, chosenExtras, guests, promo],
   );
   const extraPrices = useMemo(
@@ -160,7 +160,7 @@ export default function BookingPage() {
           propertySlug: slug,
           code: promo.code.trim(),
           nights: availability.nights,
-          totalAmount: totals.total + totals.discount,
+          totalAmount: totals.room + totals.planChange,
         },
       });
       const label = data.discountType === 'percentage' ? `${data.discountValue}%` : `R${data.discountValue}`;

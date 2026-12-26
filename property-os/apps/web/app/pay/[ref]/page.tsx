@@ -47,11 +47,16 @@ export default function PaymentPage() {
 
   const loadBooking = useCallback(async (sessionToken: string) => {
     const data = await guestRequest<PayBooking>('/public/bookings/details', { token: sessionToken });
+    if (data.referenceNumber.toUpperCase() !== decodeURIComponent(ref).toUpperCase()) {
+      setNotice('');
+      setPhase('sign-in');
+      return;
+    }
     setBooking(data);
     if (data.guest?.email) setEmail(data.guest.email);
     setToken(sessionToken);
     setPhase('ready');
-  }, []);
+  }, [ref]);
 
   useEffect(() => {
     const url = new URL(window.location.href);

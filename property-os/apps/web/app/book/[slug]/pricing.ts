@@ -1,4 +1,4 @@
-import type { Choice, Extra, Promo, PropertyInfo, RatePlan } from './types';
+import type { Availability, Choice, Extra, Promo, PropertyInfo, RatePlan } from './types';
 
 export const guestCount = (adults: number, children: number) => adults + children;
 
@@ -39,6 +39,7 @@ export interface Totals {
   planChange: number;
   extras: number;
   discount: number;
+  levy: number;
   total: number;
   deposit: number;
   balance: number;
@@ -51,21 +52,23 @@ interface TotalsInput {
   guests: number;
   promo: Promo;
   property: PropertyInfo;
+  levy: Availability['levy'];
 }
 
-export function computeTotals({ choice, extras, nights, guests, promo, property }: TotalsInput): Totals {
+export function computeTotals({ choice, extras, nights, guests, promo, property, levy }: TotalsInput): Totals {
   const room = choice.room.totalPrice;
   const withPlan = planTotal(room, choice.plan);
   const extrasTotal = extras.reduce((sum, e) => sum + extraPrice(e, nights, guests), 0);
-  const subtotal = withPlan + extrasTotal;
 
   let discount = 0;
   if (promo.valid && promo.discount) {
-    discount = promo.discount.type === 'percentage' ? round2((subtotal * promo.discount.value) / 100) : Math.min(promo.discount.value, subtotal);
+    discount = promo.discount.type === 'percentage' ? round2((withPlan * promo.discount.value) / 100) : Math.min(promo.discount.value, withPlan);
   }
-  const total = subtotal - discount;
-  const deposit = property.depositRequired ? round2((total * property.depositPercentage) / 100) : 0;
-  return { room, planChange: withPlan - room, extras: extrasTotal, discount, total, deposit, balance: total - deposit };
+  const stay = round2(withPlan + extrasTotal - discount);
+  const levyAmount = levy ? round2(levy.fixed + (stay * levy.percent) / 100) : 0;
+  const total = round2(stay + levyAmount);
+  const deposit = property.depositRequired ? round2((stay * property.depositPercentage) / 100) : 0;
+  return { room, planChange: withPlan - room, extras: extrasTotal, discount, levy: levyAmount, total, deposit, balance: round2(total - deposit) };
 }
 
 export function cancellationLabel(policy: string): string {

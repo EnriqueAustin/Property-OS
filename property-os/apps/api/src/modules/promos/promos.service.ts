@@ -4,7 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { EntityManager, Repository } from 'typeorm';
 import { PromoCode, DiscountType } from './entities/promo-code.entity';
 import { Property } from '../properties/entities/property.entity';
 import { CreatePromoCodeDto, UpdatePromoCodeDto } from './dto/promo-code.dto';
@@ -122,6 +122,19 @@ export class PromosService {
     };
   }
 
+  /** Counts one use, inside the booking's transaction so a failed booking gives it back. */
+  async redeem(manager: EntityManager, propertyId: string, code: string): Promise<void> {
+    const result = await manager
+      .createQueryBuilder()
+      .update(PromoCode)
+      .set({ usage_count: () => 'usage_count + 1' })
+      .where('property_id = :propertyId AND code = :code', { propertyId, code: code.toUpperCase() })
+      .andWhere('(COALESCE(usage_limit, 0) = 0 OR usage_count < usage_limit)')
+      .execute();
+    if (!result.affected) throw new BadRequestException('Promo code usage limit reached');
+  }
+
+  /** Works out the discount only; see redeem() for counting the use. */
   async applyDiscount(
     propertyId: string,
     code: string,
@@ -140,9 +153,6 @@ export class PromosService {
     }
     // Never discount below zero, whatever the stored value is.
     discountAmount = Math.max(0, Math.min(discountAmount, totalPrice));
-
-    promo.usage_count += 1;
-    await this.promosRepo.save(promo);
 
     return {
       discountedPrice: Math.round((totalPrice - discountAmount) * 100) / 100,

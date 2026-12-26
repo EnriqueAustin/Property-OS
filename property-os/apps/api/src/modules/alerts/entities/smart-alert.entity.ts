@@ -16,6 +16,7 @@ export enum AlertType {
   HIGH_CANCELLATION = 'high_cancellation',
   REVENUE_DROP = 'revenue_drop',
   INVOICE_FAILED = 'invoice_failed',
+  CHANNEL_CONFLICT = 'channel_conflict',
 }
 
 export enum AlertSeverity {

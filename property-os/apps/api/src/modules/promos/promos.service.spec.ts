@@ -263,14 +263,12 @@ describe('PromosService', () => {
       expect(result.discountedPrice).toBe(0);
     });
 
-    it('should increment usage_count on apply', async () => {
-      const promo = mockPromo({ usage_count: 3 });
-      promosRepo.findOne.mockResolvedValue(promo);
-      promosRepo.save.mockImplementation((data) => Promise.resolve(data));
+    it('does not count a use when only working out the discount', async () => {
+      promosRepo.findOne.mockResolvedValue(mockPromo({ usage_count: 3 }));
 
       await service.applyDiscount('prop-1', 'SAVE20', 1000);
 
-      expect(promosRepo.save).toHaveBeenCalledWith(expect.objectContaining({ usage_count: 4 }));
+      expect(promosRepo.save).not.toHaveBeenCalled();
     });
 
     it('should return unchanged price when promo not found', async () => {

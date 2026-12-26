@@ -55,6 +55,7 @@ const freezeTime = (iso: string) =>
 const mockPromosService = {
   validate: jest.fn().mockResolvedValue({ valid: false }),
   applyDiscount: jest.fn(),
+  redeem: jest.fn(),
 };
 
 const mockTourismLevyService = {

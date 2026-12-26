@@ -52,7 +52,7 @@ const book = (house: House, from: number) =>
       guest: { firstName: 'Thandi', lastName: `Guest ${from}` },
     });
 
-const bookOnline = (house: House, from: number, email: string) =>
+const bookOnline = (house: House, from: number, email: string, promoCode?: string) =>
   http(app)
     .post('/api/public/bookings')
     .send({
@@ -62,6 +62,7 @@ const bookOnline = (house: House, from: number, email: string) =>
       checkOut: day(from + 1),
       guestCount: 1,
       guest: { firstName: 'Priya', lastName: 'Online', email },
+      promoCode,
     });
 
 describeWithDb('Booking safety', () => {
@@ -88,6 +89,44 @@ describeWithDb('Booking safety', () => {
     const statuses = (await Promise.all(Array.from({ length: 5 }, () => book(a, 60)))).map((r) => r.status);
     expect(statuses.filter((s) => s === 201)).toHaveLength(1);
     expect(statuses.filter((s) => s >= 500)).toHaveLength(0);
+  });
+
+  it('counts a promo code once per booking, and not for a booking that failed', async () => {
+    const promo = await insert('PromoCode', {
+      property_id: a.id,
+      code: 'ONCE',
+      discount_type: 'percentage',
+      discount_value: 10,
+      usage_limit: 1,
+    });
+    const used = async () =>
+      ((await db.getRepository('PromoCode').findOneByOrFail({ id: promo.id })) as Json).usage_count;
+    const statuses = (
+      await Promise.all([90, 92, 94].map((from) => bookOnline(a, from, `promo${from}@example.com`, 'ONCE')))
+    ).map((r) => r.status);
+    expect(statuses.sort()).toEqual([201, 400, 400]);
+    expect(await used()).toBe(1);
+  });
+
+  it('tells the guest about the tourism levy before they book', async () => {
+    await db.getRepository('TourismLevySettings').upsert(
+      {
+        property_id: b.id,
+        enabled: true,
+        levy_name: 'Tourism levy',
+        levy_type: 'percentage',
+        levy_percent: 2,
+        include_in_total: true,
+      },
+      ['property_id'],
+    );
+    const res = await http(app)
+      .get(`/api/public/properties/${b.slug}/availability`)
+      .query({ checkIn: day(100), checkOut: day(101), guests: 1 })
+      .expect(200);
+    expect(res.body.data.levy).toEqual({ name: 'Tourism levy', fixed: 0, percent: 2 });
+    const booked = (await bookOnline(b, 100, 'levy@example.com').expect(201)).body.data;
+    expect(booked.grandTotal).toBe(1020);
   });
 
   it('numbers invoices one after the other', async () => {
@@ -124,11 +163,20 @@ describeWithDb('Booking safety', () => {
     const guest = await insert('Guest', { property_id: b.id, first_name: 'Lindiwe', last_name: 'Dube', email });
     const own = await insert('Enquiry', { ...person, property_id: b.id });
     const elsewhere = await insert('Enquiry', { ...person, property_id: a.id });
+    const ownerEmail = await insert('Notification', {
+      property_id: b.id,
+      recipient_type: 'owner',
+      channel: 'email',
+      template: 'smart_alert',
+      subject: 'New enquiry from Lindiwe Dube',
+      body: `Lindiwe Dube <a href="http://x/dashboard/enquiries/${own.id}">Open</a>`,
+    });
 
     await app.get(PopiaService).performErasure(guest.id);
 
     const read = (id: string) => db.getRepository('Enquiry').findOneByOrFail({ id }) as Promise<Json>;
     expect(await read(own.id)).toMatchObject({ guest_name: 'Anonymised Guest', email: null, phone: null, message: null });
+    expect(await db.getRepository('Notification').findOneByOrFail({ id: ownerEmail.id })).toMatchObject({ subject: '[erased]', body: '[erased]' });
     expect(await read(elsewhere.id)).toMatchObject({ guest_name: 'Lindiwe Dube', email });
   });
 });

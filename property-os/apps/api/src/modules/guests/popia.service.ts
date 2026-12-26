@@ -447,6 +447,10 @@ export class PopiaService {
          ), quotes AS (
            UPDATE enquiry_quotes SET note = NULL, emailed_to = NULL
            WHERE enquiry_id IN (SELECT id FROM mine)
+         ), owner_emails AS (
+           UPDATE notifications n SET subject = '[erased]', body = '[erased]'
+           FROM mine
+           WHERE n.property_id = $2 AND n.body LIKE '%/dashboard/enquiries/' || mine.id::text || '%'
          )
          UPDATE enquiries
          SET guest_name = 'Anonymised Guest', email = NULL, phone = NULL,

@@ -1,3 +1,4 @@
+import { AlertsModule } from '../alerts/alerts.module';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ChannelsService } from './channels.service';
@@ -29,6 +30,7 @@ import { ChannexEventListener } from './channex/channex-event.listener';
     BookingsModule,
     InventoryModule,
     PricingModule,
+    AlertsModule,
   ],
   providers: [
     ChannelsService,

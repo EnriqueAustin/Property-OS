@@ -20,6 +20,7 @@ export function usePortalSession() {
 
     const open = async (sessionToken: string) => {
       const data = await guestRequest<PortalBooking>('/public/bookings/details', { token: sessionToken });
+      if (ref && ref.toUpperCase() !== data.referenceNumber.toUpperCase()) return;
       setToken(sessionToken);
       setBooking(data);
     };

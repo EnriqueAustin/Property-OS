@@ -54,6 +54,7 @@ export function ReviewStep({ property, choice, availability, extras, extraPrices
   if (plan && totals.planChange !== 0) rows.push({ label: `${plan.name} (${plan.priceModifierPercent > 0 ? '+' : ''}${plan.priceModifierPercent}%)`, value: formatCurrency(totals.planChange, currency) });
   extras.forEach((e) => rows.push({ label: e.name, value: `+${formatCurrency(extraPrices[e.id] ?? 0, currency)}` }));
   if (totals.discount > 0) rows.push({ label: 'Promo code', value: `-${formatCurrency(totals.discount, currency)}`, tone: 'positive' });
+  if (totals.levy > 0) rows.push({ label: availability.levy?.name || 'Tourism levy', value: formatCurrency(totals.levy, currency) });
   rows.push({ label: 'Total for the stay', value: formatCurrency(totals.total, currency), strong: true });
   if (holds) {
     rows.push({ label: `Deposit to hold the room (${property.depositPercentage}%)`, value: formatCurrency(totals.deposit, currency), strong: true });
