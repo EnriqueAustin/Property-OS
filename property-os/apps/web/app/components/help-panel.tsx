@@ -313,7 +313,7 @@ export function HelpPanel() {
     <>
       <button
         onClick={() => setOpen(!open)}
-        className="fixed bottom-6 right-6 z-50 w-12 h-12 rounded-full bg-primary text-white shadow-lg hover:bg-primary-dark transition-colors flex items-center justify-center sm:bottom-6 max-sm:bottom-20"
+        className="fixed bottom-20 right-4 z-20 size-11 rounded-full border border-border bg-surface text-muted hover:text-ink transition-colors flex items-center justify-center lg:bottom-5 lg:right-5 print:hidden"
         title="Help (press ?)"
       >
         {open ? <X size={20} /> : <HelpCircle size={20} />}

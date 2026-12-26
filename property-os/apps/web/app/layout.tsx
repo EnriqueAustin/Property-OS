@@ -1,9 +1,12 @@
 import type { Metadata } from 'next';
+import { Hanken_Grotesk } from 'next/font/google';
 import './globals.css';
 import { AuthProvider } from './lib/auth-context';
 import { ThemeProvider } from './lib/theme-context';
 import CookieNotice from './components/marketing/cookie-notice';
 import PwaRegister from './components/pwa-register';
+
+const hanken = Hanken_Grotesk({ subsets: ['latin', 'latin-ext'], variable: '--font-hanken', display: 'swap' });
 
 export const metadata: Metadata = {
   metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || 'https://propertyos.co.za'),
@@ -45,11 +48,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   `;
 
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html lang="en-ZA" className={hanken.variable} suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
-      <body className="font-sans bg-bg text-slate-900 antialiased">
+      <body className="font-sans bg-bg text-ink antialiased">
         <ThemeProvider>
           <AuthProvider>{children}</AuthProvider>
           <CookieNotice />

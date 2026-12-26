@@ -8,6 +8,8 @@ export const ROUTE_PERMISSIONS: Record<string, string> = {
   '/dashboard/calendar': 'bookings:view',
   '/dashboard/frontdesk': 'frontdesk:view',
   '/dashboard/bookings': 'bookings:view',
+  '/dashboard/enquiries': 'bookings:manage',
+  '/dashboard/abandoned-bookings': 'bookings:manage',
   '/dashboard/rooms': 'inventory:view',
   '/dashboard/availability': 'inventory:view',
   '/dashboard/guests': 'guests:view',

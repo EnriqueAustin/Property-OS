@@ -2,19 +2,96 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-@theme {
-  --color-primary: #2563EB;
-  --color-primary-dark: #1d4ed8;
-  --color-accent: #10B981;
-  --color-warning: #F59E0B;
-  --color-danger: #EF4444;
-  --color-surface: #ffffff;
-  --color-surface-dark: #111827;
-  --color-bg: #F8FAFC;
-  --color-bg-dark: #0F172A;
-  --color-border: #E2E8F0;
-  --color-muted: #64748B;
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+/* static: every token must exist as a variable so .dark can override it. */
+@theme static {
+  --font-sans: var(--font-hanken), ui-sans-serif, system-ui, sans-serif;
+
+  --color-bg: #F3F6F4;
+  --color-surface: #FFFFFF;
+  --color-sunken: #E9EEEB;
+  --color-ink: #16211C;
+  --color-muted: #55645C;
+  --color-border: #D5DDD8;
+  --color-control: #7F8E86;
+
+  --color-primary: #1B5E4B;
+  --color-primary-dark: #134637;
+  --color-primary-soft: #DDEDE6;
+  --color-on-primary: #FFFFFF;
+
+  --color-attention: #F2A31B;
+  --color-on-attention: #2E1B02;
+  --color-attention-soft: #FFEDCB;
+  --color-attention-ink: #7E4B00;
+
+  --color-positive: #1E7039;
+  --color-positive-soft: #DBF0E0;
+  --color-critical: #B42318;
+  --color-critical-soft: #FCE1DE;
+  --color-info: #1F5F99;
+  --color-info-soft: #DCEBF8;
+
+  /* Names older screens still use. New code uses the ones above. */
+  --color-accent: var(--color-positive);
+  --color-warning: #9A5C00;
+  --color-danger: var(--color-critical);
+
+  /* Tailwind palettes the screens use, retuned to this system. */
+  --color-slate-50: #F6F8F7;
+  --color-slate-100: #EDF1EF;
+  --color-slate-200: #DCE3DF;
+  --color-slate-300: #C3CEC8;
+  --color-slate-400: #76867D;
+  --color-slate-500: #5A6A62;
+  --color-slate-600: #485750;
+  --color-slate-700: #36443D;
+  --color-slate-800: #24302A;
+  --color-slate-900: #16211C;
+  --color-slate-950: #0E1613;
+  --color-blue-50: #EAF3FB;
+  --color-blue-100: #DCEBF8;
+  --color-blue-200: #BDD9F0;
+  --color-blue-300: #93BFE3;
+  --color-blue-400: #5C98CB;
+  --color-blue-500: #2F78B5;
+  --color-blue-600: #1F5F99;
+  --color-blue-700: #194E7E;
+  --color-blue-800: #153F66;
+  --color-blue-900: #102F4C;
+  --color-blue-950: #0A2036;
+  --color-green-50: #EAF6ED;
+  --color-green-100: #DBF0E0;
+  --color-green-200: #B9E0C3;
+  --color-green-300: #8CCB9C;
+  --color-green-400: #4FA768;
+  --color-green-500: #2B8748;
+  --color-green-600: #1E7039;
+  --color-green-700: #195C30;
+  --color-green-800: #154A27;
+  --color-green-900: #10381E;
+  --color-green-950: #0A2413;
+  --color-amber-50: #FFF6E4;
+  --color-amber-100: #FFEDCB;
+  --color-amber-200: #FFDC98;
+  --color-amber-300: #FBC45C;
+  --color-amber-400: #F2A31B;
+  --color-amber-500: #C97F0A;
+  --color-amber-600: #9A5C00;
+  --color-amber-700: #7E4B00;
+  --color-amber-800: #643C03;
+  --color-amber-900: #4A2C04;
+  --color-amber-950: #2E1B02;
+  --color-red-50: #FDEFED;
+  --color-red-100: #FCE1DE;
+  --color-red-200: #F7C2BC;
+  --color-red-300: #EE958B;
+  --color-red-400: #DD5A4D;
+  --color-red-500: #C73A2C;
+  --color-red-600: #B42318;
+  --color-red-700: #931C13;
+  --color-red-800: #751811;
+  --color-red-900: #56120D;
+  --color-red-950: #360A07;
 }
 
 :root {
@@ -23,93 +100,114 @@
 
 .dark {
   color-scheme: dark;
-  --color-surface: #111827;
-  --color-bg: #0F172A;
-  --color-border: #243244;
-  --color-muted: #94A3B8;
+  --color-bg: #0F1613;
+  --color-surface: #17201C;
+  --color-sunken: #1E2924;
+  --color-ink: #E8EFEB;
+  --color-muted: #A3B4AB;
+  --color-border: #2F3E37;
+  --color-control: #6B7C73;
+
+  --color-primary: #6CCBAB;
+  --color-primary-dark: #8AD8BE;
+  --color-primary-soft: #1C3A30;
+  --color-on-primary: #0B1F18;
+
+  --color-attention-soft: #392A12;
+  --color-attention-ink: #F8C671;
+
+  --color-positive: #90D2A5;
+  --color-positive-soft: #193220;
+  --color-critical: #F4A096;
+  --color-critical-soft: #3C1B18;
+  --color-info: #93C1E8;
+  --color-info-soft: #1A2E3F;
+  --color-warning: #F8C671;
+
+  --color-slate-50: #1B2521;
+  --color-slate-100: #22302A;
+  --color-slate-200: #2F3E37;
+  --color-slate-300: #43554C;
+  --color-slate-400: #8FA198;
+  --color-slate-500: #A3B4AB;
+  --color-slate-600: #B7C5BE;
+  --color-slate-700: #CFDAD4;
+  --color-slate-800: #DFE8E3;
+  --color-slate-900: #EAF0ED;
+  --color-slate-950: #F4F8F6;
+  --color-blue-50: #152430;
+  --color-blue-100: #1A2E3F;
+  --color-blue-200: #23435C;
+  --color-blue-300: #30608A;
+  --color-blue-400: #5C9BD0;
+  --color-blue-500: #7FB4E0;
+  --color-blue-600: #93C1E8;
+  --color-blue-700: #AED1EF;
+  --color-blue-800: #C6DFF5;
+  --color-blue-900: #DBEBF9;
+  --color-blue-950: #EEF6FC;
+  --color-green-50: #14261A;
+  --color-green-100: #193220;
+  --color-green-200: #22472D;
+  --color-green-300: #2F6640;
+  --color-green-400: #5DB379;
+  --color-green-500: #7AC692;
+  --color-green-600: #90D2A5;
+  --color-green-700: #ACDFBC;
+  --color-green-800: #C6EAD1;
+  --color-green-900: #DCF3E3;
+  --color-green-950: #EEF9F1;
+  --color-amber-50: #2B2010;
+  --color-amber-100: #392A12;
+  --color-amber-200: #543D16;
+  --color-amber-300: #7B5819;
+  --color-amber-400: #F2A31B;
+  --color-amber-500: #F5B446;
+  --color-amber-600: #F8C671;
+  --color-amber-700: #FAD697;
+  --color-amber-800: #FCE4BA;
+  --color-amber-900: #FDEFD6;
+  --color-amber-950: #FEF8EC;
+  --color-red-50: #2C1614;
+  --color-red-100: #3C1B18;
+  --color-red-200: #5A2621;
+  --color-red-300: #82352D;
+  --color-red-400: #E0685B;
+  --color-red-500: #F0877B;
+  --color-red-600: #F4A096;
+  --color-red-700: #F8BBB3;
+  --color-red-800: #FAD2CD;
+  --color-red-900: #FCE5E2;
+  --color-red-950: #FEF3F2;
 }
 
-body {
-  transition: background-color 0.15s ease, color 0.15s ease;
+@layer base {
+  body {
+    background-color: var(--color-bg);
+    color: var(--color-ink);
+  }
+  h1, h2, h3 { text-wrap: balance; }
+  ::selection { background: var(--color-primary); color: var(--color-on-primary); }
+  :focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+  button:not(:disabled), [role="button"], select, summary { cursor: pointer; }
+  input, select, textarea { accent-color: var(--color-primary); }
+  a { text-underline-offset: 3px; }
+  @media (prefers-reduced-motion: reduce) {
+    *, ::before, ::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+  }
 }
 
 @layer utilities {
-  .dark .bg-white {
-    background-color: #111827;
-  }
+  .tabular { font-variant-numeric: tabular-nums; }
 
-  .dark .bg-bg,
-  .dark .bg-slate-50 {
-    background-color: #0F172A;
-  }
-
-  .dark .bg-slate-100 {
-    background-color: #1E293B;
-  }
-
-  .dark .bg-slate-200 {
-    background-color: #334155;
-  }
-
-  .dark .hover\:bg-slate-50:hover {
-    background-color: #1E293B;
-  }
-
-  .dark .hover\:bg-slate-100:hover,
-  .dark .hover\:bg-slate-200:hover {
-    background-color: #334155;
-  }
-
-  .dark .bg-blue-50\/50 {
-    background-color: rgb(30 64 175 / 0.14);
-  }
-
-  .dark .border-border,
-  .dark .border-slate-100,
-  .dark .border-slate-200,
-  .dark .border-slate-300 {
-    border-color: #243244;
-  }
-
-  .dark .border-blue-100 {
-    border-color: rgb(59 130 246 / 0.25);
-  }
-
-  .dark .text-slate-900,
-  .dark .text-slate-800,
-  .dark .text-slate-700 {
-    color: #F8FAFC;
-  }
-
-  .dark .text-slate-600,
-  .dark .text-slate-500,
-  .dark .text-muted {
-    color: #94A3B8;
-  }
-
-  .dark .text-slate-400,
-  .dark .text-slate-300 {
-    color: #CBD5E1;
-  }
-
-  .dark .shadow-sm,
-  .dark .shadow-md,
-  .dark .shadow-lg,
-  .dark .shadow-xl {
-    box-shadow: 0 16px 40px rgb(0 0 0 / 0.35);
-  }
-
-  .dark input,
-  .dark textarea,
-  .dark select {
-    background-color: #0B1220;
-    color: #F8FAFC;
-  }
-
-  .dark input::placeholder,
-  .dark textarea::placeholder {
-    color: #64748B;
-  }
+  /* Older screens hard-code white panels and white-on-colour text. */
+  .dark .bg-white { background-color: var(--color-surface); }
+  .dark .bg-primary.text-white,
+  .dark .bg-accent.text-white,
+  .dark .bg-danger.text-white { color: var(--color-on-primary); }
+  .dark input:not([type="checkbox"], [type="radio"]),
+  .dark select,
+  .dark textarea { background-color: var(--color-bg); color: var(--color-ink); }
 }
 
 @media print {

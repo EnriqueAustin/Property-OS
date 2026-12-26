@@ -2,10 +2,10 @@
 
 import { useEffect } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
-import Link from 'next/link';
 import { requiredPermissionFor } from '../lib/route-permissions';
 import { useAuth } from '../lib/auth-context';
-import { Sidebar } from '../components/sidebar';
+import { AppShell } from '../components/shell/app-shell';
+import { Button, LinkButton } from '../components/ui';
 import { HelpPanel } from '../components/help-panel';
 import { ImpersonationBanner } from '../admin/components/impersonation-banner';
 import { EmailVerificationBanner } from '../components/email-verification-banner';
@@ -39,12 +39,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       <main className="min-h-screen flex flex-col items-center justify-center gap-4 p-6 text-center">
         <h1 className="text-xl font-semibold">Your account didn&apos;t load</h1>
         <p className="text-sm text-muted max-w-sm">{loadError}</p>
-        <button
-          onClick={() => window.location.reload()}
-          className="min-h-11 px-5 rounded-lg bg-primary text-white text-sm font-medium"
-        >
-          Try again
-        </button>
+        <Button onClick={() => window.location.reload()}>Try again</Button>
       </main>
     );
   }
@@ -55,24 +50,23 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const denied = !!required && !permissionsLoading && !can(required);
 
   return (
-    <div className="min-h-screen bg-bg">
+    <>
       <ImpersonationBanner />
-      <Sidebar />
-      <main className="lg:ml-64 p-6 pt-6 sm:pt-16 lg:pt-6 pb-20 sm:pb-6">
+      <AppShell>
         <EmailVerificationBanner />
         {permissionsLoading && required ? null : denied ? (
           <div className="max-w-md mx-auto mt-24 text-center">
-            <h1 className="text-xl font-semibold mb-2">You don&apos;t have access</h1>
+            <h1 className="text-xl font-semibold mb-2">You can&apos;t open this page</h1>
             <p className="text-sm text-muted mb-6">
-              Your role doesn&apos;t include permission to view this page. Ask a property owner or manager if you need access.
+              Your account isn&apos;t set up for it. The owner or manager can change that under Settings, Staff.
             </p>
-            <Link href="/dashboard" className="text-primary hover:underline text-sm">Back to dashboard</Link>
+            <LinkButton href="/dashboard" variant="secondary">Go to Today</LinkButton>
           </div>
         ) : (
           children
         )}
-      </main>
+      </AppShell>
       <HelpPanel />
-    </div>
+    </>
   );
 }
