@@ -18,6 +18,7 @@ export class FeaturesController {
       email: has('RESEND_API_KEY'),
       whatsapp: has('WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID'),
       channex: has('CHANNEX_API_KEY'),
+      billing: has('BILLING_PAYFAST_MERCHANT_ID', 'BILLING_PAYFAST_MERCHANT_KEY'),
       accounting: Object.entries(ACCOUNTING_KEYS)
         .filter(([, prefix]) => has(`${prefix}_CLIENT_ID`, `${prefix}_CLIENT_SECRET`))
         .map(([provider]) => provider),

@@ -8,6 +8,7 @@ export interface Features {
   email: boolean;
   whatsapp: boolean;
   channex: boolean;
+  billing: boolean;
   accounting: string[];
 }
 
