@@ -1,9 +1,26 @@
-'use client';
+"use client";
 
-import { useEffect, useState } from 'react';
-import { Bell, AlertTriangle, Info, XCircle, CheckCircle, RefreshCw, Settings, ChevronLeft, ChevronRight, Save } from 'lucide-react';
-import { useAuth } from '../../lib/auth-context';
-import { api } from '../../lib/api';
+import { useCallback, useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
+import {
+  Button,
+  EmptyState,
+  ErrorState,
+  Field,
+  Input,
+  PageHeader,
+  Panel,
+  SkeletonRows,
+  Status,
+} from "../../components/ui";
+import type { Tone } from "../../components/ui";
+import { useAuth } from "../../lib/auth-context";
+import { api } from "../../lib/api";
+import { formatDateTime } from "../../lib/format";
+import { CheckRow } from "../_catalog/check-row";
+import { useFlash } from "../_catalog/flash";
+import { errorText, useLoad } from "../_catalog/use-load";
+import { SectionPanel, useSection } from "../settings/section";
 
 interface Alert {
   id: string;
@@ -13,13 +30,13 @@ interface Alert {
   title: string;
   message: string;
   suggested_action: string | null;
-  metadata: Record<string, any>;
   created_at: string;
 }
 
-interface AlertCounts { active: number; acknowledged: number; dismissed: number; resolved: number }
+type AlertStatus = "active" | "acknowledged" | "dismissed" | "resolved";
+type Counts = Record<AlertStatus, number>;
 
-interface AlertSettingsData {
+interface AlertSettings {
   enabled: boolean;
   low_occupancy_threshold: number;
   low_occupancy_lookahead_days: number;
@@ -29,332 +46,409 @@ interface AlertSettingsData {
   email_alerts: boolean;
 }
 
-const SEVERITY_STYLES: Record<string, { bg: string; icon: any; border: string }> = {
-  critical: { bg: 'bg-red-50', icon: XCircle, border: 'border-red-200' },
-  warning: { bg: 'bg-amber-50', icon: AlertTriangle, border: 'border-amber-200' },
-  info: { bg: 'bg-blue-50', icon: Info, border: 'border-blue-200' },
+const SEVERITY: Record<string, [string, Tone]> = {
+  critical: ["Urgent", "critical"],
+  warning: ["Keep an eye on it", "attention"],
+  info: ["For your information", "info"],
 };
 
-const TYPE_LABELS: Record<string, string> = {
-  low_occupancy: 'Low Occupancy',
-  pricing_suggestion: 'Pricing Suggestion',
-  no_bookings: 'No Bookings',
-  high_cancellation: 'High Cancellation',
-  revenue_drop: 'Revenue Drop',
+const KIND: Record<string, string> = {
+  low_occupancy: "Quiet days ahead",
+  pricing_suggestion: "Price suggestion",
+  no_bookings: "No bookings",
+  high_cancellation: "Many cancellations",
+  revenue_drop: "Income down",
 };
 
-export default function AlertsPage() {
-  const { property } = useAuth();
-  const [tab, setTab] = useState<'alerts' | 'settings'>('alerts');
-  const [alerts, setAlerts] = useState<Alert[]>([]);
-  const [meta, setMeta] = useState({ page: 1, totalPages: 1, total: 0 });
-  const [counts, setCounts] = useState<AlertCounts>({ active: 0, acknowledged: 0, dismissed: 0, resolved: 0 });
-  const [loading, setLoading] = useState(true);
-  const [statusFilter, setStatusFilter] = useState('active');
+const FILTERS: [AlertStatus, string][] = [
+  ["active", "Open"],
+  ["acknowledged", "Seen"],
+  ["resolved", "Resolved"],
+  ["dismissed", "Dismissed"],
+];
+
+const unwrap = <T,>(res: T | { data: T }): T =>
+  res && typeof res === "object" && "data" in res
+    ? (res as { data: T }).data
+    : (res as T);
+
+function AlertList({
+  propertyId,
+  canManage,
+}: {
+  propertyId: string;
+  canManage: boolean;
+}) {
+  const flash = useFlash();
+  const [filter, setFilter] = useState<AlertStatus>("active");
+  const [page, setPage] = useState(1);
+  const [alerts, setAlerts] = useState<Alert[] | null>(null);
+  const [totalPages, setTotalPages] = useState(1);
+  const [counts, setCounts] = useState<Counts | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
 
-  const [settings, setSettings] = useState<AlertSettingsData | null>(null);
-  const [loadingSettings, setLoadingSettings] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [saveMsg, setSaveMsg] = useState('');
-  const [fetchError, setFetchError] = useState('');
-
-  const load = async (page = 1) => {
-    if (!property) return;
-    setLoading(true);
+  const load = useCallback(async () => {
     try {
-      const [alertsRes, countsRes] = await Promise.all([
-        api.get<{ data: Alert[]; meta: { page: number; totalPages: number; total: number } }>(`/properties/${property.id}/alerts?status=${statusFilter}&page=${page}&limit=20`),
-        api.get<AlertCounts>(`/properties/${property.id}/alerts/counts`),
+      const [list, count] = await Promise.all([
+        api.get<{ data: Alert[]; meta?: { totalPages: number } }>(
+          `/properties/${propertyId}/alerts?status=${filter}&page=${page}&limit=20`,
+        ),
+        api.get<Counts | { data: Counts }>(
+          `/properties/${propertyId}/alerts/counts`,
+        ),
       ]);
-      const ar = alertsRes as any;
-      setAlerts(ar?.data || ar || []);
-      setMeta(ar?.meta || { page: 1, totalPages: 1, total: 0 });
-      const cr = countsRes as any;
-      setCounts(cr?.data || cr || { active: 0, acknowledged: 0, dismissed: 0, resolved: 0 });
-    } catch (err: any) { setFetchError(err.message || 'Failed to load alerts'); }
-    setLoading(false);
-  };
+      setAlerts(Array.isArray(list) ? list : (list.data ?? []));
+      setTotalPages(Array.isArray(list) ? 1 : (list.meta?.totalPages ?? 1));
+      setCounts(unwrap(count));
+      setError("");
+    } catch (err) {
+      setError(errorText(err, "Alerts did not load."));
+    }
+  }, [propertyId, filter, page]);
 
-  const loadSettings = async () => {
-    if (!property) return;
-    setLoadingSettings(true);
+  useEffect(() => {
+    setAlerts(null);
+    void load();
+  }, [load]);
+
+  const update = async (a: Alert, status: AlertStatus) => {
+    setBusy(a.id);
     try {
-      const res = await api.get<AlertSettingsData>(`/properties/${property.id}/alerts/settings`);
-      const r = res as any;
-      setSettings(r?.data || r);
-    } catch (err: any) { setFetchError(err.message || 'Failed to load settings'); }
-    setLoadingSettings(false);
+      await api.patch(`/properties/${propertyId}/alerts/${a.id}`, { status });
+      await load();
+    } catch (err) {
+      flash.show(errorText(err, "That did not save. Try again."), "critical");
+    } finally {
+      setBusy(null);
+    }
   };
 
-  useEffect(() => { if (property) { load(); loadSettings(); } }, [property]);
-  useEffect(() => { if (property) load(); }, [statusFilter]);
-
-  const updateAlert = async (id: string, status: string) => {
-    try {
-      await api.patch(`/properties/${property?.id}/alerts/${id}`, { status });
-      load(meta.page);
-    } catch (err: any) { setFetchError(err.message || 'Failed to update alert'); }
-  };
-
-  const runScan = async () => {
-    if (!property) return;
+  const scan = async () => {
     setScanning(true);
     try {
-      await api.post(`/properties/${property.id}/alerts/scan`);
+      await api.post(`/properties/${propertyId}/alerts/scan`);
       await load();
-    } catch (err: any) { setFetchError(err.message || 'Scan failed'); }
-    setScanning(false);
-  };
-
-  const saveSettings = async () => {
-    if (!property || !settings) return;
-    setSaving(true);
-    setSaveMsg('');
-    try {
-      await api.patch(`/properties/${property.id}/alerts/settings`, {
-        enabled: settings.enabled,
-        lowOccupancyThreshold: settings.low_occupancy_threshold,
-        lowOccupancyLookaheadDays: settings.low_occupancy_lookahead_days,
-        noBookingsDays: settings.no_bookings_days,
-        highCancellationThreshold: settings.high_cancellation_threshold,
-        revenueDropThreshold: settings.revenue_drop_threshold,
-        emailAlerts: settings.email_alerts,
-      });
-      setSaveMsg('Settings saved');
-    } catch {
-      setSaveMsg('Failed to save');
+      flash.show("Checked your bookings. New alerts, if any, are listed.");
+    } catch (err) {
+      flash.show(
+        errorText(err, "The check did not run. Try again."),
+        "critical",
+      );
+    } finally {
+      setScanning(false);
     }
-    setSaving(false);
   };
-
-  const fmtDate = (d: string) =>
-    new Date(d).toLocaleDateString('en-ZA', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900 flex items-center gap-2">
-            <Bell className="w-6 h-6 text-amber-500" /> Smart Alerts
-          </h1>
-          <p className="text-slate-500 text-sm mt-1">
-            Automated warnings and pricing suggestions
-          </p>
-        </div>
-        <button
-          onClick={runScan}
-          disabled={scanning}
-          className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-xl text-sm font-medium hover:bg-blue-700 disabled:opacity-50 transition"
+    <>
+      {flash.notice}
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <div
+          role="group"
+          aria-label="Show alerts that are"
+          className="flex flex-wrap gap-2"
         >
-          <RefreshCw className={`w-4 h-4 ${scanning ? 'animate-spin' : ''}`} />
-          {scanning ? 'Scanning...' : 'Run Scan Now'}
-        </button>
+          {FILTERS.map(([key, name]) => (
+            <Button
+              key={key}
+              size="sm"
+              variant={filter === key ? "primary" : "secondary"}
+              aria-pressed={filter === key}
+              onClick={() => {
+                setFilter(key);
+                setPage(1);
+              }}
+            >
+              {name}
+              {counts ? ` (${counts[key] ?? 0})` : ""}
+            </Button>
+          ))}
+        </div>
+        {canManage && (
+          <Button
+            variant="quiet"
+            size="sm"
+            className="sm:ml-auto"
+            loading={scanning}
+            icon={<RefreshCw size={16} aria-hidden />}
+            onClick={scan}
+          >
+            Check now
+          </Button>
+        )}
       </div>
+      <Panel flush>
+        {error ? (
+          <ErrorState message={error} onRetry={() => void load()} />
+        ) : !alerts ? (
+          <SkeletonRows rows={3} />
+        ) : alerts.length === 0 ? (
+          <EmptyState
+            title={filter === "active" ? "Nothing needs you" : "Nothing here"}
+          >
+            {filter === "active"
+              ? "We check your bookings every day and list anything unusual here."
+              : "Alerts you have moved to this list show up here."}
+          </EmptyState>
+        ) : (
+          <ul className="divide-y divide-border">
+            {alerts.map((a) => {
+              const [sevLabel, tone] = SEVERITY[a.severity] ?? [
+                a.severity,
+                "neutral" as Tone,
+              ];
+              return (
+                <li key={a.id} className="px-4 py-4 md:px-5">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <Status value={a.severity} label={sevLabel} tone={tone} />
+                    <span className="text-sm text-muted">
+                      {KIND[a.alert_type] ?? a.alert_type.replace(/_/g, " ")} ·{" "}
+                      {formatDateTime(a.created_at)}
+                    </span>
+                  </div>
+                  <h3 className="mt-2 font-medium">{a.title}</h3>
+                  <p className="mt-1 text-sm">{a.message}</p>
+                  {a.suggested_action && (
+                    <p className="mt-1 text-sm text-muted">
+                      What you could do: {a.suggested_action}
+                    </p>
+                  )}
+                  {canManage &&
+                    (a.status === "active" || a.status === "acknowledged") && (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {a.status === "active" && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            loading={busy === a.id}
+                            onClick={() => update(a, "acknowledged")}
+                          >
+                            Mark as seen
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={busy === a.id}
+                          onClick={() => update(a, "resolved")}
+                        >
+                          Sorted
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="quiet"
+                          loading={busy === a.id}
+                          onClick={() => update(a, "dismissed")}
+                        >
+                          Ignore
+                        </Button>
+                      </div>
+                    )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </Panel>
+      {totalPages > 1 && (
+        <div className="mt-4 flex items-center justify-between gap-3 text-sm">
+          <Button
+            variant="secondary"
+            disabled={page <= 1}
+            onClick={() => setPage(page - 1)}
+          >
+            Newer
+          </Button>
+          <span className="text-muted">
+            Page {page} of {totalPages}
+          </span>
+          <Button
+            variant="secondary"
+            disabled={page >= totalPages}
+            onClick={() => setPage(page + 1)}
+          >
+            Older
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
 
-      {fetchError && <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm">{fetchError}</div>}
+const inRange = (value: string, min: number, max: number) => {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= min && n <= max;
+};
 
-      {/* Tabs */}
-      <div className="flex gap-1 bg-slate-100 p-1 rounded-xl w-fit">
-        <button
-          onClick={() => setTab('alerts')}
-          className={`px-4 py-2 rounded-lg text-sm font-medium transition ${tab === 'alerts' ? 'bg-white shadow text-slate-900' : 'text-slate-500'}`}
+function AlertSettingsForm({
+  propertyId,
+  canEdit,
+  record,
+}: {
+  propertyId: string;
+  canEdit: boolean;
+  record: AlertSettings;
+}) {
+  const section = useSection(
+    {
+      enabled: record.enabled,
+      emailAlerts: record.email_alerts,
+      lowOccupancy: String(record.low_occupancy_threshold),
+      lookahead: String(record.low_occupancy_lookahead_days),
+      noBookings: String(record.no_bookings_days),
+      cancellations: String(record.high_cancellation_threshold),
+      revenueDrop: String(record.revenue_drop_threshold),
+    },
+    async (v) => {
+      await api.patch(`/properties/${propertyId}/alerts/settings`, {
+        enabled: v.enabled,
+        emailAlerts: v.emailAlerts,
+        lowOccupancyThreshold: Number(v.lowOccupancy),
+        lowOccupancyLookaheadDays: Number(v.lookahead),
+        noBookingsDays: Number(v.noBookings),
+        highCancellationThreshold: Number(v.cancellations),
+        revenueDropThreshold: Number(v.revenueDrop),
+      });
+    },
+  );
+  const v = section.value;
+  const rule = (
+    label: string,
+    key: keyof typeof v,
+    min: number,
+    max: number,
+    hint: string,
+  ) => (
+    <Field
+      label={label}
+      hint={hint}
+      error={
+        inRange(v[key] as string, min, max)
+          ? undefined
+          : `Enter a whole number from ${min} to ${max}.`
+      }
+    >
+      <Input
+        type="number"
+        inputMode="numeric"
+        min={min}
+        max={max}
+        value={v[key] as string}
+        onChange={(e) => section.set({ [key]: e.target.value })}
+      />
+    </Field>
+  );
+  const invalid = !(
+    inRange(v.lowOccupancy, 5, 90) &&
+    inRange(v.lookahead, 1, 30) &&
+    inRange(v.noBookings, 1, 60) &&
+    inRange(v.cancellations, 5, 80) &&
+    inRange(v.revenueDrop, 5, 80)
+  );
+  return (
+    <SectionPanel
+      id="alert-settings"
+      title="Alert rules"
+      description="When we should warn you."
+      state={section}
+      canEdit={canEdit}
+      invalid={invalid}
+    >
+      <CheckRow
+        label="Watch my bookings and warn me"
+        checked={v.enabled}
+        onChange={(e) => section.set({ enabled: e.target.checked })}
+      />
+      <div className="grid gap-4 sm:grid-cols-2">
+        {rule(
+          "Quiet days: below this occupancy (%)",
+          "lowOccupancy",
+          5,
+          90,
+          "Warn when upcoming days fill less than this.",
+        )}
+        {rule(
+          "Quiet days: look ahead (days)",
+          "lookahead",
+          1,
+          30,
+          "How far ahead to look.",
+        )}
+        {rule(
+          "No bookings for (days)",
+          "noBookings",
+          1,
+          60,
+          "Warn after this many days without a new booking.",
+        )}
+        {rule(
+          "Cancellations above (%)",
+          "cancellations",
+          5,
+          80,
+          "Warn when more than this share of bookings cancel.",
+        )}
+        {rule(
+          "Income down by (%)",
+          "revenueDrop",
+          5,
+          80,
+          "Warn when income falls by this much on the last period.",
+        )}
+      </div>
+      <CheckRow
+        label="Email me about urgent alerts"
+        checked={v.emailAlerts}
+        onChange={(e) => section.set({ emailAlerts: e.target.checked })}
+      />
+    </SectionPanel>
+  );
+}
+
+export default function AlertsPage() {
+  const { can } = useAuth();
+  const { data, error, loading, retry, propertyId } = useLoad((id) =>
+    api.get<AlertSettings | { data: AlertSettings }>(
+      `/properties/${id}/alerts/settings`,
+    ),
+  );
+  const [tab, setTab] = useState<"alerts" | "rules">("alerts");
+  const canManage = can("notifications:manage");
+
+  return (
+    <div className="mx-auto max-w-4xl">
+      <PageHeader
+        title="Alerts"
+        description="Warnings and price ideas from your booking numbers."
+      />
+      <div role="group" aria-label="Alerts view" className="mb-4 flex gap-2">
+        <Button
+          variant={tab === "alerts" ? "primary" : "secondary"}
+          aria-pressed={tab === "alerts"}
+          onClick={() => setTab("alerts")}
         >
           Alerts
-        </button>
-        <button
-          onClick={() => setTab('settings')}
-          className={`px-4 py-2 rounded-lg text-sm font-medium transition ${tab === 'settings' ? 'bg-white shadow text-slate-900' : 'text-slate-500'}`}
-        >
-          <Settings className="w-3.5 h-3.5 inline mr-1" /> Settings
-        </button>
+        </Button>
+        {can("settings:view") && (<Button variant={tab === "rules" ? "primary" : "secondary"} aria-pressed={tab === "rules"} onClick={() => setTab("rules")}>Alert rules</Button>)}
       </div>
-
-      {tab === 'alerts' && (
-        <>
-          {/* Status filter chips */}
-          <div className="flex gap-2">
-            {(['active', 'acknowledged', 'dismissed', 'resolved'] as const).map((s) => (
-              <button
-                key={s}
-                onClick={() => setStatusFilter(s)}
-                className={`px-3 py-1.5 rounded-full text-sm font-medium transition ${
-                  statusFilter === s
-                    ? 'bg-slate-900 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                }`}
-              >
-                {s.charAt(0).toUpperCase() + s.slice(1)} ({counts[s] || 0})
-              </button>
-            ))}
-          </div>
-
-          {/* Alerts list */}
-          {loading ? (
-            <div className="text-center py-8 text-slate-400">Loading...</div>
-          ) : alerts.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center">
-              <CheckCircle className="w-10 h-10 text-green-400 mx-auto mb-3" />
-              <p className="text-slate-500">No {statusFilter} alerts</p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {alerts.map((alert) => {
-                const style = SEVERITY_STYLES[alert.severity] ?? SEVERITY_STYLES['info']!;
-                const Icon = style!.icon;
-                return (
-                  <div key={alert.id} className={`${style.bg} border ${style.border} rounded-2xl p-5`}>
-                    <div className="flex items-start gap-3">
-                      <Icon className="w-5 h-5 mt-0.5 flex-shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 mb-1">
-                          <span className="text-xs px-2 py-0.5 rounded-full bg-white/60 font-medium">
-                            {TYPE_LABELS[alert.alert_type] || alert.alert_type}
-                          </span>
-                          <span className="text-xs text-slate-500">{fmtDate(alert.created_at)}</span>
-                        </div>
-                        <h3 className="font-semibold text-slate-900 text-sm">{alert.title}</h3>
-                        <p className="text-sm text-slate-600 mt-1">{alert.message}</p>
-                        {alert.suggested_action && (
-                          <p className="text-xs text-slate-500 mt-2 italic">
-                            Suggestion: {alert.suggested_action}
-                          </p>
-                        )}
-                        {(alert.status === 'active' || alert.status === 'acknowledged') && (
-                          <div className="flex gap-2 mt-3">
-                            {alert.status === 'active' && (
-                              <button
-                                onClick={() => updateAlert(alert.id, 'acknowledged')}
-                                className="px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-medium hover:bg-slate-50 transition"
-                              >
-                                Acknowledge
-                              </button>
-                            )}
-                            <button
-                              onClick={() => updateAlert(alert.id, 'resolved')}
-                              className="px-3 py-1.5 bg-white border border-green-300 text-green-700 rounded-lg text-xs font-medium hover:bg-green-50 transition"
-                            >
-                              Resolve
-                            </button>
-                            <button
-                              onClick={() => updateAlert(alert.id, 'dismissed')}
-                              className="px-3 py-1.5 text-xs text-slate-500 hover:text-slate-700 transition"
-                            >
-                              Dismiss
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {meta.totalPages > 1 && (
-            <div className="flex items-center justify-between">
-              <span className="text-xs text-slate-500">Page {meta.page} of {meta.totalPages}</span>
-              <div className="flex gap-1">
-                <button disabled={meta.page <= 1} onClick={() => load(meta.page - 1)} className="p-1.5 rounded-lg border border-slate-200 disabled:opacity-30">
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <button disabled={meta.page >= meta.totalPages} onClick={() => load(meta.page + 1)} className="p-1.5 rounded-lg border border-slate-200 disabled:opacity-30">
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          )}
-        </>
-      )}
-
-      {tab === 'settings' && (
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
-          {loadingSettings || !settings ? (
-            <div className="text-center py-8 text-slate-400">Loading...</div>
-          ) : (
-            <div className="space-y-6">
-              <div className="flex items-center gap-3">
-                <input
-                  type="checkbox"
-                  id="alertsEnabled"
-                  checked={settings.enabled}
-                  onChange={(e) => setSettings({ ...settings, enabled: e.target.checked })}
-                  className="w-4 h-4 rounded border-slate-300 text-blue-600"
-                />
-                <label htmlFor="alertsEnabled" className="text-sm font-medium text-slate-900">
-                  Enable smart alerts
-                </label>
-              </div>
-
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 mb-3">Thresholds</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">Low occupancy threshold (%)</label>
-                    <input
-                      type="number" min={5} max={90}
-                      value={settings.low_occupancy_threshold}
-                      onChange={(e) => setSettings({ ...settings, low_occupancy_threshold: parseInt(e.target.value) || 30 })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">Occupancy lookahead (days)</label>
-                    <input
-                      type="number" min={1} max={30}
-                      value={settings.low_occupancy_lookahead_days}
-                      onChange={(e) => setSettings({ ...settings, low_occupancy_lookahead_days: parseInt(e.target.value) || 7 })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">No bookings alert (days)</label>
-                    <input
-                      type="number" min={1} max={60}
-                      value={settings.no_bookings_days}
-                      onChange={(e) => setSettings({ ...settings, no_bookings_days: parseInt(e.target.value) || 14 })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">High cancellation threshold (%)</label>
-                    <input
-                      type="number" min={5} max={80}
-                      value={settings.high_cancellation_threshold}
-                      onChange={(e) => setSettings({ ...settings, high_cancellation_threshold: parseInt(e.target.value) || 20 })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-3">
-                <input
-                  type="checkbox"
-                  id="emailAlerts"
-                  checked={settings.email_alerts}
-                  onChange={(e) => setSettings({ ...settings, email_alerts: e.target.checked })}
-                  className="w-4 h-4 rounded border-slate-300 text-blue-600"
-                />
-                <label htmlFor="emailAlerts" className="text-sm text-slate-700">
-                  Send email notifications for critical alerts
-                </label>
-              </div>
-
-              <div className="flex items-center gap-3 pt-2">
-                <button
-                  onClick={saveSettings}
-                  disabled={saving}
-                  className="flex items-center gap-2 px-5 py-2.5 bg-blue-600 text-white rounded-xl text-sm font-semibold hover:bg-blue-700 disabled:opacity-50 transition"
-                >
-                  <Save className="w-4 h-4" /> {saving ? 'Saving...' : 'Save Settings'}
-                </button>
-                {saveMsg && <span className={`text-sm ${saveMsg.includes('Failed') ? 'text-red-600' : 'text-green-600'}`}>{saveMsg}</span>}
-              </div>
-            </div>
-          )}
-        </div>
+      {!propertyId ? null : tab === "alerts" ? (
+        <AlertList propertyId={propertyId} canManage={canManage} />
+      ) : loading ? (
+        <Panel flush>
+          <SkeletonRows rows={4} />
+        </Panel>
+      ) : error || !data ? (
+        <Panel>
+          <ErrorState message={error} onRetry={retry} />
+        </Panel>
+      ) : (
+        <AlertSettingsForm
+          propertyId={propertyId}
+          canEdit={can("settings:manage")}
+          record={unwrap(data)}
+        />
       )}
     </div>
   );

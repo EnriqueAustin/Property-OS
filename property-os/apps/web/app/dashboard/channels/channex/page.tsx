@@ -1,540 +1,241 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import {
-  Plus,
-  RefreshCw,
-  Trash2,
-  Link2,
-  Check,
-  AlertCircle,
-  ArrowRightLeft,
-  CloudCog,
-  Download,
-} from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Download, RefreshCw } from 'lucide-react';
+import { Button, EmptyState, ErrorState, Field, Input, LinkButton, Notice, PageHeader, Panel, Select, SkeletonRows, Status } from '../../../components/ui';
 import { useAuth } from '../../../lib/auth-context';
 import { api } from '../../../lib/api';
+import { formatDateTime } from '../../../lib/format';
+import { ConfirmDialog } from '../../_catalog/confirm-dialog';
+import { useFlash } from '../../_catalog/flash';
+import { asList, errorText, useLoad } from '../../_catalog/use-load';
+import type { Channel, RoomTypeLite } from '../types';
+import { ChannexHistory, type ChannexLog } from './history';
 
-interface RoomType {
-  id: string;
-  name: string;
-  base_price: number;
-}
-
-interface ChannelMapping {
+interface ChannexMapping {
   id: string;
   room_type_id: string;
-  external_listing_id: string | null;
-  external_room_id: string | null;
   channex_room_type_id: string | null;
-  channex_rate_plan_id: string | null;
-  is_active: boolean;
-  room_type?: RoomType;
-}
-
-interface Channel {
-  id: string;
-  type: string;
-  name: string;
-  status: string;
-  channex_property_id: string | null;
-  last_sync_at: string | null;
-  last_sync_error: string | null;
-  mappings: ChannelMapping[];
-}
-
-interface SyncLog {
-  id: string;
-  direction: string;
-  status: string;
-  bookings_imported: number;
-  availability_updates: number;
-  conflicts_found: number;
-  error_message: string | null;
-  duration_ms: number;
-  created_at: string;
+  room_type?: RoomTypeLite;
 }
 
 export default function ChannexSetupPage() {
-  const { property } = useAuth();
-  const [channels, setChannels] = useState<Channel[]>([]);
-  const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
-  const [selected, setSelected] = useState<Channel | null>(null);
-  const [syncLogs, setSyncLogs] = useState<SyncLog[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { can } = useAuth();
+  const canManage = can('channels:manage');
+  const { show, notice } = useFlash(6000);
+  const { data, error, loading, reload, retry, propertyId } = useLoad(async (id) => {
+    const [channels, types] = await Promise.all([
+      api.get<Channel[] | { data: Channel[] }>(`/properties/${id}/channels`),
+      api.get<RoomTypeLite[] | { data: RoomTypeLite[] }>(`/properties/${id}/room-types`),
+    ]);
+    return { channels: asList(channels).filter((c) => c.type === 'channex'), types: asList(types) };
+  });
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [logs, setLogs] = useState<ChannexLog[] | null>(null);
+  const [logError, setLogError] = useState('');
   const [busy, setBusy] = useState('');
-  const [message, setMessage] = useState('');
-  const [error, setError] = useState('');
-
   const [linkId, setLinkId] = useState('');
-  const [mapRoomType, setMapRoomType] = useState('');
+  const [mapType, setMapType] = useState('');
+  const [unmapping, setUnmapping] = useState<ChannexMapping | null>(null);
 
-  const flash = (msg: string) => {
-    setMessage(msg);
-    setError('');
-    setTimeout(() => setMessage(''), 5000);
-  };
-  const flashError = (err: any, fallback: string) => {
-    setError(err?.message || fallback);
-    setTimeout(() => setError(''), 6000);
-  };
+  const channels = data?.channels ?? [];
+  const channel = channels.find((c) => c.id === selectedId) ?? channels[0] ?? null;
+  const base = propertyId && channel ? `/properties/${propertyId}/channels/${channel.id}` : '';
+  const mappings = (channel?.mappings ?? []) as ChannexMapping[];
+  const free = (data?.types ?? []).filter((t) => !mappings.some((m) => m.room_type_id === t.id));
+  const linked = !!channel?.channex_property_id;
 
-  const fetchChannels = async () => {
-    if (!property) return;
+  const loadLogs = useCallback(async () => {
+    if (!base) return;
     try {
-      const res = await api.get<Channel[]>(`/properties/${property.id}/channels`);
-      const list = (Array.isArray(res) ? res : []).filter((c) => c.type === 'channex');
-      setChannels(list);
-      if (selected) {
-        const updated = list.find((c) => c.id === selected.id);
-        if (updated) setSelected(updated);
-      }
-    } catch (err: any) {
-      flashError(err, 'Failed to load channels');
+      setLogs(asList(await api.get<ChannexLog[] | { data: ChannexLog[] }>(`${base}/channex/logs`)));
+      setLogError('');
+    } catch (err) {
+      setLogError(errorText(err, 'The history did not load.'));
     }
-  };
-
-  const fetchRoomTypes = async () => {
-    if (!property) return;
-    try {
-      const res = await api.get<RoomType[]>(`/properties/${property.id}/room-types`);
-      setRoomTypes(Array.isArray(res) ? res : []);
-    } catch (err: any) {
-      flashError(err, 'Failed to load room types');
-    }
-  };
+  }, [base]);
 
   useEffect(() => {
-    if (!property) return;
-    setLoading(true);
-    Promise.all([fetchChannels(), fetchRoomTypes()]).finally(() => setLoading(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [property]);
+    setLogs(null);
+    void loadLogs();
+  }, [loadLogs]);
 
-  const loadLogs = async (channel: Channel) => {
-    if (!property) return;
+  const run = async (key: string, work: () => Promise<string>, failure: string) => {
+    setBusy(key);
     try {
-      const res = await api.get<SyncLog[]>(
-        `/properties/${property.id}/channels/${channel.id}/channex/logs`,
-      );
-      setSyncLogs(Array.isArray(res) ? res : []);
-    } catch (err: any) {
-      flashError(err, 'Failed to load sync logs');
+      show(await work());
+    } catch (err) {
+      show(errorText(err, failure), 'critical');
+    } finally {
+      setBusy('');
     }
   };
 
-  const openChannel = async (channel: Channel) => {
-    setSelected(channel);
-    await loadLogs(channel);
-  };
+  const createChannel = () =>
+    run('create', async () => {
+      await api.post(`/properties/${propertyId}/channels`, { type: 'channex', name: 'Channex' });
+      await reload();
+      return 'Channex connection created. Link a Channex property next.';
+    }, 'The Channex connection was not created.');
 
-  const createChannexChannel = async () => {
-    if (!property) return;
-    setBusy('create');
-    try {
-      await api.post(`/properties/${property.id}/channels`, {
-        type: 'channex',
-        name: 'Channex',
-      });
-      await fetchChannels();
-      flash('Channex channel created. Link the Channex property next.');
-    } catch (err: any) {
-      flashError(err, 'Failed to create Channex channel');
-    }
-    setBusy('');
-  };
-
-  const provisionProperty = async (create: boolean) => {
-    if (!property || !selected) return;
-    setBusy('link');
-    try {
-      const res = await api.post<{ channexPropertyId: string; created: boolean }>(
-        `/properties/${property.id}/channels/${selected.id}/channex/provision-property`,
-        create ? {} : { channexPropertyId: linkId.trim() },
-      );
-      await fetchChannels();
-      flash(
-        res.created
-          ? `Created Channex property ${res.channexPropertyId}`
-          : `Linked Channex property ${res.channexPropertyId}`,
-      );
+  const provision = (create: boolean) =>
+    run('link', async () => {
+      await api.post(`${base}/channex/provision-property`, create ? {} : { channexPropertyId: linkId.trim() });
       setLinkId('');
-    } catch (err: any) {
-      flashError(err, 'Failed to link Channex property');
-    }
-    setBusy('');
+      await reload();
+      return create ? 'A property was created on Channex and linked.' : 'Linked to your Channex property.';
+    }, 'The Channex property was not linked.');
+
+  const sendRoomTypes = () =>
+    run('provision', async () => {
+      const res = await api.post<{ provisioned: number }>(`${base}/channex/provision-mappings`);
+      await reload();
+      return `${res.provisioned} room ${res.provisioned === 1 ? 'type' : 'types'} sent to Channex.`;
+    }, 'The room types were not sent to Channex.');
+
+  const addMapping = () =>
+    run('map', async () => {
+      await api.post(`${base}/mappings`, { roomTypeId: mapType });
+      setMapType('');
+      await reload();
+      return 'Room type added. Send room types to Channex to finish.';
+    }, 'The room type was not added.');
+
+  const removeMapping = async () => {
+    if (!unmapping) return;
+    await run('unmap', async () => {
+      await api.delete(`${base}/mappings/${unmapping.id}`);
+      await reload();
+      return 'Room type removed.';
+    }, 'The room type was not removed.');
+    setUnmapping(null);
   };
 
-  const provisionMappings = async () => {
-    if (!property || !selected) return;
-    setBusy('provision');
-    try {
-      const res = await api.post<{ provisioned: number }>(
-        `/properties/${property.id}/channels/${selected.id}/channex/provision-mappings`,
-      );
-      await fetchChannels();
-      flash(`Provisioned ${res.provisioned} room type(s) on Channex`);
-    } catch (err: any) {
-      flashError(err, 'Failed to provision room types');
-    }
-    setBusy('');
-  };
+  const fullSync = () =>
+    run('sync', async () => {
+      await api.post(`${base}/channex/full-sync`);
+      await Promise.all([reload(), loadLogs()]);
+      return 'Availability and prices for the next 365 days were sent.';
+    }, 'The send failed.');
 
-  const addMapping = async () => {
-    if (!property || !selected || !mapRoomType) return;
-    setBusy('map');
-    try {
-      await api.post(
-        `/properties/${property.id}/channels/${selected.id}/mappings`,
-        { roomTypeId: mapRoomType },
-      );
-      setMapRoomType('');
-      await fetchChannels();
-      flash('Room type mapped');
-    } catch (err: any) {
-      flashError(err, 'Failed to map room type');
-    }
-    setBusy('');
-  };
-
-  const removeMapping = async (mappingId: string) => {
-    if (!property || !selected) return;
-    try {
-      await api.delete(
-        `/properties/${property.id}/channels/${selected.id}/mappings/${mappingId}`,
-      );
-      await fetchChannels();
-    } catch (err: any) {
-      flashError(err, 'Failed to remove mapping');
-    }
-  };
-
-  const fullSync = async () => {
-    if (!property || !selected) return;
-    setBusy('sync');
-    try {
-      await api.post(`/properties/${property.id}/channels/${selected.id}/channex/full-sync`);
-      await fetchChannels();
-      await loadLogs(selected);
-      flash('Full sync pushed (365 days of availability + rates)');
-    } catch (err: any) {
-      flashError(err, 'Full sync failed');
-    }
-    setBusy('');
-  };
-
-  const poll = async () => {
-    if (!property || !selected) return;
-    setBusy('poll');
-    try {
-      await api.post(`/properties/${property.id}/channels/${selected.id}/channex/poll`);
-      await loadLogs(selected);
-      flash('Pulled latest bookings from Channex');
-    } catch (err: any) {
-      flashError(err, 'Poll failed');
-    }
-    setBusy('');
-  };
-
-  const unmappedRoomTypes = roomTypes.filter(
-    (rt) => !selected?.mappings?.some((m) => m.room_type_id === rt.id),
-  );
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
-      </div>
-    );
-  }
+  const poll = () =>
+    run('poll', async () => {
+      await api.post(`${base}/channex/poll`);
+      await loadLogs();
+      return 'Latest bookings fetched from Channex.';
+    }, 'Fetching bookings failed.');
 
   return (
-    <div className="space-y-6">
-      {message && (
-        <div className="p-3 rounded-lg bg-accent/10 text-accent text-sm">{message}</div>
-      )}
-      {error && (
-        <div className="p-3 rounded-lg bg-danger/10 text-danger text-sm">{error}</div>
-      )}
-
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-primary">Channex Setup</h1>
-          <p className="text-sm text-muted mt-1">
-            Two-way sync with Booking.com, Airbnb, Expedia and more via the Channex
-            channel manager.
-          </p>
-        </div>
-        <a href="/dashboard/channels" className="text-sm text-primary hover:underline">
-          Back to channels
-        </a>
-      </div>
-
-      {channels.length === 0 ? (
-        <div className="bg-white rounded-xl border border-border p-8 text-center">
-          <CloudCog className="w-12 h-12 text-muted mx-auto mb-3" />
-          <h3 className="font-semibold">No Channex channel yet</h3>
-          <p className="text-sm text-muted mt-1 mb-4">
-            Create a Channex channel to connect OTAs through one integration.
-          </p>
-          <button
-            onClick={createChannexChannel}
-            disabled={busy === 'create'}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark disabled:opacity-50"
+    <div className="mx-auto max-w-4xl space-y-5">
+      <PageHeader
+        title="Channex setup"
+        description="Channex is a channel manager. Once linked, Property OS can send availability and prices to the sites you connect inside Channex, such as Booking.com and Airbnb, and take their bookings back."
+        actions={<LinkButton href="/dashboard/channels" variant="secondary">Back to channels</LinkButton>}
+      />
+      {notice}
+      <Notice tone="info">
+        This needs a Channex account key to be set on the Property OS server. Until it is, the steps below fail with a message saying so. You connect Booking.com and Airbnb themselves from your Channex account, not from here.
+      </Notice>
+      {error && !data ? (
+        <Panel><ErrorState message={error} onRetry={retry} /></Panel>
+      ) : loading || !data ? (
+        <Panel flush><SkeletonRows rows={3} /></Panel>
+      ) : !channel ? (
+        <Panel>
+          <EmptyState
+            title="Channex is not set up for this property"
+            action={canManage ? <Button loading={busy === 'create'} onClick={createChannel}>Create the Channex connection</Button> : undefined}
           >
-            <Plus className="w-4 h-4" />
-            {busy === 'create' ? 'Creating...' : 'Create Channex channel'}
-          </button>
-        </div>
+            This adds a Channex connection to your channels. Nothing is sent anywhere until you link a Channex property.
+          </EmptyState>
+        </Panel>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Channel list */}
-          <div className="space-y-3">
-            {channels.map((channel) => (
-              <button
-                key={channel.id}
-                onClick={() => openChannel(channel)}
-                className={`w-full text-left bg-white rounded-xl border p-4 transition hover:shadow-md ${
-                  selected?.id === channel.id ? 'border-primary shadow-md' : 'border-border'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-medium">{channel.name}</span>
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-xs font-medium ${
-                      channel.channex_property_id
-                        ? 'bg-accent/10 text-accent'
-                        : 'bg-warning/10 text-warning'
-                    }`}
-                  >
-                    {channel.channex_property_id ? 'linked' : 'not linked'}
-                  </span>
+        <>
+          {channels.length > 1 && (
+            <Field label="Connection">
+              <Select value={channel.id} onChange={(e) => setSelectedId(e.target.value)}>
+                {channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </Select>
+            </Field>
+          )}
+          {channel.last_sync_error && <Notice tone="critical">The last sync failed: {channel.last_sync_error}</Notice>}
+          <Panel
+            title="1. Link a Channex property"
+            actions={<Status value="linked" label={linked ? 'Linked' : 'Not linked'} tone={linked ? 'positive' : 'attention'} />}
+          >
+            {linked ? (
+              <p className="text-sm">Linked to Channex property <span className="tabular rounded bg-sunken px-1.5 py-0.5">{channel.channex_property_id}</span>.</p>
+            ) : canManage ? (
+              <div className="space-y-4">
+                <Button loading={busy === 'link'} onClick={() => provision(true)}>Create a property on Channex</Button>
+                <div className="flex items-end gap-2">
+                  <Field label="Or link one you already have" hint="Paste its property ID from Channex." className="flex-1">
+                    <Input value={linkId} onChange={(e) => setLinkId(e.target.value)} />
+                  </Field>
+                  <Button variant="secondary" disabled={!linkId.trim()} loading={busy === 'link'} onClick={() => provision(false)} className="mb-0.5">Link</Button>
                 </div>
-                {channel.last_sync_at && (
-                  <div className="text-xs text-muted mt-2">
-                    Last sync: {new Date(channel.last_sync_at).toLocaleString()}
-                  </div>
-                )}
-                {channel.last_sync_error && (
-                  <div className="mt-1 flex items-center gap-1 text-xs text-danger">
-                    <AlertCircle className="w-3 h-3" />
-                    {channel.last_sync_error}
-                  </div>
-                )}
-              </button>
-            ))}
-          </div>
-
-          {/* Detail */}
-          <div className="lg:col-span-2 space-y-4">
-            {selected ? (
-              <>
-                {/* Step 1: link property */}
-                <div className="bg-white rounded-xl border border-border p-4 space-y-3">
-                  <h3 className="font-semibold text-sm">1. Channex property</h3>
-                  {selected.channex_property_id ? (
-                    <div className="flex items-center gap-2 text-sm">
-                      <Check className="w-4 h-4 text-accent" />
-                      Linked to{' '}
-                      <code className="px-1.5 py-0.5 bg-slate-100 rounded text-xs">
-                        {selected.channex_property_id}
-                      </code>
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      <button
-                        onClick={() => provisionProperty(true)}
-                        disabled={busy === 'link'}
-                        className="inline-flex items-center gap-2 px-3 py-1.5 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark disabled:opacity-50"
-                      >
-                        <CloudCog className="w-4 h-4" />
-                        Create new Channex property
-                      </button>
-                      <div className="text-xs text-muted">or link an existing one:</div>
-                      <div className="flex gap-2">
-                        <input
-                          type="text"
-                          value={linkId}
-                          onChange={(e) => setLinkId(e.target.value)}
-                          placeholder="Channex property_id"
-                          className="flex-1 px-2 py-1.5 border border-border rounded text-sm"
-                        />
-                        <button
-                          onClick={() => provisionProperty(false)}
-                          disabled={busy === 'link' || !linkId.trim()}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 border border-border rounded-lg text-sm font-medium disabled:opacity-50"
-                        >
-                          <Link2 className="w-4 h-4" />
-                          Link
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Step 2: map + provision room types */}
-                <div className="bg-white rounded-xl border border-border p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="font-semibold text-sm">2. Room types &amp; rate plans</h3>
-                    <button
-                      onClick={provisionMappings}
-                      disabled={busy === 'provision' || !selected.channex_property_id}
-                      className="text-xs text-primary hover:underline disabled:opacity-50 disabled:no-underline"
-                    >
-                      {busy === 'provision' ? 'Provisioning...' : 'Provision on Channex'}
-                    </button>
-                  </div>
-
-                  {selected.mappings?.length === 0 ? (
-                    <p className="text-xs text-muted">No room types mapped yet.</p>
-                  ) : (
-                    selected.mappings?.map((m) => (
-                      <div
-                        key={m.id}
-                        className="flex items-center justify-between py-1.5 border-b border-border last:border-0"
-                      >
-                        <div>
-                          <div className="text-sm font-medium">
-                            {m.room_type?.name ||
-                              roomTypes.find((rt) => rt.id === m.room_type_id)?.name ||
-                              'Room type'}
-                          </div>
-                          <div className="text-[11px] text-muted">
-                            {m.channex_room_type_id ? (
-                              <span className="text-accent">
-                                RT {m.channex_room_type_id.slice(0, 8)} · RP{' '}
-                                {m.channex_rate_plan_id?.slice(0, 8) || '—'}
-                              </span>
-                            ) : (
-                              'not provisioned on Channex'
-                            )}
-                          </div>
-                        </div>
-                        <button
-                          onClick={() => removeMapping(m.id)}
-                          className="p-1 rounded hover:bg-danger/10"
-                        >
-                          <Trash2 className="w-3.5 h-3.5 text-danger" />
-                        </button>
-                      </div>
-                    ))
-                  )}
-
-                  {unmappedRoomTypes.length > 0 && (
-                    <div className="flex gap-2 pt-2 border-t border-border">
-                      <select
-                        value={mapRoomType}
-                        onChange={(e) => setMapRoomType(e.target.value)}
-                        className="flex-1 px-2 py-1.5 border border-border rounded text-sm"
-                      >
-                        <option value="">Add room type mapping...</option>
-                        {unmappedRoomTypes.map((rt) => (
-                          <option key={rt.id} value={rt.id}>
-                            {rt.name}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        onClick={addMapping}
-                        disabled={busy === 'map' || !mapRoomType}
-                        className="px-3 py-1.5 bg-primary text-white rounded-lg text-sm font-medium disabled:opacity-50"
-                      >
-                        Add
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* Step 3: sync */}
-                <div className="bg-white rounded-xl border border-border p-4 space-y-3">
-                  <h3 className="font-semibold text-sm">3. Sync</h3>
-                  <div className="flex gap-2">
-                    <button
-                      onClick={fullSync}
-                      disabled={busy === 'sync' || !selected.channex_property_id}
-                      className="inline-flex items-center gap-2 px-3 py-1.5 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-4 h-4 ${busy === 'sync' ? 'animate-spin' : ''}`} />
-                      Full sync (365 days)
-                    </button>
-                    <button
-                      onClick={poll}
-                      disabled={busy === 'poll' || !selected.channex_property_id}
-                      className="inline-flex items-center gap-2 px-3 py-1.5 border border-border rounded-lg text-sm font-medium disabled:opacity-50"
-                    >
-                      <Download className="w-4 h-4" />
-                      Pull bookings
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-muted">
-                    Availability is also pushed automatically when bookings change.
-                    Incoming bookings arrive via the Channex webhook; &quot;Pull
-                    bookings&quot; is a manual fallback.
-                  </p>
-                </div>
-
-                {/* Sync logs */}
-                <div className="bg-white rounded-xl border border-border p-4 space-y-3">
-                  <h4 className="font-medium text-sm">Sync history</h4>
-                  {syncLogs.length === 0 ? (
-                    <p className="text-xs text-muted">No sync history yet.</p>
-                  ) : (
-                    <div className="space-y-2 max-h-72 overflow-y-auto">
-                      {syncLogs.map((log) => (
-                        <div
-                          key={log.id}
-                          className="flex items-center justify-between py-1.5 border-b border-border last:border-0"
-                        >
-                          <div>
-                            <div className="flex items-center gap-1.5">
-                              <ArrowRightLeft className="w-3 h-3 text-muted" />
-                              <span className="text-xs font-medium">{log.direction}</span>
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                                  log.status === 'success'
-                                    ? 'bg-accent/10 text-accent'
-                                    : log.status === 'partial'
-                                      ? 'bg-warning/10 text-warning'
-                                      : 'bg-danger/10 text-danger'
-                                }`}
-                              >
-                                {log.status}
-                              </span>
-                            </div>
-                            <div className="text-[10px] text-muted mt-0.5">
-                              {log.availability_updates > 0 &&
-                                `${log.availability_updates} ARI updates `}
-                              {log.bookings_imported > 0 &&
-                                `· ${log.bookings_imported} imported `}
-                              {log.conflicts_found > 0 &&
-                                `· ${log.conflicts_found} conflicts `}
-                              · {log.duration_ms}ms
-                            </div>
-                            {log.error_message && (
-                              <div className="text-[10px] text-danger mt-0.5">
-                                {log.error_message}
-                              </div>
-                            )}
-                          </div>
-                          <div className="text-[10px] text-muted">
-                            {new Date(log.created_at).toLocaleString()}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </>
+              </div>
             ) : (
-              <div className="bg-white rounded-xl border border-border p-6 text-center">
-                <p className="text-sm text-muted">
-                  Select a Channex channel to configure it.
-                </p>
+              <p className="text-sm text-muted">Not linked yet. Someone who manages channels needs to do this step.</p>
+            )}
+          </Panel>
+          <Panel
+            title="2. Room types"
+            description="Each room type you link is created on Channex with a rate plan."
+            actions={canManage && <Button variant="secondary" size="sm" disabled={!linked || mappings.length === 0} loading={busy === 'provision'} onClick={sendRoomTypes}>Send room types to Channex</Button>}
+          >
+            {!linked && <p className="mb-3 text-sm text-muted">Link a property first.</p>}
+            {mappings.length === 0 ? (
+              <p className="text-sm text-muted">No room types added yet.</p>
+            ) : (
+              <ul className="divide-y divide-border rounded-md border border-border">
+                {mappings.map((m) => (
+                  <li key={m.id} className="flex items-center justify-between gap-3 py-1 pl-4 pr-1">
+                    <span>
+                      <span className="block text-sm font-medium">{m.room_type?.name ?? (data.types.find((t) => t.id === m.room_type_id)?.name || 'Room type')}</span>
+                      <Status value="x" label={m.channex_room_type_id ? 'On Channex' : 'Not on Channex yet'} tone={m.channex_room_type_id ? 'positive' : 'attention'} />
+                    </span>
+                    {canManage && <Button variant="quiet" size="sm" onClick={() => setUnmapping(m)}>Remove</Button>}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {canManage && free.length > 0 && (
+              <div className="mt-4 flex items-end gap-2">
+                <Field label="Add a room type" className="flex-1">
+                  <Select value={mapType} onChange={(e) => setMapType(e.target.value)}>
+                    <option value="">Choose a room type</option>
+                    {free.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  </Select>
+                </Field>
+                <Button disabled={!mapType} loading={busy === 'map'} onClick={addMapping} className="mb-0.5">Add</Button>
               </div>
             )}
-          </div>
-        </div>
+          </Panel>
+          <Panel title="3. Send and fetch" description={channel.last_sync_at ? `Last synced ${formatDateTime(channel.last_sync_at)}` : 'Nothing has been synced yet.'}>
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-2">
+                <Button disabled={!canManage || !linked} loading={busy === 'sync'} icon={<RefreshCw size={16} aria-hidden />} onClick={fullSync}>Send availability and prices</Button>
+                <Button variant="secondary" disabled={!canManage || !linked} loading={busy === 'poll'} icon={<Download size={16} aria-hidden />} onClick={poll}>Fetch bookings now</Button>
+              </div>
+              <p className="text-sm text-muted">
+                Sending covers the next 365 days. After that, availability is sent again whenever a booking changes, and new bookings arrive from Channex by themselves. Fetching is only a back-up if one seems to be missing.
+              </p>
+            </div>
+          </Panel>
+          <ChannexHistory logs={logs} error={logError || undefined} onRetry={() => void loadLogs()} />
+        </>
       )}
+      <ConfirmDialog
+        open={!!unmapping}
+        title={`Remove ${unmapping?.room_type?.name ?? 'this room type'}?`}
+        confirmLabel="Remove room type"
+        busy={busy === 'unmap'}
+        onConfirm={removeMapping}
+        onClose={() => setUnmapping(null)}
+      >
+        It stops being sent to Channex from this connection.
+      </ConfirmDialog>
     </div>
   );
 }

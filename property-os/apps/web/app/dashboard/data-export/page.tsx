@@ -1,11 +1,12 @@
-'use client';
+"use client";
 
-import { useState } from 'react';
-import { Download, FileJson, FileSpreadsheet, AlertCircle, ShieldCheck } from 'lucide-react';
-import { useAuth } from '../../lib/auth-context';
-import { api } from '../../lib/api';
+import { useState } from "react";
+import { Download } from "lucide-react";
+import { Button, Notice, PageHeader, Panel } from "../../components/ui";
+import { useAuth } from "../../lib/auth-context";
+import { errorText } from "../_catalog/use-load";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
+const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api";
 
 interface ExportTarget {
   key: string;
@@ -13,108 +14,135 @@ interface ExportTarget {
   description: string;
   path: string;
   filename: string;
-  json?: boolean;
 }
 
 const TARGETS: ExportTarget[] = [
-  { key: 'bookings', label: 'Bookings', description: 'All reservations with dates, status and totals', path: 'export/bookings.csv', filename: 'bookings.csv' },
-  { key: 'guests', label: 'Guests', description: 'Guest profiles and contact details', path: 'export/guests.csv', filename: 'guests.csv' },
-  { key: 'invoices', label: 'Invoices', description: 'Issued invoices with VAT and totals', path: 'export/invoices.csv', filename: 'invoices.csv' },
-  { key: 'payments', label: 'Payments', description: 'Payment records across all providers', path: 'export/payments.csv', filename: 'payments.csv' },
-  { key: 'rooms', label: 'Rooms', description: 'Room inventory and configuration', path: 'export/rooms.csv', filename: 'rooms.csv' },
-  { key: 'all', label: 'Everything (JSON)', description: 'A single JSON document with every table', path: 'export/all.json', filename: 'export.json', json: true },
+  {
+    key: "bookings",
+    label: "Bookings",
+    description: "Every booking with dates, status and totals. Opens in Excel.",
+    path: "export/bookings.csv",
+    filename: "bookings.csv",
+  },
+  {
+    key: "guests",
+    label: "Guests",
+    description: "Guest names and contact details. Opens in Excel.",
+    path: "export/guests.csv",
+    filename: "guests.csv",
+  },
+  {
+    key: "invoices",
+    label: "Invoices",
+    description: "Invoices with VAT and totals. Opens in Excel.",
+    path: "export/invoices.csv",
+    filename: "invoices.csv",
+  },
+  {
+    key: "payments",
+    label: "Payments",
+    description: "Every payment, whichever way it was made. Opens in Excel.",
+    path: "export/payments.csv",
+    filename: "payments.csv",
+  },
+  {
+    key: "rooms",
+    label: "Rooms",
+    description: "Your rooms and how they are set up. Opens in Excel.",
+    path: "export/rooms.csv",
+    filename: "rooms.csv",
+  },
+  {
+    key: "all",
+    label: "Everything",
+    description:
+      "One file with all of the above, for a full backup or to move to another system.",
+    path: "export/all.json",
+    filename: "export.json",
+  },
 ];
 
 export default function DataExportPage() {
-  const { property } = useAuth();
+  const { property, can } = useAuth();
   const [downloading, setDownloading] = useState<string | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState("");
+  const allowed = can("data:export");
 
   const download = async (target: ExportTarget) => {
     if (!property) return;
     setDownloading(target.key);
-    setError('');
+    setError("");
     try {
-      const res = await fetch(`${API_URL}/properties/${property.id}/${target.path}`, {
-        credentials: 'include',
-        headers: { 'X-Requested-With': 'propertyos' },
-      });
+      const res = await fetch(
+        `${API_URL}/properties/${property.id}/${target.path}`,
+        {
+          credentials: "include",
+          headers: { "X-Requested-With": "propertyos" },
+        },
+      );
       if (!res.ok) {
-        if (res.status === 403) throw new Error('You do not have permission to export this property\'s data.');
-        throw new Error(`Export failed (${res.status})`);
+        throw new Error(
+          res.status === 403
+            ? "Only the owner can export this property's data."
+            : `The ${target.label.toLowerCase()} export failed. Try again.`,
+        );
       }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${property.id}-${target.filename}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      const url = URL.createObjectURL(await res.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${property.slug || "property"}-${target.filename}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
       URL.revokeObjectURL(url);
-    } catch (err: any) {
-      setError(err.message || 'Export failed');
+    } catch (err) {
+      setError(errorText(err, "The export failed. Try again."));
     } finally {
       setDownloading(null);
     }
   };
 
   return (
-    <div className="max-w-3xl">
-      <div className="mb-6">
-        <h1 className="text-2xl font-bold text-slate-900 flex items-center gap-2">
-          <Download className="w-6 h-6" /> Data Export
-        </h1>
-        <p className="text-slate-500 mt-1 text-sm">
-          Download all of your property&apos;s data. Useful for backups, accounting, or if you ever
-          decide to leave PropertyOS — your data is always yours.
-        </p>
-      </div>
-
-      <div className="flex items-start gap-2 p-3 mb-6 rounded-xl bg-green-50 border border-green-200 text-green-800 text-sm">
-        <ShieldCheck className="w-4 h-4 flex-shrink-0 mt-0.5" />
-        <span>Exports are restricted to property owners and every download is recorded in your audit log.</span>
-      </div>
-
+    <div className="mx-auto max-w-3xl">
+      <PageHeader
+        title="Export"
+        description="Your data is yours. Download it for your accountant, as a backup, or if you ever move."
+      />
+      <Notice tone="info" className="mb-4">
+        {allowed
+          ? "Every download is recorded in the activity log."
+          : "Only the owner can export data. Ask the owner if you need a file."}
+      </Notice>
       {error && (
-        <div className="flex items-center gap-2 p-3 mb-4 rounded-xl bg-red-50 text-red-700 text-sm">
-          <AlertCircle className="w-4 h-4 flex-shrink-0" />
+        <Notice tone="critical" className="mb-4">
           {error}
-        </div>
+        </Notice>
       )}
-
-      <div className="grid gap-3">
-        {TARGETS.map((t) => (
-          <div
-            key={t.key}
-            className="flex items-center justify-between p-4 bg-white rounded-xl border border-slate-200"
-          >
-            <div className="flex items-center gap-3">
-              {t.json ? (
-                <FileJson className="w-5 h-5 text-slate-400" />
-              ) : (
-                <FileSpreadsheet className="w-5 h-5 text-slate-400" />
-              )}
-              <div>
-                <div className="font-medium text-slate-900">{t.label}</div>
-                <div className="text-xs text-slate-500">{t.description}</div>
-              </div>
-            </div>
-            <button
-              onClick={() => download(t)}
-              disabled={downloading === t.key || !property}
-              className="flex items-center gap-2 px-4 py-2 bg-slate-900 text-white rounded-lg text-sm font-medium hover:bg-slate-800 disabled:opacity-50 transition"
+      <Panel flush>
+        <ul className="divide-y divide-border">
+          {TARGETS.map((t) => (
+            <li
+              key={t.key}
+              className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-4 py-4 md:px-5"
             >
-              {downloading === t.key ? (
-                <span className="animate-spin w-4 h-4 border-2 border-white border-t-transparent rounded-full" />
-              ) : (
-                <Download className="w-4 h-4" />
-              )}
-              Download
-            </button>
-          </div>
-        ))}
-      </div>
+              <div className="min-w-0 flex-1 basis-60">
+                <h2 className="font-medium">{t.label}</h2>
+                <p className="text-sm text-muted">{t.description}</p>
+              </div>
+              <Button
+                variant="secondary"
+                icon={<Download size={16} aria-hidden />}
+                loading={downloading === t.key}
+                disabled={!allowed || !property || downloading !== null}
+                onClick={() => download(t)}
+                aria-label={`Download ${t.label.toLowerCase()}`}
+              >
+                Download
+              </Button>
+            </li>
+          ))}
+        </ul>
+      </Panel>
     </div>
   );
 }

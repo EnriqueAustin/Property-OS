@@ -1,15 +1,10 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import {
-  ArrowUpRight,
-  ArrowDownRight,
-  CheckCircle2,
-  AlertTriangle,
-  RefreshCw,
-} from 'lucide-react';
-import { useAuth } from '../../lib/auth-context';
+import { RefreshCw } from 'lucide-react';
+import { Button, DataList, EmptyState, ErrorState, LinkButton, Money, Notice, PageHeader, Panel, SkeletonRows, Status } from '../../components/ui';
 import { api } from '../../lib/api';
+import { signedPercent, plural } from '../_catalog/text';
+import { asList, useLoad } from '../_catalog/use-load';
 
 interface ChannelRate {
   channelId: string;
@@ -23,243 +18,115 @@ interface ChannelRate {
 }
 
 interface RoomTypeParity {
-  roomType: { id: string; name: string; basePrice: number };
+  roomType: { id: string; name: string; basePrice: number; pricedRate?: number };
   channels: ChannelRate[];
 }
 
-const CHANNEL_COLORS: Record<string, string> = {
-  airbnb: 'bg-rose-500',
-  booking_com: 'bg-blue-600',
-  expedia: 'bg-yellow-500',
-  ical: 'bg-slate-500',
-};
+const sendsPrices = (c: ChannelRate) => c.channelType === 'channex';
+const differs = (c: ChannelRate) => sendsPrices(c) && c.status !== 'match';
 
-const CHANNEL_LABELS: Record<string, string> = {
-  airbnb: 'Airbnb',
-  booking_com: 'Booking.com',
-  expedia: 'Expedia',
-  ical: 'iCal Feed',
-};
+function StatusCell({ channel }: { channel: ChannelRate }) {
+  if (!sendsPrices(channel)) return <Status value="calendar_only" label="No prices sent" />;
+  if (channel.status === 'match') return <Status value="match" label="Matches" tone="positive" />;
+  return <Status value={channel.status} label={channel.status === 'higher' ? 'Higher than yours' : 'Lower than yours'} tone="attention" />;
+}
 
 export default function RateParityPage() {
-  const { property } = useAuth();
-  const [data, setData] = useState<RoomTypeParity[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [fetchError, setFetchError] = useState('');
-
-  const fetchParity = async () => {
-    if (!property) return;
-    setLoading(true);
-    try {
-      const res = await api.get<RoomTypeParity[] | { data: RoomTypeParity[] }>(
-        `/properties/${property.id}/channels/reports/rate-parity`,
-      );
-      setData(Array.isArray(res) ? res : (res as any).data || []);
-    } catch (err: any) { setFetchError(err.message || 'Failed to load rate parity data'); }
-    setLoading(false);
-  };
-
-  useEffect(() => {
-    fetchParity();
-  }, [property]);
-
-  const totalMismatches = data.reduce(
-    (sum, rt) =>
-      sum + rt.channels.filter((c) => c.status !== 'match').length,
-    0,
+  const { data, error, loading, retry } = useLoad(async (id) =>
+    asList(await api.get<RoomTypeParity[] | { data: RoomTypeParity[] }>(`/properties/${id}/channels/reports/rate-parity`)),
   );
-  const totalMappings = data.reduce((sum, rt) => sum + rt.channels.length, 0);
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
-      </div>
-    );
-  }
+  const withChannels = (data ?? []).filter((rt) => rt.channels.length > 0);
+  const differing = withChannels.reduce((n, rt) => n + rt.channels.filter(differs).length, 0);
+  const priced = withChannels.some((rt) => rt.channels.some(sendsPrices));
 
   return (
-    <div className="max-w-5xl mx-auto space-y-6">
-      {fetchError && <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm">{fetchError}</div>}
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-primary">Rate Parity</h1>
-          <p className="text-sm text-muted mt-1">
-            Compare your rates across all connected channels and spot mismatches.
-          </p>
-        </div>
-        <button
-          onClick={fetchParity}
-          className="flex items-center gap-2 px-4 py-2 border border-border rounded-lg text-sm font-medium hover:bg-slate-50"
-        >
-          <RefreshCw className="w-4 h-4" />
-          Refresh
-        </button>
-      </div>
-
-      {/* Summary cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="bg-white rounded-xl border border-border p-4">
-          <div className="text-sm text-muted">Room Types</div>
-          <div className="text-2xl font-bold mt-1">{data.length}</div>
-        </div>
-        <div className="bg-white rounded-xl border border-border p-4">
-          <div className="text-sm text-muted">Channel Mappings</div>
-          <div className="text-2xl font-bold mt-1">{totalMappings}</div>
-        </div>
-        <div className="bg-white rounded-xl border border-border p-4">
-          <div className="text-sm text-muted">Rate Mismatches</div>
-          <div
-            className={`text-2xl font-bold mt-1 ${totalMismatches > 0 ? 'text-warning' : 'text-accent'}`}
+    <div className="mx-auto max-w-4xl space-y-5">
+      <PageHeader
+        title="Rate parity"
+        description="Does the price a connected site shows for tonight match your own? Only the Channex connection sends prices. Calendar feeds share dates, never prices."
+        actions={<Button variant="secondary" icon={<RefreshCw size={16} aria-hidden />} onClick={retry}>Refresh</Button>}
+      />
+      {error && !data ? (
+        <Panel><ErrorState message={error} onRetry={retry} /></Panel>
+      ) : loading || !data ? (
+        <Panel flush><SkeletonRows rows={4} /></Panel>
+      ) : withChannels.length === 0 ? (
+        <Panel>
+          <EmptyState
+            title="Nothing to compare yet"
+            action={<LinkButton href="/dashboard/channels" variant="secondary">Go to channels</LinkButton>}
           >
-            {totalMismatches}
-          </div>
-        </div>
-      </div>
-
-      {data.length === 0 ? (
-        <div className="bg-white rounded-xl border border-border p-8 text-center">
-          <AlertTriangle className="w-12 h-12 text-muted mx-auto mb-3" />
-          <h3 className="font-semibold">No rate data</h3>
-          <p className="text-sm text-muted mt-1">
-            Connect channels and map room types to see rate comparisons.
-          </p>
-        </div>
+            Once a channel is linked to a room type, its price for tonight shows here next to yours.
+          </EmptyState>
+        </Panel>
       ) : (
-        <div className="space-y-4">
-          {data.map((rt) => (
-            <div
+        <>
+          {priced ? (
+            differing > 0 ? (
+              <Notice tone="attention">{plural(differing, 'channel price')} for tonight {differing === 1 ? 'differs' : 'differ'} from yours. A markup to cover commission is fine; a gap you did not plan is worth checking.</Notice>
+            ) : (
+              <Notice tone="positive">Every price sent to your channels for tonight matches yours.</Notice>
+            )
+          ) : (
+            <Notice tone="info">None of your channels send prices, so there is nothing to compare. Guests see the prices you set on each site yourself.</Notice>
+          )}
+          {!priced && (
+            <Panel flush title="Where each room type is linked">
+              <DataList
+                label="Linked channels by room type"
+                rows={withChannels}
+                rowKey={(rt) => rt.roomType.id}
+                empty={{ title: 'Nothing linked' }}
+                columns={[
+                  { key: 'type', header: 'Room type', cell: (rt) => rt.roomType.name },
+                  { key: 'price', header: 'Your price tonight', align: 'right', cell: (rt) => <Money amount={rt.roomType.pricedRate ?? rt.roomType.basePrice} /> },
+                  { key: 'channels', header: 'Linked to', cell: (rt) => rt.channels.map((c) => c.channelName).join(', ') },
+                ]}
+                phone={(rt) => ({
+                  title: rt.roomType.name,
+                  aside: <Money amount={rt.roomType.pricedRate ?? rt.roomType.basePrice} />,
+                  detail: rt.channels.map((c) => c.channelName).join(', '),
+                })}
+              />
+            </Panel>
+          )}
+          {priced && withChannels.map((rt) => (
+            <Panel
               key={rt.roomType.id}
-              className="bg-white rounded-xl border border-border shadow-sm overflow-hidden"
+              flush
+              title={rt.roomType.name}
+              description={<>Your price tonight: <Money amount={rt.roomType.pricedRate ?? rt.roomType.basePrice} /></>}
             >
-              <div className="p-4 border-b border-border flex items-center justify-between">
-                <div>
-                  <h3 className="font-semibold">{rt.roomType.name}</h3>
-                  <p className="text-sm text-muted">
-                    Base rate: R{Number(rt.roomType.basePrice).toLocaleString()}/night
-                  </p>
-                </div>
-                {rt.channels.every((c) => c.status === 'match') ? (
-                  <span className="flex items-center gap-1 text-xs font-medium text-accent bg-accent/10 px-2 py-1 rounded-full">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> All rates match
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 text-xs font-medium text-warning bg-warning/10 px-2 py-1 rounded-full">
-                    <AlertTriangle className="w-3.5 h-3.5" />{' '}
-                    {rt.channels.filter((c) => c.status !== 'match').length}{' '}
-                    mismatch{rt.channels.filter((c) => c.status !== 'match').length !== 1 ? 'es' : ''}
-                  </span>
-                )}
-              </div>
-
-              {rt.channels.length === 0 ? (
-                <div className="p-4 text-sm text-muted">
-                  No channels mapped to this room type.
-                </div>
-              ) : (
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="bg-slate-50">
-                      <th className="text-left px-4 py-2 font-medium text-muted">
-                        Channel
-                      </th>
-                      <th className="text-right px-4 py-2 font-medium text-muted">
-                        Markup
-                      </th>
-                      <th className="text-right px-4 py-2 font-medium text-muted">
-                        Override
-                      </th>
-                      <th className="text-right px-4 py-2 font-medium text-muted">
-                        Effective Rate
-                      </th>
-                      <th className="text-right px-4 py-2 font-medium text-muted">
-                        Deviation
-                      </th>
-                      <th className="text-center px-4 py-2 font-medium text-muted">
-                        Status
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {rt.channels.map((ch) => (
-                      <tr key={ch.channelId}>
-                        <td className="px-4 py-3">
-                          <div className="flex items-center gap-2">
-                            <div
-                              className={`w-2.5 h-2.5 rounded-full ${CHANNEL_COLORS[ch.channelType] || 'bg-slate-400'}`}
-                            />
-                            <span className="font-medium">{ch.channelName}</span>
-                            <span className="text-xs text-muted">
-                              {CHANNEL_LABELS[ch.channelType] || ch.channelType}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="px-4 py-3 text-right text-muted">
-                          {ch.rateMarkupPercent > 0
-                            ? `+${ch.rateMarkupPercent}%`
-                            : '—'}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          {ch.rateOverride !== null
-                            ? `R${Number(ch.rateOverride).toLocaleString()}`
-                            : '—'}
-                        </td>
-                        <td className="px-4 py-3 text-right font-semibold">
-                          R{Number(ch.effectiveRate).toLocaleString()}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          {ch.status === 'higher' ? (
-                            <span className="flex items-center justify-end gap-1 text-warning">
-                              <ArrowUpRight className="w-3.5 h-3.5" />
-                              +{ch.deviationPercent.toFixed(1)}%
-                            </span>
-                          ) : ch.status === 'lower' ? (
-                            <span className="flex items-center justify-end gap-1 text-danger">
-                              <ArrowDownRight className="w-3.5 h-3.5" />
-                              {ch.deviationPercent.toFixed(1)}%
-                            </span>
-                          ) : (
-                            <span className="text-muted">0%</span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-center">
-                          {ch.status === 'match' ? (
-                            <CheckCircle2 className="w-4 h-4 text-accent mx-auto" />
-                          ) : (
-                            <AlertTriangle className="w-4 h-4 text-warning mx-auto" />
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
+              <DataList
+                label={`Channel prices for ${rt.roomType.name}`}
+                rows={rt.channels}
+                rowKey={(c) => c.channelId}
+                empty={{ title: 'No channels linked' }}
+                columns={[
+                  { key: 'name', header: 'Channel', cell: (c) => c.channelName },
+                  { key: 'markup', header: 'Markup', align: 'right', wideOnly: true, cell: (c) => (sendsPrices(c) && c.rateMarkupPercent ? signedPercent(c.rateMarkupPercent) : '–') },
+                  { key: 'fixed', header: 'Fixed price', align: 'right', wideOnly: true, cell: (c) => (sendsPrices(c) && c.rateOverride !== null ? <Money amount={c.rateOverride} /> : '–') },
+                  { key: 'price', header: 'Price on channel', align: 'right', cell: (c) => (sendsPrices(c) ? <Money amount={c.effectiveRate} /> : '–') },
+                  { key: 'gap', header: 'Difference', align: 'right', cell: (c) => (sendsPrices(c) ? signedPercent(Math.round(c.deviationPercent * 10) / 10) : '–') },
+                  { key: 'status', header: 'Result', cell: (c) => <StatusCell channel={c} /> },
+                ]}
+                phone={(c) => ({
+                  title: c.channelName,
+                  aside: <StatusCell channel={c} />,
+                  detail: sendsPrices(c) ? (
+                    <>
+                      <Money amount={c.effectiveRate} /> on the channel, {signedPercent(Math.round(c.deviationPercent * 10) / 10)} against yours
+                    </>
+                  ) : (
+                    'Shares dates only, so there is no price to compare'
+                  ),
+                })}
+              />
+            </Panel>
           ))}
-        </div>
+        </>
       )}
-
-      {/* Info */}
-      <div className="bg-white rounded-xl border border-border shadow-sm p-5">
-        <h3 className="font-semibold mb-2">Understanding Rate Parity</h3>
-        <ul className="space-y-1 text-sm text-muted">
-          <li>
-            <strong>Base rate:</strong> The nightly rate set on your room type.
-          </li>
-          <li>
-            <strong>Markup:</strong> The percentage added to the base rate for a channel (set on the channel).
-          </li>
-          <li>
-            <strong>Override:</strong> A fixed rate set on the channel mapping (takes priority over markup).
-          </li>
-          <li>
-            <strong>Match:</strong> Effective rate is within 1% of base rate.
-          </li>
-          <li>
-            Intentional markups (to offset OTA commission) show as "higher" — this is normal for channels like Booking.com that charge 15-18%.
-          </li>
-        </ul>
-      </div>
     </div>
   );
 }

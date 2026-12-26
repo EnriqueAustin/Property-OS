@@ -1,165 +1,240 @@
-'use client';
+"use client";
 
-import { useEffect, useState } from 'react';
-import { History, ChevronLeft, ChevronRight, Filter } from 'lucide-react';
-import { useAuth } from '../../lib/auth-context';
-import { api } from '../../lib/api';
+import { useCallback, useEffect, useState } from "react";
+import {
+  Button,
+  DataList,
+  Field,
+  PageHeader,
+  Panel,
+  Select,
+} from "../../components/ui";
+import { useAuth } from "../../lib/auth-context";
+import { api } from "../../lib/api";
+import { formatDateTime } from "../../lib/format";
+import { errorText } from "../_catalog/use-load";
 
 interface AuditEntry {
   id: string;
   action: string;
   entity_type: string;
   entity_id: string | null;
-  old_values: Record<string, any> | null;
-  new_values: Record<string, any> | null;
-  user_id: string | null;
+  old_values: Record<string, unknown> | null;
+  new_values: Record<string, unknown> | null;
   ip_address: string | null;
   created_at: string;
 }
 
-const ACTION_COLORS: Record<string, string> = {
-  create: 'bg-accent/10 text-accent',
-  cancel: 'bg-danger/10 text-danger',
-  modify: 'bg-amber-100 text-amber-700',
-  payment_completed: 'bg-blue-100 text-blue-700',
+interface AuditPage {
+  data: AuditEntry[];
+  meta?: { totalPages: number; total: number };
+}
+
+const ACTIONS: Record<string, string> = {
+  "booking.create": "Booking made",
+  create: "Booking made",
+  "booking.update": "Booking changed",
+  modify: "Booking changed",
+  "booking.cancel": "Booking cancelled",
+  cancel: "Booking cancelled",
+  "booking.noshow": "Marked as no-show",
+  "booking.room_moved": "Guest moved to another room",
+  check_in: "Guest checked in",
+  check_out: "Guest checked out",
+  "booking.checkout": "Guest checked out",
+  payment_completed: "Payment received",
+  "payment.confirm_eft": "EFT payment confirmed",
+  "payment.refund": "Refund made",
+  price_override: "Price changed by hand",
+  "folio.item_voided": "Charge voided",
+  "folio.item_deleted": "Charge removed",
+  "availability.block": "Dates blocked",
+  "availability.maintenance": "Room put under maintenance",
+  "guest.create": "Guest added",
+  "guest.update": "Guest changed",
+  "guest.id_number_revealed": "Guest ID number viewed",
+  "room.update": "Room changed",
+  "rate_period.create": "Rate period added",
+  "property.update": "Property changed",
+  "settings.update": "Settings changed",
+  "channel.create": "Channel connected",
+  "channel.sync": "Channel synced",
+  data_export: "Data exported",
+  "user.create": "Person added",
+  login: "Signed in",
+  "user.login": "Signed in",
 };
 
-const ENTITY_LABELS: Record<string, string> = {
-  booking: 'Booking',
-  payment: 'Payment',
-  room: 'Room',
-  guest: 'Guest',
-  property: 'Property',
+const ENTITIES: Record<string, string> = {
+  booking: "Booking",
+  payment: "Payment",
+  guest: "Guest",
+  property: "Property",
+  folio_item: "Charge",
+  enquiry_quote: "Quote",
+  user: "Person",
 };
 
-export default function AuditLogPage() {
+const FILTER_ACTIONS = [
+  "booking.create",
+  "booking.update",
+  "booking.cancel",
+  "check_in",
+  "check_out",
+  "payment_completed",
+  "payment.confirm_eft",
+  "payment.refund",
+  "price_override",
+  "guest.id_number_revealed",
+  "settings.update",
+  "data_export",
+];
+
+const actionText = (a: string) =>
+  ACTIONS[a] ?? a.replace(/[._]/g, " ").replace(/^./, (c) => c.toUpperCase());
+const changed = (e: AuditEntry) => {
+  const keys = Object.keys(e.new_values ?? {});
+  return keys.length
+    ? `Changed: ${keys
+        .slice(0, 6)
+        .map((k) => k.replace(/_/g, " "))
+        .join(", ")}${keys.length > 6 ? ` and ${keys.length - 6} more` : ""}`
+    : "";
+};
+const about = (e: AuditEntry) =>
+  `${ENTITIES[e.entity_type] ?? e.entity_type.replace(/_/g, " ")}${e.entity_id ? ` ${e.entity_id.slice(0, 8)}` : ""}`;
+
+export default function ActivityLogPage() {
   const { property } = useAuth();
-  const [entries, setEntries] = useState<AuditEntry[]>([]);
-  const [meta, setMeta] = useState({ page: 1, totalPages: 1, total: 0 });
-  const [loading, setLoading] = useState(true);
-  const [entityFilter, setEntityFilter] = useState('');
-  const [actionFilter, setActionFilter] = useState('');
-  const [fetchError, setFetchError] = useState('');
+  const propertyId = property?.id;
+  const [entity, setEntity] = useState("");
+  const [action, setAction] = useState("");
+  const [page, setPage] = useState(1);
+  const [result, setResult] = useState<AuditPage | null>(null);
+  const [error, setError] = useState("");
 
-  const load = async (page = 1) => {
-    if (!property) return;
-    setLoading(true);
+  const load = useCallback(async () => {
+    if (!propertyId) return;
+    const params = new URLSearchParams({ page: String(page), limit: "30" });
+    if (entity) params.set("entityType", entity);
+    if (action) params.set("action", action);
     try {
-      const params = new URLSearchParams({ page: String(page), limit: '30' });
-      if (entityFilter) params.set('entityType', entityFilter);
-      if (actionFilter) params.set('action', actionFilter);
-
-      const res = await api.get<{ data: AuditEntry[]; meta: { page: number; totalPages: number; total: number } }>(
-        `/properties/${property.id}/audit-log?${params.toString()}`
+      const res = await api.get<AuditPage | AuditEntry[]>(
+        `/properties/${propertyId}/audit-log?${params}`,
       );
-      const r = res as any;
-      setEntries(r?.data || r || []);
-      setMeta(r?.meta || { page: 1, totalPages: 1, total: 0 });
-    } catch (err: any) { setFetchError(err.message || 'Failed to load audit log'); }
-    setLoading(false);
-  };
+      setResult(Array.isArray(res) ? { data: res } : res);
+      setError("");
+    } catch (err) {
+      setError(errorText(err, "The activity log did not load."));
+    }
+  }, [propertyId, page, entity, action]);
 
-  useEffect(() => { load(); }, [property, entityFilter, actionFilter]);
+  useEffect(() => {
+    setResult(null);
+    void load();
+  }, [load]);
 
-  const formatValues = (vals: Record<string, any> | null) => {
-    if (!vals || Object.keys(vals).length === 0) return null;
-    return Object.entries(vals)
-      .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
-      .join(', ');
-  };
-
+  const totalPages = result?.meta?.totalPages ?? 1;
   return (
-    <div className="max-w-5xl mx-auto">
-      <div className="mb-6">
-        <h2 className="text-2xl font-bold">Audit Log</h2>
-        <p className="text-sm text-muted mt-1">Track all actions and changes made to this property.</p>
-      </div>
-
-      {fetchError && <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm">{fetchError}</div>}
-
-      {/* Filters */}
-      <div className="flex flex-wrap gap-3 mb-4">
-        <div className="flex items-center gap-2">
-          <Filter size={14} className="text-muted" />
-          <select value={entityFilter} onChange={(e) => setEntityFilter(e.target.value)} className="px-3 py-2 border border-border rounded-lg text-sm">
-            <option value="">All entities</option>
-            {Object.entries(ENTITY_LABELS).map(([val, label]) => (
-              <option key={val} value={val}>{label}</option>
-            ))}
-          </select>
-        </div>
-        <select value={actionFilter} onChange={(e) => setActionFilter(e.target.value)} className="px-3 py-2 border border-border rounded-lg text-sm">
-          <option value="">All actions</option>
-          <option value="create">Create</option>
-          <option value="modify">Modify</option>
-          <option value="cancel">Cancel</option>
-          <option value="payment_completed">Payment</option>
-        </select>
-        <span className="text-sm text-muted self-center">{meta.total} entries</span>
-      </div>
-
-      {/* Log entries */}
-      {loading ? (
-        <div className="p-8 text-center text-muted">Loading...</div>
-      ) : entries.length === 0 ? (
-        <div className="bg-white rounded-xl border border-border shadow-sm p-12 text-center">
-          <History size={40} className="mx-auto text-muted mb-3" />
-          <h3 className="font-semibold mb-1">No audit entries</h3>
-          <p className="text-sm text-muted">Actions on bookings, payments, and other entities will appear here.</p>
-        </div>
-      ) : (
-        <div className="bg-white rounded-xl border border-border shadow-sm overflow-hidden">
-          <div className="divide-y divide-border">
-            {entries.map((entry) => (
-              <div key={entry.id} className="p-4">
-                <div className="flex items-center gap-2 flex-wrap mb-1">
-                  <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${ACTION_COLORS[entry.action] || 'bg-slate-100 text-slate-700'}`}>
-                    {entry.action}
-                  </span>
-                  <span className="text-sm font-medium">
-                    {ENTITY_LABELS[entry.entity_type] || entry.entity_type}
-                  </span>
-                  {entry.entity_id && (
-                    <span className="text-xs text-muted font-mono">{entry.entity_id.slice(0, 8)}</span>
-                  )}
-                  <span className="text-xs text-muted ml-auto">
-                    {new Date(entry.created_at).toLocaleString()}
-                  </span>
-                </div>
-                {entry.new_values && (
-                  <p className="text-xs text-slate-600 mt-1">
-                    {formatValues(entry.new_values)}
-                  </p>
-                )}
-                {entry.old_values && (
-                  <p className="text-xs text-muted mt-0.5">
-                    Previous: {formatValues(entry.old_values)}
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Pagination */}
-      {meta.totalPages > 1 && (
-        <div className="flex items-center justify-center gap-4 mt-4">
-          <button
-            onClick={() => load(meta.page - 1)}
-            disabled={meta.page <= 1}
-            className="p-2 rounded-lg hover:bg-slate-100 disabled:opacity-30"
+    <div className="mx-auto max-w-5xl">
+      <PageHeader
+        title="Activity log"
+        description="Who changed what, newest first. Entries cannot be edited or deleted."
+      />
+      <div className="mb-4 grid grid-cols-2 gap-3 sm:max-w-lg">
+        <Field label="About">
+          <Select
+            value={entity}
+            onChange={(e) => {
+              setEntity(e.target.value);
+              setPage(1);
+            }}
           >
-            <ChevronLeft size={18} />
-          </button>
-          <span className="text-sm text-muted">Page {meta.page} of {meta.totalPages}</span>
-          <button
-            onClick={() => load(meta.page + 1)}
-            disabled={meta.page >= meta.totalPages}
-            className="p-2 rounded-lg hover:bg-slate-100 disabled:opacity-30"
+            <option value="">Everything</option>
+            {Object.entries(ENTITIES).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Field label="What happened">
+          <Select
+            value={action}
+            onChange={(e) => {
+              setAction(e.target.value);
+              setPage(1);
+            }}
           >
-            <ChevronRight size={18} />
-          </button>
+            <option value="">Anything</option>
+            {FILTER_ACTIONS.map((value) => (
+              <option key={value} value={value}>
+                {actionText(value)}
+              </option>
+            ))}
+          </Select>
+        </Field>
+      </div>
+      <Panel flush>
+        <DataList
+          label="Activity log"
+          rows={result?.data ?? null}
+          error={error}
+          onRetry={() => void load()}
+          rowKey={(e) => e.id}
+          columns={[
+            {
+              key: "when",
+              header: "When",
+              cell: (e) => formatDateTime(e.created_at),
+            },
+            {
+              key: "what",
+              header: "What happened",
+              cell: (e) => actionText(e.action),
+            },
+            { key: "about", header: "About", cell: about },
+            {
+              key: "changed",
+              header: "Details",
+              cell: (e) => <span className="text-muted">{changed(e)}</span>,
+              wideOnly: true,
+            },
+          ]}
+          phone={(e) => ({
+            title: actionText(e.action),
+            aside: (
+              <span className="text-sm text-muted">
+                {formatDateTime(e.created_at)}
+              </span>
+            ),
+            detail: [about(e), changed(e)].filter(Boolean).join(" · "),
+          })}
+          empty={{
+            title: "Nothing recorded yet",
+            body: "Bookings, payments, check-ins and settings changes are listed here as they happen.",
+          }}
+        />
+      </Panel>
+      {totalPages > 1 && (
+        <div className="mt-4 flex items-center justify-between gap-3 text-sm">
+          <Button
+            variant="secondary"
+            disabled={page <= 1}
+            onClick={() => setPage(page - 1)}
+          >
+            Newer
+          </Button>
+          <span className="text-muted">
+            Page {page} of {totalPages}
+          </span>
+          <Button
+            variant="secondary"
+            disabled={page >= totalPages}
+            onClick={() => setPage(page + 1)}
+          >
+            Older
+          </Button>
         </div>
       )}
     </div>

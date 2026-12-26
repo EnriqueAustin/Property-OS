@@ -1,15 +1,27 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import Link from 'next/link';
+import { useCallback, useEffect, useState } from 'react';
+import { ErrorState, PageHeader, LinkButton, Panel, Skeleton, Status } from '../components/ui';
+import { formatCurrency, formatDate } from '../lib/format';
+import { errorText } from '../dashboard/_catalog/use-load';
 import { adminApi, type AdminMetrics } from './lib/admin-api';
 
-function Card({ label, value, hint }: { label: string; value: string; hint?: string }) {
+const STATUS_LABELS: Record<string, string> = {
+  active: 'Paying',
+  trialing: 'On a free trial',
+  past_due: 'Payment failed',
+  cancelled: 'Cancelled',
+  suspended: 'Suspended',
+};
+
+function Row({ label, value, note }: { label: string; value: string | number; note?: string }) {
   return (
-    <div className="bg-surface border border-border rounded-xl p-4">
-      <p className="text-xs text-muted uppercase tracking-wide">{label}</p>
-      <p className="text-2xl font-bold text-primary mt-1">{value}</p>
-      {hint && <p className="text-xs text-muted mt-1">{hint}</p>}
+    <div className="flex items-baseline justify-between gap-4 py-2.5">
+      <dt>
+        {label}
+        {note && <span className="block text-sm text-muted">{note}</span>}
+      </dt>
+      <dd className="tabular font-medium">{value}</dd>
     </div>
   );
 }
@@ -18,83 +30,71 @@ export default function AdminOverviewPage() {
   const [metrics, setMetrics] = useState<AdminMetrics | null>(null);
   const [error, setError] = useState('');
 
-  useEffect(() => {
-    adminApi
-      .metrics()
-      .then(setMetrics)
-      .catch((e) => setError(e.message || 'Failed to load metrics'));
+  const load = useCallback(() => {
+    setError('');
+    adminApi.metrics().then(setMetrics).catch((e) => setError(errorText(e, 'The numbers did not load.')));
   }, []);
 
-  if (error) return <p className="text-danger text-sm">{error}</p>;
-  if (!metrics) return <p className="text-muted text-sm">Loading metrics…</p>;
+  useEffect(load, [load]);
 
-  const zar = (cents: number) =>
-    `R${(cents / 100).toLocaleString('en-ZA', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
-
-  const maxWeek = Math.max(1, ...metrics.newTenantsPerWeek.map((w) => w.count));
+  const weeks = metrics?.newTenantsPerWeek ?? [];
+  const maxWeek = Math.max(1, ...weeks.map((w) => w.count));
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-xl font-semibold text-primary">Platform overview</h1>
-        <Link href="/admin/tenants" className="text-sm text-primary underline">
-          View all tenants
-        </Link>
-      </div>
-
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Card label="MRR" value={zar(metrics.mrrCents)} hint="Active subscriptions" />
-        <Card label="Active" value={String(metrics.subscriptionsByStatus.active ?? 0)} hint="Paying tenants" />
-        <Card label="Trials ending ≤7d" value={String(metrics.trialsEndingIn7Days)} />
-        <Card label="Churn (30d)" value={String(metrics.churnLast30Days)} hint="Cancelled" />
-        <Card label="Properties" value={String(metrics.totals.properties)} />
-        <Card label="Rooms" value={String(metrics.totals.rooms)} />
-        <Card label="Bookings" value={String(metrics.totals.bookings)} />
-        <Card
-          label="Trialing"
-          value={String(metrics.subscriptionsByStatus.trialing ?? 0)}
-        />
-      </div>
-
-      <div className="bg-surface border border-border rounded-xl p-4">
-        <h2 className="text-sm font-semibold text-primary mb-3">New tenants per week (12 weeks)</h2>
-        {metrics.newTenantsPerWeek.length === 0 ? (
-          <p className="text-muted text-sm">No signups yet.</p>
-        ) : (
-          <div className="flex items-end gap-2 h-32">
-            {metrics.newTenantsPerWeek.map((w) => (
-              <div key={w.week} className="flex-1 flex flex-col items-center justify-end gap-1">
-                <span className="text-xs text-muted">{w.count}</span>
-                <div
-                  className="w-full bg-primary/70 rounded-t"
-                  style={{ height: `${(w.count / maxWeek) * 100}%`, minHeight: w.count > 0 ? '4px' : '0' }}
-                />
-                <span className="text-[10px] text-muted">
-                  {new Date(w.week).toLocaleDateString('en-ZA', { month: 'short', day: 'numeric' })}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div className="bg-surface border border-border rounded-xl p-4">
-        <h2 className="text-sm font-semibold text-primary mb-3">Subscriptions by status</h2>
-        <div className="flex flex-wrap gap-2">
-          {Object.entries(metrics.subscriptionsByStatus).length === 0 ? (
-            <p className="text-muted text-sm">No subscription data.</p>
-          ) : (
-            Object.entries(metrics.subscriptionsByStatus).map(([status, count]) => (
-              <span
-                key={status}
-                className="px-3 py-1 rounded-full bg-primary/10 text-primary text-xs"
-              >
-                {status}: {count}
-              </span>
-            ))
-          )}
+      <PageHeader title="Overview" description="How the platform is doing right now." actions={<LinkButton variant="secondary" href="/admin/tenants">All customers</LinkButton>} />
+      {error ? (
+        <Panel><ErrorState message={error} onRetry={load} /></Panel>
+      ) : !metrics ? (
+        <div className="space-y-4" role="status" aria-label="Loading">
+          <Skeleton className="h-48 w-full" />
+          <Skeleton className="h-40 w-full" />
         </div>
-      </div>
+      ) : (
+        <>
+          <div className="grid gap-6 md:grid-cols-2">
+            <Panel title="Money and customers" description="Monthly recurring revenue is what active subscriptions pay each month.">
+              <dl className="divide-y divide-border">
+                <Row label="Monthly recurring revenue" value={formatCurrency(metrics.mrrCents / 100)} note="Active subscriptions only" />
+                <Row label="Paying customers" value={metrics.subscriptionsByStatus.active ?? 0} />
+                <Row label="On a free trial" value={metrics.subscriptionsByStatus.trialing ?? 0} />
+                <Row label="Trials ending in the next 7 days" value={metrics.trialsEndingIn7Days} />
+                <Row label="Cancelled in the last 30 days" value={metrics.churnLast30Days} />
+              </dl>
+            </Panel>
+            <Panel title="Everything customers have set up" description="Across all customers, all time.">
+              <dl className="divide-y divide-border">
+                <Row label="Properties" value={metrics.totals.properties} />
+                <Row label="Rooms" value={metrics.totals.rooms} />
+                <Row label="Bookings" value={metrics.totals.bookings} />
+              </dl>
+              {Object.keys(metrics.subscriptionsByStatus).length > 0 && (
+                <div className="mt-4 flex flex-wrap gap-2 border-t border-border pt-4">
+                  {Object.entries(metrics.subscriptionsByStatus).map(([status, count]) => (
+                    <Status key={status} value={status} label={`${STATUS_LABELS[status] ?? status}: ${count}`} tone="neutral" />
+                  ))}
+                </div>
+              )}
+            </Panel>
+          </div>
+
+          <Panel title="New customers each week" description="The last 12 weeks.">
+            {weeks.length === 0 ? (
+              <p className="text-sm text-muted">Nobody has signed up yet.</p>
+            ) : (
+              <ol className="flex h-36 items-end gap-1.5">
+                {weeks.map((w) => (
+                  <li key={w.week} className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1" aria-label={`Week of ${w.week.slice(0, 10)}: ${w.count} new`}>
+                    <span className="tabular text-xs text-muted">{w.count}</span>
+                    <div className="w-full rounded-t bg-primary" style={{ height: `${(w.count / maxWeek) * 100}%`, minHeight: w.count > 0 ? 4 : 0 }} />
+                    <span className="max-w-full truncate text-xs text-muted">{formatDate(w.week.slice(0, 10))}</span>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </Panel>
+        </>
+      )}
     </div>
   );
 }

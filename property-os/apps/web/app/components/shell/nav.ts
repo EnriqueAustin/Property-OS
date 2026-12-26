@@ -55,8 +55,8 @@ export const PLACES: NavPlace[] = [
       { href: '/dashboard/packages', label: 'Extras' },
       { href: '/dashboard/promo-codes', label: 'Promo codes' },
       { href: '/dashboard/channels', label: 'Channels' },
-      { href: '/dashboard/channels/channex', label: 'Channel manager' },
-      { href: '/dashboard/rate-parity', label: 'Rate check' },
+      { href: '/dashboard/channels/channex', label: 'Channex setup' },
+      { href: '/dashboard/rate-parity', label: 'Rate parity' },
     ],
   },
   {

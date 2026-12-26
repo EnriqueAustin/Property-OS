@@ -3,211 +3,155 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
+import { Button, DataList, Dialog, ErrorState, Field, Notice, PageHeader, Panel, Skeleton, Status, Textarea } from '../../../components/ui';
+import { formatCurrency, formatDate, formatDateTime } from '../../../lib/format';
+import { errorText } from '../../../dashboard/_catalog/use-load';
 import { adminApi, type TenantDetail } from '../../lib/admin-api';
 import { startImpersonation } from '../../lib/impersonation';
+
+type Action = 'suspend' | 'unsuspend' | 'impersonate';
+
+const COPY: Record<Action, { title: string; confirm: string; warn: string }> = {
+  suspend: { title: 'Suspend this customer?', confirm: 'Suspend', warn: 'They and their staff are locked out until you unsuspend them.' },
+  unsuspend: { title: 'Unsuspend this customer?', confirm: 'Unsuspend', warn: 'They and their staff can sign in again.' },
+  impersonate: { title: 'Sign in as this customer?', confirm: 'Sign in as them', warn: 'You will see their account as they do. Everything you do is logged against your name.' },
+};
 
 export default function TenantDetailPage() {
   const params = useParams();
   const userId = (Array.isArray(params.userId) ? params.userId[0] : params.userId) ?? '';
   const [tenant, setTenant] = useState<TenantDetail | null>(null);
   const [error, setError] = useState('');
+  const [action, setAction] = useState<Action | null>(null);
+  const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
+  const [done, setDone] = useState('');
 
   const load = useCallback(async () => {
     try {
       setTenant(await adminApi.tenant(userId));
-    } catch (e: any) {
-      setError(e.message || 'Failed to load tenant');
+      setError('');
+    } catch (e) {
+      setError(errorText(e, 'This customer did not load.'));
     }
   }, [userId]);
 
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
-  const askReason = (action: string): string | null => {
-    const reason = window.prompt(`Reason for ${action} (recorded in the audit log):`);
-    if (reason === null) return null;
-    if (!reason.trim()) {
-      setError('A reason is required.');
-      return null;
-    }
-    return reason.trim();
-  };
-
-  const onSuspend = async () => {
-    const reason = askReason('suspending this tenant');
-    if (!reason) return;
+  const run = async () => {
+    if (!action) return;
     setBusy(true);
     setError('');
     try {
-      await adminApi.suspend(userId, reason);
-      setNotice('Tenant suspended.');
+      if (action === 'impersonate') {
+        const res = await adminApi.impersonate(userId, reason.trim());
+        startImpersonation(res.accessToken, res.impersonating.email);
+        return;
+      }
+      await (action === 'suspend' ? adminApi.suspend : adminApi.unsuspend)(userId, reason.trim());
+      setDone(action === 'suspend' ? 'Customer suspended.' : 'Customer unsuspended.');
+      setAction(null);
+      setReason('');
       await load();
-    } catch (e: any) {
-      setError(e.message || 'Suspend failed');
-    }
-    setBusy(false);
-  };
-
-  const onUnsuspend = async () => {
-    const reason = askReason('unsuspending this tenant');
-    if (!reason) return;
-    setBusy(true);
-    setError('');
-    try {
-      await adminApi.unsuspend(userId, reason);
-      setNotice('Tenant unsuspended.');
-      await load();
-    } catch (e: any) {
-      setError(e.message || 'Unsuspend failed');
-    }
-    setBusy(false);
-  };
-
-  const onImpersonate = async () => {
-    const reason = askReason('impersonating this tenant');
-    if (!reason) return;
-    setBusy(true);
-    setError('');
-    try {
-      const res = await adminApi.impersonate(userId, reason);
-      startImpersonation(res.accessToken, res.impersonating.email);
-    } catch (e: any) {
-      setError(e.message || 'Impersonation failed');
+    } catch (e) {
+      setError(errorText(e, 'That did not work. Try again.'));
+    } finally {
       setBusy(false);
     }
   };
 
-  if (error && !tenant) return <p className="text-danger text-sm">{error}</p>;
-  if (!tenant) return <p className="text-muted text-sm">Loading…</p>;
+  if (!tenant) {
+    return error ? (
+      <Panel><ErrorState message={error} onRetry={() => void load()} /></Panel>
+    ) : (
+      <div className="space-y-4" role="status" aria-label="Loading"><Skeleton className="h-8 w-64" /><Skeleton className="h-40 w-full" /></div>
+    );
+  }
 
   const suspended = !!tenant.suspendedAt;
-
+  const sub = tenant.subscription;
   return (
     <div className="space-y-6">
-      <Link href="/admin/tenants" className="text-sm text-muted hover:text-primary">
-        ← Back to tenants
-      </Link>
+      <Link href="/admin/tenants" className="inline-flex min-h-11 items-center text-sm text-primary hover:underline">All customers</Link>
+      <PageHeader
+        title={`${tenant.firstName} ${tenant.lastName}`}
+        description={[tenant.email, tenant.phone].filter(Boolean).join(' · ')}
+        actions={
+          <>
+            <Button variant="secondary" disabled={tenant.platformRole === 'super_admin'} onClick={() => { setError(''); setAction('impersonate'); }}>Sign in as them</Button>
+            {suspended ? (
+              <Button onClick={() => { setError(''); setAction('unsuspend'); }}>Unsuspend</Button>
+            ) : (
+              <Button variant="danger" onClick={() => { setError(''); setAction('suspend'); }}>Suspend</Button>
+            )}
+          </>
+        }
+      />
+      {suspended && <Notice tone="critical">Suspended on {formatDateTime(tenant.suspendedAt!)}.</Notice>}
+      {done && <Notice tone="positive">{done}</Notice>}
 
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
-          <h1 className="text-xl font-semibold text-primary">
-            {tenant.firstName} {tenant.lastName}
-          </h1>
-          <p className="text-muted text-sm">{tenant.email}</p>
-          {tenant.phone && <p className="text-muted text-sm">{tenant.phone}</p>}
-          {suspended && (
-            <span className="inline-block mt-2 px-2 py-0.5 rounded bg-danger/10 text-danger text-xs">
-              Suspended {new Date(tenant.suspendedAt!).toLocaleString('en-ZA')}
-            </span>
-          )}
-        </div>
-        <div className="flex gap-2">
-          {suspended ? (
-            <button
-              onClick={onUnsuspend}
-              disabled={busy}
-              className="px-3 py-2 rounded-lg bg-primary text-white text-sm disabled:opacity-50"
-            >
-              Unsuspend
-            </button>
-          ) : (
-            <button
-              onClick={onSuspend}
-              disabled={busy}
-              className="px-3 py-2 rounded-lg bg-danger text-white text-sm disabled:opacity-50"
-            >
-              Suspend
-            </button>
-          )}
-          <button
-            onClick={onImpersonate}
-            disabled={busy || tenant.platformRole === 'super_admin'}
-            className="px-3 py-2 rounded-lg border border-border text-sm disabled:opacity-50"
-          >
-            Impersonate
-          </button>
-        </div>
-      </div>
-
-      {notice && <p className="text-primary text-sm">{notice}</p>}
-      {error && <p className="text-danger text-sm">{error}</p>}
-
-      <div className="grid sm:grid-cols-2 gap-4">
-        <div className="bg-surface border border-border rounded-xl p-4">
-          <h2 className="text-sm font-semibold text-primary mb-2">Account</h2>
-          <dl className="text-sm space-y-1">
-            <div className="flex justify-between">
-              <dt className="text-muted">Joined</dt>
-              <dd>{new Date(tenant.createdAt).toLocaleDateString('en-ZA')}</dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-muted">Last login</dt>
-              <dd>
-                {tenant.lastLoginAt
-                  ? new Date(tenant.lastLoginAt).toLocaleString('en-ZA')
-                  : 'Never'}
-              </dd>
-            </div>
+      <div className="grid gap-6 md:grid-cols-2">
+        <Panel title="Account">
+          <dl className="divide-y divide-border text-sm">
+            <div className="flex justify-between gap-4 py-2"><dt className="text-muted">Joined</dt><dd>{formatDate(tenant.createdAt.slice(0, 10))}</dd></div>
+            <div className="flex justify-between gap-4 py-2"><dt className="text-muted">Last signed in</dt><dd>{tenant.lastLoginAt ? formatDateTime(tenant.lastLoginAt) : 'Never'}</dd></div>
           </dl>
-        </div>
-
-        <div className="bg-surface border border-border rounded-xl p-4">
-          <h2 className="text-sm font-semibold text-primary mb-2">Subscription</h2>
-          {tenant.subscription ? (
-            <dl className="text-sm space-y-1">
-              <div className="flex justify-between">
-                <dt className="text-muted">Plan</dt>
-                <dd>{tenant.subscription.plan}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-muted">Status</dt>
-                <dd>{tenant.subscription.status}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-muted">Amount</dt>
-                <dd>R{(tenant.subscription.amountCents / 100).toFixed(0)}/mo</dd>
-              </div>
+        </Panel>
+        <Panel title="Subscription">
+          {sub ? (
+            <dl className="divide-y divide-border text-sm">
+              <div className="flex justify-between gap-4 py-2"><dt className="text-muted">Plan</dt><dd>{sub.plan}</dd></div>
+              <div className="flex justify-between gap-4 py-2"><dt className="text-muted">Status</dt><dd><Status value={sub.status} label={sub.status.replace('_', ' ')} tone="neutral" /></dd></div>
+              <div className="flex justify-between gap-4 py-2"><dt className="text-muted">Price</dt><dd className="tabular">{formatCurrency(sub.amountCents / 100)} a month</dd></div>
             </dl>
           ) : (
-            <p className="text-muted text-sm">No subscription.</p>
+            <p className="text-sm text-muted">No subscription.</p>
           )}
-        </div>
+        </Panel>
       </div>
 
-      <div className="bg-surface border border-border rounded-xl p-4">
-        <h2 className="text-sm font-semibold text-primary mb-3">
-          Properties ({tenant.properties.length})
-        </h2>
-        {tenant.properties.length === 0 ? (
-          <p className="text-muted text-sm">No properties.</p>
-        ) : (
-          <table className="w-full text-sm">
-            <thead className="text-muted">
-              <tr>
-                <th className="text-left py-1 font-medium">Name</th>
-                <th className="text-left py-1 font-medium">City</th>
-                <th className="text-left py-1 font-medium">Rooms</th>
-                <th className="text-left py-1 font-medium">Bookings</th>
-                <th className="text-left py-1 font-medium">Active</th>
-              </tr>
-            </thead>
-            <tbody>
-              {tenant.properties.map((p) => (
-                <tr key={p.id} className="border-t border-border">
-                  <td className="py-1">{p.name}</td>
-                  <td className="py-1">{p.city ?? '—'}</td>
-                  <td className="py-1">{p.roomsCount}</td>
-                  <td className="py-1">{p.bookingsCount}</td>
-                  <td className="py-1">{p.isActive ? 'Yes' : 'No'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
+      <Panel title={`Properties (${tenant.properties.length})`} flush>
+        <DataList
+          label="Properties"
+          rows={tenant.properties}
+          rowKey={(p) => p.id}
+          columns={[
+            { key: 'name', header: 'Name', cell: (p) => p.name },
+            { key: 'city', header: 'City', cell: (p) => p.city ?? '–' },
+            { key: 'rooms', header: 'Rooms', align: 'right', cell: (p) => p.roomsCount },
+            { key: 'bookings', header: 'Bookings', align: 'right', cell: (p) => p.bookingsCount },
+            { key: 'active', header: 'State', cell: (p) => <Status value={p.isActive ? 'on' : 'off'} label={p.isActive ? 'Active' : 'Switched off'} tone={p.isActive ? 'positive' : 'neutral'} /> },
+          ]}
+          phone={(p) => ({
+            title: p.name,
+            aside: <Status value={p.isActive ? 'on' : 'off'} label={p.isActive ? 'Active' : 'Switched off'} tone={p.isActive ? 'positive' : 'neutral'} />,
+            detail: `${p.city ?? 'No city'} · ${p.roomsCount} rooms · ${p.bookingsCount} bookings`,
+          })}
+          empty={{ title: 'No properties yet' }}
+        />
+      </Panel>
+
+      <Dialog
+        open={!!action}
+        onClose={() => setAction(null)}
+        title={action ? COPY[action].title : ''}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setAction(null)}>Cancel</Button>
+            <Button variant={action === 'suspend' ? 'danger' : 'primary'} loading={busy} disabled={!reason.trim()} onClick={run}>{action ? COPY[action].confirm : ''}</Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <p className="text-sm">{action ? COPY[action].warn : ''}</p>
+          <Field label="Reason" hint="Saved in the audit log.">
+            <Textarea value={reason} onChange={(e) => setReason(e.target.value)} />
+          </Field>
+          {error && <p role="alert" className="text-sm text-critical">{error}</p>}
+        </div>
+      </Dialog>
     </div>
   );
 }

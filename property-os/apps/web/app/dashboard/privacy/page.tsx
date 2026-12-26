@@ -1,24 +1,34 @@
-'use client';
+"use client";
 
-import { useEffect, useState } from 'react';
-import { Shield, ChevronLeft, ChevronRight, Clock, CheckCircle, XCircle, Save } from 'lucide-react';
-import { useAuth } from '../../lib/auth-context';
-import { api } from '../../lib/api';
+import { useEffect, useState } from "react";
+import {
+  Button,
+  DataList,
+  ErrorState,
+  Field,
+  Input,
+  PageHeader,
+  Panel,
+  SkeletonRows,
+  Status,
+} from "../../components/ui";
+import { useAuth } from "../../lib/auth-context";
+import { api } from "../../lib/api";
+import { formatDateTime } from "../../lib/format";
+import { CheckRow } from "../_catalog/check-row";
+import { errorText, useLoad } from "../_catalog/use-load";
+import { SectionPanel, useSection } from "../settings/section";
 
 interface ConsentRecord {
   id: string;
-  guest_id: string;
   consent_type: string;
   status: string;
-  purpose: string;
-  ip_address: string | null;
   granted_at: string;
   withdrawn_at: string | null;
   guest: { first_name: string; last_name: string; email: string } | null;
 }
 
-interface RetentionSettings {
-  id: string;
+interface Retention {
   guest_data_retention_days: number;
   booking_data_retention_days: number;
   payment_data_retention_days: number;
@@ -27,303 +37,289 @@ interface RetentionSettings {
   data_officer_email: string | null;
 }
 
-const CONSENT_LABELS: Record<string, string> = {
-  data_processing: 'Data Processing',
-  marketing_email: 'Marketing (Email)',
-  marketing_whatsapp: 'Marketing (WhatsApp)',
-  third_party_sharing: 'Third-Party Sharing',
+interface ConsentPage {
+  data: ConsentRecord[];
+  meta?: { totalPages: number; total: number };
+}
+
+const KIND: Record<string, string> = {
+  data_processing: "Keeping their details for the booking",
+  marketing_email: "Marketing email",
+  marketing_whatsapp: "Marketing WhatsApp",
+  third_party_sharing: "Sharing with other companies",
 };
 
-export default function PrivacyPage() {
-  const { property } = useAuth();
-  const [tab, setTab] = useState<'consents' | 'settings'>('consents');
+const guestName = (c: ConsentRecord) =>
+  c.guest ? `${c.guest.first_name} ${c.guest.last_name}` : "Unknown guest";
+const state = (c: ConsentRecord) => (
+  <Status
+    value={c.status}
+    label={c.status === "granted" ? "Agreed" : "Withdrawn"}
+    tone={c.status === "granted" ? "positive" : "neutral"}
+  />
+);
 
-  // Consents list
-  const [consents, setConsents] = useState<ConsentRecord[]>([]);
-  const [meta, setMeta] = useState({ page: 1, totalPages: 1, total: 0 });
-  const [loadingConsents, setLoadingConsents] = useState(true);
-
-  // Retention settings
-  const [retention, setRetention] = useState<RetentionSettings | null>(null);
-  const [loadingSettings, setLoadingSettings] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [saveMsg, setSaveMsg] = useState('');
-  const [fetchError, setFetchError] = useState('');
-
-  const loadConsents = async (page = 1) => {
-    if (!property) return;
-    setLoadingConsents(true);
-    try {
-      const res = await api.get<{ data: ConsentRecord[]; meta: { page: number; totalPages: number; total: number } }>(`/properties/${property.id}/consents?page=${page}&limit=20`);
-      const r = res as any;
-      setConsents(r?.data || r || []);
-      setMeta(r?.meta || { page: 1, totalPages: 1, total: 0 });
-    } catch (err: any) { setFetchError(err.message || 'Failed to load consent records'); }
-    setLoadingConsents(false);
-  };
-
-  const loadSettings = async () => {
-    if (!property) return;
-    setLoadingSettings(true);
-    try {
-      const res = await api.get<RetentionSettings>(`/properties/${property.id}/data-retention`);
-      const r = res as any;
-      setRetention(r?.data || r);
-    } catch (err: any) { setFetchError(err.message || 'Failed to load retention settings'); }
-    setLoadingSettings(false);
-  };
+function Consents({ propertyId }: { propertyId: string }) {
+  const [page, setPage] = useState(1);
+  const [result, setResult] = useState<ConsentPage | null>(null);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    if (property) {
-      loadConsents();
-      loadSettings();
-    }
-  }, [property]);
+    setResult(null);
+    api
+      .get<ConsentPage | ConsentRecord[]>(
+        `/properties/${propertyId}/consents?page=${page}&limit=20`,
+      )
+      .then((r) => {
+        setResult(Array.isArray(r) ? { data: r } : r);
+        setError("");
+      })
+      .catch((err) =>
+        setError(errorText(err, "Consent records did not load.")),
+      );
+  }, [propertyId, page, attempt]);
 
-  const saveSettings = async () => {
-    if (!property || !retention) return;
-    setSaving(true);
-    setSaveMsg('');
-    try {
-      await api.patch(`/properties/${property.id}/data-retention`, {
-        guestDataRetentionDays: retention.guest_data_retention_days,
-        bookingDataRetentionDays: retention.booking_data_retention_days,
-        paymentDataRetentionDays: retention.payment_data_retention_days,
-        autoAnonymizeExpired: retention.auto_anonymize_expired,
-        privacyPolicyUrl: retention.privacy_policy_url || undefined,
-        dataOfficerEmail: retention.data_officer_email || undefined,
-      });
-      setSaveMsg('Settings saved');
-    } catch {
-      setSaveMsg('Failed to save');
-    }
-    setSaving(false);
-  };
-
-  const fmtDate = (d: string) =>
-    new Date(d).toLocaleDateString('en-ZA', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-
+  const totalPages = result?.meta?.totalPages ?? 1;
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-slate-900 flex items-center gap-2">
-          <Shield className="w-6 h-6 text-green-600" /> Data Privacy (POPIA)
-        </h1>
-        <p className="text-slate-500 text-sm mt-1">
-          Manage guest consent records and data retention policies
-        </p>
-      </div>
-
-      {fetchError && <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm">{fetchError}</div>}
-
-      {/* Tabs */}
-      <div className="flex gap-1 bg-slate-100 p-1 rounded-xl w-fit">
-        <button
-          onClick={() => setTab('consents')}
-          className={`px-4 py-2 rounded-lg text-sm font-medium transition ${tab === 'consents' ? 'bg-white shadow text-slate-900' : 'text-slate-500 hover:text-slate-700'}`}
-        >
-          Consent Records ({meta.total})
-        </button>
-        <button
-          onClick={() => setTab('settings')}
-          className={`px-4 py-2 rounded-lg text-sm font-medium transition ${tab === 'settings' ? 'bg-white shadow text-slate-900' : 'text-slate-500 hover:text-slate-700'}`}
-        >
-          Retention Settings
-        </button>
-      </div>
-
-      {/* Consents tab */}
-      {tab === 'consents' && (
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200">
-          {loadingConsents ? (
-            <div className="p-8 text-center text-slate-400">Loading...</div>
-          ) : consents.length === 0 ? (
-            <div className="p-8 text-center text-slate-400">No consent records yet</div>
-          ) : (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-slate-100">
-                      <th className="text-left px-4 py-3 font-medium text-slate-500">Guest</th>
-                      <th className="text-left px-4 py-3 font-medium text-slate-500">Type</th>
-                      <th className="text-left px-4 py-3 font-medium text-slate-500">Status</th>
-                      <th className="text-left px-4 py-3 font-medium text-slate-500">Granted</th>
-                      <th className="text-left px-4 py-3 font-medium text-slate-500">Withdrawn</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {consents.map((c) => (
-                      <tr key={c.id} className="border-b border-slate-50 hover:bg-slate-50">
-                        <td className="px-4 py-3">
-                          <div className="font-medium">
-                            {c.guest ? `${c.guest.first_name} ${c.guest.last_name}` : 'Unknown'}
-                          </div>
-                          <div className="text-xs text-slate-400">{c.guest?.email}</div>
-                        </td>
-                        <td className="px-4 py-3">
-                          {CONSENT_LABELS[c.consent_type] || c.consent_type}
-                        </td>
-                        <td className="px-4 py-3">
-                          {c.status === 'granted' ? (
-                            <span className="flex items-center gap-1 text-green-700">
-                              <CheckCircle className="w-3.5 h-3.5" /> Active
-                            </span>
-                          ) : (
-                            <span className="flex items-center gap-1 text-red-600">
-                              <XCircle className="w-3.5 h-3.5" /> Withdrawn
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-slate-500">{fmtDate(c.granted_at)}</td>
-                        <td className="px-4 py-3 text-slate-500">
-                          {c.withdrawn_at ? fmtDate(c.withdrawn_at) : '-'}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              {meta.totalPages > 1 && (
-                <div className="flex items-center justify-between px-4 py-3 border-t border-slate-100">
-                  <span className="text-xs text-slate-500">
-                    Page {meta.page} of {meta.totalPages} ({meta.total} records)
+    <>
+      <Panel flush>
+        <DataList
+          label="Guest consent"
+          rows={result?.data ?? null}
+          error={error}
+          onRetry={() => setAttempt((n) => n + 1)}
+          rowKey={(c) => c.id}
+          columns={[
+            {
+              key: "guest",
+              header: "Guest",
+              cell: (c) => (
+                <span>
+                  {guestName(c)}
+                  <span className="block text-sm font-normal text-muted">
+                    {c.guest?.email}
                   </span>
-                  <div className="flex gap-1">
-                    <button
-                      disabled={meta.page <= 1}
-                      onClick={() => loadConsents(meta.page - 1)}
-                      className="p-1.5 rounded-lg border border-slate-200 disabled:opacity-30 hover:bg-slate-50"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <button
-                      disabled={meta.page >= meta.totalPages}
-                      onClick={() => loadConsents(meta.page + 1)}
-                      className="p-1.5 rounded-lg border border-slate-200 disabled:opacity-30 hover:bg-slate-50"
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
+                </span>
+              ),
+            },
+            {
+              key: "kind",
+              header: "What they agreed to",
+              cell: (c) =>
+                KIND[c.consent_type] ?? c.consent_type.replace(/_/g, " "),
+            },
+            { key: "state", header: "Now", cell: state },
+            {
+              key: "when",
+              header: "Agreed on",
+              cell: (c) => formatDateTime(c.granted_at),
+              wideOnly: true,
+            },
+            {
+              key: "out",
+              header: "Withdrawn on",
+              cell: (c) =>
+                c.withdrawn_at ? formatDateTime(c.withdrawn_at) : "–",
+              wideOnly: true,
+            },
+          ]}
+          phone={(c) => ({
+            title: guestName(c),
+            aside: state(c),
+            detail: `${KIND[c.consent_type] ?? c.consent_type} · ${formatDateTime(c.granted_at)}`,
+          })}
+          empty={{
+            title: "No consent records yet",
+            body: "When a guest books, what they agree to is recorded here.",
+          }}
+        />
+      </Panel>
+      {totalPages > 1 && (
+        <div className="mt-4 flex items-center justify-between gap-3 text-sm">
+          <Button
+            variant="secondary"
+            disabled={page <= 1}
+            onClick={() => setPage(page - 1)}
+          >
+            Newer
+          </Button>
+          <span className="text-muted">
+            Page {page} of {totalPages}
+          </span>
+          <Button
+            variant="secondary"
+            disabled={page >= totalPages}
+            onClick={() => setPage(page + 1)}
+          >
+            Older
+          </Button>
         </div>
       )}
+    </>
+  );
+}
 
-      {/* Settings tab */}
-      {tab === 'settings' && (
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
-          {loadingSettings || !retention ? (
-            <div className="text-center text-slate-400 py-8">Loading...</div>
-          ) : (
-            <div className="space-y-6">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 mb-3">Data Retention Periods</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">Guest data (days)</label>
-                    <input
-                      type="number"
-                      min={30}
-                      value={retention.guest_data_retention_days}
-                      onChange={(e) =>
-                        setRetention({ ...retention, guest_data_retention_days: parseInt(e.target.value) || 365 })
-                      }
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">Booking data (days)</label>
-                    <input
-                      type="number"
-                      min={365}
-                      value={retention.booking_data_retention_days}
-                      onChange={(e) =>
-                        setRetention({ ...retention, booking_data_retention_days: parseInt(e.target.value) || 2555 })
-                      }
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">Payment data (days)</label>
-                    <input
-                      type="number"
-                      min={365}
-                      value={retention.payment_data_retention_days}
-                      onChange={(e) =>
-                        setRetention({ ...retention, payment_data_retention_days: parseInt(e.target.value) || 2555 })
-                      }
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
-                    />
-                  </div>
-                </div>
-              </div>
+const whole = (value: string, min: number) =>
+  Number.isInteger(Number(value)) && Number(value) >= min;
 
-              <div className="flex items-center gap-3">
-                <input
-                  type="checkbox"
-                  id="autoAnon"
-                  checked={retention.auto_anonymize_expired}
-                  onChange={(e) =>
-                    setRetention({ ...retention, auto_anonymize_expired: e.target.checked })
-                  }
-                  className="w-4 h-4 rounded border-slate-300 text-blue-600"
-                />
-                <label htmlFor="autoAnon" className="text-sm text-slate-700">
-                  Automatically anonymise expired guest data
-                </label>
-              </div>
+function RetentionForm({
+  propertyId,
+  canEdit,
+  record,
+}: {
+  propertyId: string;
+  canEdit: boolean;
+  record: Retention;
+}) {
+  const section = useSection(
+    {
+      guestDays: String(record.guest_data_retention_days),
+      bookingDays: String(record.booking_data_retention_days),
+      paymentDays: String(record.payment_data_retention_days),
+      autoAnonymise: record.auto_anonymize_expired,
+      policyUrl: record.privacy_policy_url ?? "",
+      officerEmail: record.data_officer_email ?? "",
+    },
+    async (v) => {
+      await api.patch(`/properties/${propertyId}/data-retention`, {
+        guestDataRetentionDays: Number(v.guestDays),
+        bookingDataRetentionDays: Number(v.bookingDays),
+        paymentDataRetentionDays: Number(v.paymentDays),
+        autoAnonymizeExpired: v.autoAnonymise,
+        privacyPolicyUrl: v.policyUrl.trim() || undefined,
+        dataOfficerEmail: v.officerEmail.trim() || undefined,
+      });
+    },
+  );
+  const v = section.value;
+  const days = (
+    label: string,
+    key: "guestDays" | "bookingDays" | "paymentDays",
+    min: number,
+    hint: string,
+  ) => (
+    <Field
+      label={label}
+      hint={hint}
+      error={whole(v[key], min) ? undefined : `Enter ${min} days or more.`}
+    >
+      <Input
+        type="number"
+        inputMode="numeric"
+        min={min}
+        value={v[key]}
+        onChange={(e) => section.set({ [key]: e.target.value })}
+      />
+    </Field>
+  );
+  const invalid =
+    !whole(v.guestDays, 30) ||
+    !whole(v.bookingDays, 365) ||
+    !whole(v.paymentDays, 365);
+  return (
+    <SectionPanel
+      id="retention"
+      title="How long we keep records"
+      description="South African law (POPIA) says to keep personal details only as long as you need them."
+      state={section}
+      canEdit={canEdit}
+      invalid={invalid}
+    >
+      <div className="grid gap-4 sm:grid-cols-3">
+        {days(
+          "Guest details (days)",
+          "guestDays",
+          30,
+          "Names, contact details, ID numbers.",
+        )}
+        {days("Bookings (days)", "bookingDays", 365, "At least 365.")}
+        {days(
+          "Payments (days)",
+          "paymentDays",
+          365,
+          "Tax records usually need 5 years or more.",
+        )}
+      </div>
+      <CheckRow
+        label="Anonymise guest details when the time is up"
+        hint="Names and contact details are removed. Bookings and amounts stay so your reports still add up."
+        checked={v.autoAnonymise}
+        onChange={(e) => section.set({ autoAnonymise: e.target.checked })}
+      />
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field label="Your privacy policy link" optional>
+          <Input
+            type="url"
+            value={v.policyUrl}
+            onChange={(e) => section.set({ policyUrl: e.target.value })}
+            placeholder="https://yourplace.co.za/privacy"
+          />
+        </Field>
+        <Field
+          label="Who guests contact about their data"
+          optional
+          hint="Your information officer's email."
+        >
+          <Input
+            type="email"
+            value={v.officerEmail}
+            onChange={(e) => section.set({ officerEmail: e.target.value })}
+          />
+        </Field>
+      </div>
+    </SectionPanel>
+  );
+}
 
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 mb-3">Compliance Info</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">Privacy Policy URL</label>
-                    <input
-                      type="url"
-                      value={retention.privacy_policy_url || ''}
-                      onChange={(e) =>
-                        setRetention({ ...retention, privacy_policy_url: e.target.value })
-                      }
-                      placeholder="https://yourproperty.co.za/privacy"
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">Data Protection Officer Email</label>
-                    <input
-                      type="email"
-                      value={retention.data_officer_email || ''}
-                      onChange={(e) =>
-                        setRetention({ ...retention, data_officer_email: e.target.value })
-                      }
-                      placeholder="privacy@yourproperty.co.za"
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm"
-                    />
-                  </div>
-                </div>
-              </div>
+export default function PrivacyPage() {
+  const { can } = useAuth();
+  const [tab, setTab] = useState<"consent" | "retention">("consent");
+  const { data, error, loading, retry, propertyId } = useLoad((id) =>
+    api.get<Retention>(`/properties/${id}/data-retention`),
+  );
+  const canView = can("settings:view");
 
-              <div className="flex items-center gap-3 pt-2">
-                <button
-                  onClick={saveSettings}
-                  disabled={saving}
-                  className="flex items-center gap-2 px-5 py-2.5 bg-blue-600 text-white rounded-xl text-sm font-semibold hover:bg-blue-700 disabled:opacity-50 transition"
-                >
-                  <Save className="w-4 h-4" />
-                  {saving ? 'Saving...' : 'Save Settings'}
-                </button>
-                {saveMsg && (
-                  <span className={`text-sm ${saveMsg.includes('Failed') ? 'text-red-600' : 'text-green-600'}`}>
-                    {saveMsg}
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
+  return (
+    <div className="mx-auto max-w-4xl">
+      <PageHeader
+        title="Privacy"
+        description="What guests have agreed to, and how long you keep their details."
+      />
+      <div role="group" aria-label="Privacy view" className="mb-4 flex gap-2">
+        <Button
+          variant={tab === "consent" ? "primary" : "secondary"}
+          aria-pressed={tab === "consent"}
+          onClick={() => setTab("consent")}
+        >
+          Guest consent
+        </Button>
+        {canView && (
+          <Button
+            variant={tab === "retention" ? "primary" : "secondary"}
+            aria-pressed={tab === "retention"}
+            onClick={() => setTab("retention")}
+          >
+            Keeping records
+          </Button>
+        )}
+      </div>
+      {!propertyId ? null : tab === "consent" ? (
+        <Consents propertyId={propertyId} />
+      ) : loading ? (
+        <Panel flush>
+          <SkeletonRows rows={4} />
+        </Panel>
+      ) : error || !data ? (
+        <Panel>
+          <ErrorState message={error} onRetry={retry} />
+        </Panel>
+      ) : (
+        <RetentionForm
+          propertyId={propertyId}
+          canEdit={can("settings:manage")}
+          record={data}
+        />
       )}
     </div>
   );

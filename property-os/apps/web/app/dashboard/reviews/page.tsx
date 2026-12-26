@@ -1,14 +1,31 @@
-'use client';
+"use client";
 
-import { useEffect, useState } from 'react';
-import { Star, MessageSquare, Eye, EyeOff, Send } from 'lucide-react';
-import { useAuth } from '../../lib/auth-context';
-import { api } from '../../lib/api';
+import { useCallback, useEffect, useState } from "react";
+import { Star } from "lucide-react";
+import {
+  Button,
+  Dialog,
+  EmptyState,
+  ErrorState,
+  Field,
+  PageHeader,
+  Panel,
+  SkeletonRows,
+  Status,
+  Textarea,
+} from "../../components/ui";
+import type { Tone } from "../../components/ui";
+import { useAuth } from "../../lib/auth-context";
+import { api } from "../../lib/api";
+import { formatDate } from "../../lib/format";
+import { plural } from "../_catalog/text";
+import { useFlash } from "../_catalog/flash";
+import { errorText } from "../_catalog/use-load";
+
+type ReviewStatus = "pending" | "published" | "hidden";
 
 interface Review {
   id: string;
-  booking_id: string;
-  guest_id: string;
   overall_rating: number;
   cleanliness_rating: number | null;
   comfort_rating: number | null;
@@ -17,14 +34,13 @@ interface Review {
   service_rating: number | null;
   comment: string | null;
   owner_response: string | null;
-  responded_at: string | null;
-  status: 'pending' | 'published' | 'hidden';
+  status: ReviewStatus;
   created_at: string;
-  guest?: { first_name: string; last_name: string; email: string };
-  booking?: { reference_number: string; check_in: string; check_out: string };
+  guest?: { first_name: string; last_name: string };
+  booking?: { reference_number: string };
 }
 
-interface ReviewSummary {
+interface Summary {
   totalReviews: number;
   averageOverall: number;
   averageCleanliness: number;
@@ -32,244 +48,292 @@ interface ReviewSummary {
   averageLocation: number;
   averageValue: number;
   averageService: number;
-  distribution: { rating: number; count: number }[];
 }
 
-function Stars({ rating, size = 14 }: { rating: number; size?: number }) {
+const STATE: Record<ReviewStatus, [string, Tone]> = {
+  pending: ["Waiting for you", "attention"],
+  published: ["On your booking page", "positive"],
+  hidden: ["Hidden", "neutral"],
+};
+
+const FILTERS: [ReviewStatus | "all", string][] = [
+  ["all", "All"],
+  ["pending", "Waiting for you"],
+  ["published", "On your page"],
+  ["hidden", "Hidden"],
+];
+
+function Stars({ rating }: { rating: number }) {
   return (
-    <div className="flex gap-0.5">
+    <span
+      role="img"
+      aria-label={`${rating} out of 5`}
+      className="inline-flex gap-0.5"
+    >
       {[1, 2, 3, 4, 5].map((i) => (
         <Star
           key={i}
-          size={size}
-          className={i <= rating ? 'text-amber-400 fill-amber-400' : 'text-slate-200'}
+          size={16}
+          aria-hidden
+          className={i <= rating ? "fill-primary text-primary" : "text-border"}
         />
       ))}
-    </div>
+    </span>
   );
 }
 
 export default function ReviewsPage() {
-  const { property } = useAuth();
-  const [reviews, setReviews] = useState<Review[]>([]);
-  const [summary, setSummary] = useState<ReviewSummary | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<'all' | 'pending' | 'published' | 'hidden'>('all');
-  const [respondingTo, setRespondingTo] = useState<string | null>(null);
-  const [responseText, setResponseText] = useState('');
-  const [error, setError] = useState('');
-  const [fetchError, setFetchError] = useState('');
+  const { property, can } = useAuth();
+  const propertyId = property?.id;
+  const canManage = can("bookings:manage");
+  const flash = useFlash();
+  const [filter, setFilter] = useState<ReviewStatus | "all">("all");
+  const [reviews, setReviews] = useState<Review[] | null>(null);
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [error, setError] = useState("");
+  const [replying, setReplying] = useState<Review | null>(null);
+  const [reply, setReply] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
 
-  const fetchData = async () => {
-    if (!property) return;
+  const load = useCallback(async () => {
+    if (!propertyId) return;
     try {
-      const [reviewResult, summaryData] = await Promise.all([
-        api.get<{ data: Review[]; meta: any }>(`/properties/${property.id}/reviews${filter !== 'all' ? `?status=${filter}` : ''}`),
-        api.get<ReviewSummary>(`/properties/${property.id}/reviews/summary`),
+      const [list, sum] = await Promise.all([
+        api.get<{ data: Review[] } | Review[]>(
+          `/properties/${propertyId}/reviews${filter !== "all" ? `?status=${filter}` : ""}`,
+        ),
+        api.get<Summary>(`/properties/${propertyId}/reviews/summary`),
       ]);
-      const reviewData = (reviewResult as any)?.data ?? (Array.isArray(reviewResult) ? reviewResult : []);
-      setReviews(reviewData);
-      setSummary(summaryData);
-    } catch (err: any) { setFetchError(err.message || 'Failed to load reviews'); } finally {
-      setLoading(false);
+      setReviews(Array.isArray(list) ? list : (list.data ?? []));
+      setSummary(sum);
+      setError("");
+    } catch (err) {
+      setError(errorText(err, "Reviews did not load."));
     }
-  };
+  }, [propertyId, filter]);
 
-  useEffect(() => { fetchData(); }, [property, filter]);
+  useEffect(() => {
+    setReviews(null);
+    void load();
+  }, [load]);
 
-  const handleRespond = async (reviewId: string) => {
-    if (!property || !responseText.trim()) return;
-    setError('');
+  const setStatus = async (r: Review, status: "published" | "hidden") => {
+    setBusy(r.id);
     try {
-      await api.patch(`/properties/${property.id}/reviews/${reviewId}/respond`, {
-        response: responseText,
+      await api.patch(`/properties/${propertyId}/reviews/${r.id}/status`, {
+        status,
       });
-      setRespondingTo(null);
-      setResponseText('');
-      fetchData();
-    } catch (err: any) {
-      setError(err.message);
+      await load();
+      flash.show(
+        status === "published"
+          ? "The review is now on your booking page."
+          : "The review is hidden from your booking page.",
+      );
+    } catch (err) {
+      flash.show(errorText(err, "That did not save. Try again."), "critical");
+    } finally {
+      setBusy(null);
     }
   };
 
-  const updateStatus = async (reviewId: string, status: 'published' | 'hidden') => {
-    if (!property) return;
+  const send = async () => {
+    if (!replying) return;
+    setBusy(replying.id);
     try {
-      await api.patch(`/properties/${property.id}/reviews/${reviewId}/status`, { status });
-      fetchData();
-    } catch (err: any) { setFetchError(err.message || 'Failed to update review status'); }
+      await api.patch(
+        `/properties/${propertyId}/reviews/${replying.id}/respond`,
+        { response: reply.trim() },
+      );
+      setReplying(null);
+      setReply("");
+      await load();
+      flash.show("Your reply was saved.");
+    } catch (err) {
+      flash.show(
+        errorText(err, "Your reply was not saved. Try again."),
+        "critical",
+      );
+    } finally {
+      setBusy(null);
+    }
   };
 
-  const statusColor = (s: string) => {
-    if (s === 'published') return 'bg-green-100 text-green-700';
-    if (s === 'hidden') return 'bg-slate-100 text-slate-500';
-    return 'bg-amber-100 text-amber-700';
-  };
+  const averages: [string, number][] = summary
+    ? [
+        ["Cleanliness", summary.averageCleanliness],
+        ["Comfort", summary.averageComfort],
+        ["Location", summary.averageLocation],
+        ["Value", summary.averageValue],
+        ["Service", summary.averageService],
+      ]
+    : [];
 
   return (
-    <div className="max-w-5xl mx-auto">
-      <div className="flex items-center justify-between mb-6">
-        <div>
-          <h2 className="text-2xl font-bold">Guest Reviews</h2>
-          <p className="text-sm text-muted mt-1">Manage and respond to guest feedback.</p>
-        </div>
-      </div>
-
-      {summary && (
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
-          <div className="bg-white rounded-xl border border-border p-4 col-span-2 md:col-span-1">
-            <p className="text-xs text-muted uppercase tracking-wide">Overall</p>
-            <p className="text-3xl font-bold mt-1">{(summary.averageOverall ?? 0).toFixed(1)}</p>
+    <div className="mx-auto max-w-4xl">
+      <PageHeader
+        title="Reviews"
+        description="What guests said after their stay. Only reviews you publish show on your booking page."
+      />
+      {flash.notice}
+      {summary && summary.totalReviews > 0 && (
+        <Panel className="mb-6">
+          <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <Stars rating={Math.round(summary.averageOverall ?? 0)} />
-            <p className="text-xs text-muted mt-1">{summary.totalReviews} reviews</p>
-          </div>
-          {([
-            ['Cleanliness', summary.averageCleanliness],
-            ['Comfort', summary.averageComfort],
-            ['Location', summary.averageLocation],
-            ['Value', summary.averageValue],
-            ['Service', summary.averageService],
-          ] as [string, number][]).map(([cat, avg]) => (
-            <div key={cat} className="bg-white rounded-xl border border-border p-4">
-              <p className="text-xs text-muted uppercase tracking-wide">{cat}</p>
-              <p className="text-2xl font-bold mt-1">{(avg ?? 0).toFixed(1)}</p>
-              <Stars rating={Math.round(avg ?? 0)} size={12} />
-            </div>
-          ))}
-        </div>
+            <span className="font-medium tabular">
+              {(summary.averageOverall ?? 0).toFixed(1)} out of 5
+            </span>
+            <span className="text-muted">
+              from {plural(summary.totalReviews, "review")}
+            </span>
+          </p>
+          <dl className="mt-3 flex flex-wrap gap-x-6 gap-y-1 text-sm">
+            {averages.map(([name, value]) => (
+              <div key={name} className="flex gap-1.5">
+                <dt className="text-muted">{name}</dt>
+                <dd className="tabular font-medium">
+                  {(value ?? 0).toFixed(1)}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </Panel>
       )}
-
-      <div className="flex gap-2 mb-4">
-        {(['all', 'pending', 'published', 'hidden'] as const).map((f) => (
-          <button
-            key={f}
-            onClick={() => setFilter(f)}
-            className={`px-3 py-1.5 text-sm rounded-lg font-medium ${
-              filter === f ? 'bg-primary text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-            }`}
+      <div
+        role="group"
+        aria-label="Show reviews"
+        className="mb-4 flex flex-wrap gap-2"
+      >
+        {FILTERS.map(([value, label]) => (
+          <Button
+            key={value}
+            size="sm"
+            variant={filter === value ? "primary" : "secondary"}
+            aria-pressed={filter === value}
+            onClick={() => setFilter(value)}
           >
-            {f.charAt(0).toUpperCase() + f.slice(1)}
-          </button>
+            {label}
+          </Button>
         ))}
       </div>
-
-      {fetchError && <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm">{fetchError}</div>}
-      {error && <div className="mb-4 p-3 bg-red-50 text-red-700 rounded-lg text-sm">{error}</div>}
-
-      {loading ? (
-        <div className="p-12 text-center text-muted">Loading reviews...</div>
-      ) : reviews.length === 0 ? (
-        <div className="bg-white rounded-xl border border-border p-12 text-center">
-          <MessageSquare size={48} className="mx-auto text-slate-300 mb-4" />
-          <p className="text-lg font-medium text-slate-600">No reviews yet</p>
-          <p className="text-sm text-muted mt-1">Reviews from guests will appear here.</p>
-        </div>
-      ) : (
-        <div className="space-y-4">
-          {reviews.map((review) => (
-            <div key={review.id} className="bg-white rounded-xl border border-border p-6 shadow-sm">
-              <div className="flex items-start justify-between">
-                <div>
-                  <div className="flex items-center gap-3">
-                    <Stars rating={review.overall_rating} />
-                    <span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-medium ${statusColor(review.status)}`}>
-                      {review.status}
-                    </span>
-                  </div>
-                  <p className="text-sm font-medium mt-2">
-                    {review.guest?.first_name} {review.guest?.last_name}
-                  </p>
-                  <p className="text-xs text-muted">
-                    {review.booking?.reference_number} &middot; {new Date(review.created_at).toLocaleDateString()}
-                  </p>
-                </div>
-                <div className="flex gap-1">
-                  {review.status !== 'published' && (
-                    <button
-                      onClick={() => updateStatus(review.id, 'published')}
-                      className="p-1.5 hover:bg-green-50 rounded text-slate-400 hover:text-green-600"
-                      title="Publish"
-                    >
-                      <Eye size={16} />
-                    </button>
-                  )}
-                  {review.status !== 'hidden' && (
-                    <button
-                      onClick={() => updateStatus(review.id, 'hidden')}
-                      className="p-1.5 hover:bg-slate-100 rounded text-slate-400 hover:text-slate-600"
-                      title="Hide"
-                    >
-                      <EyeOff size={16} />
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {review.comment && (
-                <p className="mt-3 text-sm text-slate-700 leading-relaxed">&ldquo;{review.comment}&rdquo;</p>
-              )}
-
-              {(review.cleanliness_rating || review.comfort_rating || review.location_rating || review.value_rating || review.service_rating) && (
-                <div className="flex flex-wrap gap-3 mt-3">
-                  {[
-                    { label: 'Cleanliness', val: review.cleanliness_rating },
-                    { label: 'Comfort', val: review.comfort_rating },
-                    { label: 'Location', val: review.location_rating },
-                    { label: 'Value', val: review.value_rating },
-                    { label: 'Service', val: review.service_rating },
-                  ].filter((r) => r.val != null).map((r) => (
-                    <span key={r.label} className="text-xs bg-slate-50 px-2 py-1 rounded">
-                      {r.label}: {r.val}/5
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {review.owner_response && (
-                <div className="mt-4 bg-blue-50 rounded-lg p-3 border-l-2 border-blue-400">
-                  <p className="text-xs font-medium text-blue-700 mb-1">Your response</p>
-                  <p className="text-sm text-blue-900">{review.owner_response}</p>
-                </div>
-              )}
-
-              {!review.owner_response && (
-                respondingTo === review.id ? (
-                  <div className="mt-4">
-                    <textarea
-                      value={responseText}
-                      onChange={(e) => setResponseText(e.target.value)}
-                      placeholder="Write your response to this review..."
-                      rows={3}
-                      className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20"
-                    />
-                    <div className="flex gap-2 mt-2">
-                      <button
-                        onClick={() => handleRespond(review.id)}
-                        className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium text-white bg-primary rounded-lg hover:bg-primary/90"
-                      >
-                        <Send size={14} /> Send Response
-                      </button>
-                      <button
-                        onClick={() => { setRespondingTo(null); setResponseText(''); }}
-                        className="px-3 py-1.5 text-sm text-slate-600 hover:text-slate-900"
-                      >
-                        Cancel
-                      </button>
+      <Panel flush>
+        {error ? (
+          <ErrorState message={error} onRetry={() => void load()} />
+        ) : !reviews ? (
+          <SkeletonRows rows={3} />
+        ) : reviews.length === 0 ? (
+          <EmptyState
+            title={filter === "all" ? "No reviews yet" : "No reviews here"}
+          >
+            {filter === "all"
+              ? "Guests are asked for a review after they check out. Their answers appear here for you to publish."
+              : "Try a different filter."}
+          </EmptyState>
+        ) : (
+          <ul className="divide-y divide-border">
+            {reviews.map((r) => {
+              const [label, tone] = STATE[r.status];
+              const name = r.guest
+                ? `${r.guest.first_name} ${r.guest.last_name}`
+                : "A guest";
+              return (
+                <li key={r.id} className="px-4 py-4 md:px-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <Stars rating={r.overall_rating} />
+                      <span className="font-medium">{name}</span>
                     </div>
+                    <Status value={r.status} label={label} tone={tone} />
                   </div>
-                ) : (
-                  <button
-                    onClick={() => setRespondingTo(review.id)}
-                    className="mt-3 flex items-center gap-1.5 text-sm text-primary hover:text-primary/80"
-                  >
-                    <MessageSquare size={14} /> Respond
-                  </button>
-                )
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+                  <p className="mt-1 text-sm text-muted">
+                    {r.booking?.reference_number
+                      ? `Booking ${r.booking.reference_number} · `
+                      : ""}
+                    {formatDate(r.created_at.slice(0, 10))}
+                  </p>
+                  {r.comment && <p className="mt-2 text-sm">{r.comment}</p>}
+                  {r.owner_response && (
+                    <div className="mt-3 rounded-md bg-sunken px-3 py-2 text-sm">
+                      <p className="font-medium">Your reply</p>
+                      <p>{r.owner_response}</p>
+                    </div>
+                  )}
+                  {canManage && (
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {r.status !== "published" && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={busy === r.id}
+                          onClick={() => setStatus(r, "published")}
+                        >
+                          Show on my page
+                        </Button>
+                      )}
+                      {r.status !== "hidden" && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={busy === r.id}
+                          onClick={() => setStatus(r, "hidden")}
+                        >
+                          Hide
+                        </Button>
+                      )}
+                      {!r.owner_response && (
+                        <Button
+                          size="sm"
+                          variant="quiet"
+                          onClick={() => {
+                            setReplying(r);
+                            setReply("");
+                          }}
+                        >
+                          Reply
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </Panel>
+
+      <Dialog
+        open={!!replying}
+        onClose={() => setReplying(null)}
+        title={
+          replying
+            ? `Reply to ${replying.guest?.first_name ?? "this guest"}`
+            : ""
+        }
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setReplying(null)}>
+              Cancel
+            </Button>
+            <Button
+              loading={busy === replying?.id}
+              disabled={!reply.trim()}
+              onClick={send}
+            >
+              Save reply
+            </Button>
+          </>
+        }
+      >
+        <Field
+          label="Your reply"
+          hint="Guests can read this next to their review."
+        >
+          <Textarea
+            rows={5}
+            value={reply}
+            onChange={(e) => setReply(e.target.value)}
+          />
+        </Field>
+      </Dialog>
     </div>
   );
 }

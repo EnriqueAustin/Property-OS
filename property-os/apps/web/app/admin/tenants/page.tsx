@@ -1,125 +1,79 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import Link from 'next/link';
+import { Button, DataList, Field, Input, PageHeader, Panel, Status } from '../../components/ui';
+import { formatDate } from '../../lib/format';
+import { errorText } from '../../dashboard/_catalog/use-load';
+import { plural } from '../../dashboard/_catalog/text';
 import { adminApi, type TenantRow } from '../lib/admin-api';
 
+const name = (t: TenantRow) => `${t.firstName} ${t.lastName}`.trim() || t.email;
+const state = (t: TenantRow) =>
+  t.suspendedAt ? <Status value="suspended" label="Suspended" tone="critical" /> : <Status value={t.status ?? 'none'} label={t.status ? t.status.replace('_', ' ') : 'No plan'} tone="neutral" />;
+
 export default function TenantsPage() {
-  const [rows, setRows] = useState<TenantRow[]>([]);
+  const [rows, setRows] = useState<TenantRow[] | null>(null);
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
 
-  const load = useCallback(async (searchTerm: string, pageNum: number) => {
-    setLoading(true);
-    setError('');
+  const load = useCallback(async (term: string, pageNum: number) => {
     try {
-      const res = await adminApi.tenants({ search: searchTerm, page: pageNum, limit: 25 });
+      const res = await adminApi.tenants({ search: term, page: pageNum, limit: 25 });
       setRows(res.data);
       setTotalPages(res.meta.totalPages || 1);
-    } catch (e: any) {
-      setError(e.message || 'Failed to load tenants');
+      setError('');
+    } catch (e) {
+      setError(errorText(e, 'Customers did not load.'));
     }
-    setLoading(false);
   }, []);
 
   useEffect(() => {
-    const t = setTimeout(() => load(search, page), 250);
+    setRows(null);
+    const t = setTimeout(() => void load(search, page), 250);
     return () => clearTimeout(t);
-  }, [search, page, load]);
+  }, [search, page, attempt, load]);
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <h1 className="text-xl font-semibold text-primary">Tenants</h1>
-        <input
-          value={search}
-          onChange={(e) => {
-            setPage(1);
-            setSearch(e.target.value);
-          }}
-          placeholder="Search email, name or property…"
-          className="px-3 py-2 rounded-lg border border-border bg-surface text-sm w-64"
+    <div>
+      <PageHeader title="Customers" description="Every account on the platform. Open one to see their properties and plan." />
+      <Field label="Search" className="mb-4 sm:max-w-sm" hint="By email, name or property.">
+        <Input type="search" value={search} onChange={(e) => { setPage(1); setSearch(e.target.value); }} />
+      </Field>
+      <Panel flush>
+        <DataList
+          label="Customers"
+          rows={rows}
+          error={error}
+          onRetry={() => setAttempt((n) => n + 1)}
+          rowKey={(t) => t.id}
+          href={(t) => `/admin/tenants/${t.id}`}
+          openLabel={(t) => `Open ${name(t)}`}
+          columns={[
+            { key: 'who', header: 'Owner', cell: (t) => <span>{name(t)}<span className="block text-sm font-normal text-muted">{t.email}</span></span> },
+            { key: 'props', header: 'Properties', align: 'right', cell: (t) => t.propertiesCount },
+            { key: 'rooms', header: 'Rooms', align: 'right', cell: (t) => t.roomsCount },
+            { key: 'plan', header: 'Plan', cell: (t) => t.plan ?? '–' },
+            { key: 'state', header: 'Status', cell: state },
+            { key: 'joined', header: 'Joined', cell: (t) => formatDate(t.createdAt.slice(0, 10)), wideOnly: true },
+          ]}
+          phone={(t) => ({
+            title: name(t),
+            aside: state(t),
+            detail: `${t.email} · ${plural(t.propertiesCount, 'property', 'properties')}, ${plural(t.roomsCount, 'room')}${t.plan ? ` · ${t.plan}` : ''}`,
+          })}
+          empty={{ title: 'No customers found', body: search ? 'Nobody matches that search.' : 'Accounts appear here once people sign up.' }}
         />
-      </div>
-
-      {error && <p className="text-danger text-sm">{error}</p>}
-
-      <div className="bg-surface border border-border rounded-xl overflow-hidden">
-        <table className="w-full text-sm">
-          <thead className="bg-primary/5 text-muted">
-            <tr>
-              <th className="text-left px-4 py-2 font-medium">Owner</th>
-              <th className="text-left px-4 py-2 font-medium">Properties</th>
-              <th className="text-left px-4 py-2 font-medium">Rooms</th>
-              <th className="text-left px-4 py-2 font-medium">Plan</th>
-              <th className="text-left px-4 py-2 font-medium">Status</th>
-              <th className="text-left px-4 py-2 font-medium">Joined</th>
-            </tr>
-          </thead>
-          <tbody>
-            {loading ? (
-              <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-muted">
-                  Loading…
-                </td>
-              </tr>
-            ) : rows.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-muted">
-                  No tenants found.
-                </td>
-              </tr>
-            ) : (
-              rows.map((t) => (
-                <tr key={t.id} className="border-t border-border hover:bg-primary/5">
-                  <td className="px-4 py-2">
-                    <Link href={`/admin/tenants/${t.id}`} className="text-primary hover:underline">
-                      {t.firstName} {t.lastName}
-                    </Link>
-                    <div className="text-xs text-muted">{t.email}</div>
-                  </td>
-                  <td className="px-4 py-2">{t.propertiesCount}</td>
-                  <td className="px-4 py-2">{t.roomsCount}</td>
-                  <td className="px-4 py-2">{t.plan ?? '—'}</td>
-                  <td className="px-4 py-2">
-                    {t.suspendedAt ? (
-                      <span className="text-danger">suspended</span>
-                    ) : (
-                      <span>{t.status ?? '—'}</span>
-                    )}
-                  </td>
-                  <td className="px-4 py-2 text-muted">
-                    {new Date(t.createdAt).toLocaleDateString('en-ZA')}
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      <div className="flex items-center justify-between text-sm">
-        <button
-          disabled={page <= 1}
-          onClick={() => setPage((p) => Math.max(1, p - 1))}
-          className="px-3 py-1 rounded-md border border-border disabled:opacity-40"
-        >
-          Previous
-        </button>
-        <span className="text-muted">
-          Page {page} of {totalPages}
-        </span>
-        <button
-          disabled={page >= totalPages}
-          onClick={() => setPage((p) => p + 1)}
-          className="px-3 py-1 rounded-md border border-border disabled:opacity-40"
-        >
-          Next
-        </button>
-      </div>
+      </Panel>
+      {totalPages > 1 && (
+        <div className="mt-4 flex items-center justify-between gap-3 text-sm">
+          <Button variant="secondary" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>Previous</Button>
+          <span className="text-muted">Page {page} of {totalPages}</span>
+          <Button variant="secondary" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>Next</Button>
+        </div>
+      )}
     </div>
   );
 }

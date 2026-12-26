@@ -1,255 +1,328 @@
-'use client';
+"use client";
 
-import { useState } from 'react';
-import { useAuth } from '../../lib/auth-context';
-import { api } from '../../lib/api';
+import { useState } from "react";
+import type { FormEvent } from "react";
+import {
+  Button,
+  Field,
+  Input,
+  Notice,
+  PageHeader,
+  Panel,
+  Status,
+} from "../../components/ui";
+import { useAuth } from "../../lib/auth-context";
+import { api } from "../../lib/api";
+import { errorText } from "../_catalog/use-load";
 
 export default function SecurityPage() {
   const { user, refreshUser } = useAuth();
-
   return (
-    <div className="max-w-2xl space-y-8">
-      <div>
-        <h1 className="text-xl font-bold text-slate-900">Security</h1>
-        <p className="text-sm text-muted mt-1">Manage your password and two-factor authentication.</p>
-      </div>
-
-      <ChangePasswordCard />
-      <TwoFactorCard enabled={!!user?.twoFactorEnabled} onChange={refreshUser} />
+    <div className="mx-auto max-w-2xl space-y-6">
+      <PageHeader
+        title="Sign-in"
+        description="Your own password and the extra code that protects your account."
+      />
+      <ChangePassword />
+      <TwoFactor enabled={!!user?.twoFactorEnabled} onChange={refreshUser} />
     </div>
   );
 }
 
-function Card({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <section className="bg-white rounded-xl border border-border shadow-sm p-6 space-y-4">
-      <h2 className="text-base font-semibold text-slate-900">{title}</h2>
-      {children}
-    </section>
-  );
-}
-
-function ChangePasswordCard() {
-  const [current, setCurrent] = useState('');
-  const [next, setNext] = useState('');
-  const [confirm, setConfirm] = useState('');
-  const [error, setError] = useState('');
+function ChangePassword() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [again, setAgain] = useState("");
+  const [error, setError] = useState("");
   const [done, setDone] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
 
-  const submit = async (e: React.FormEvent) => {
+  const mismatch = again.length > 0 && next !== again;
+  const tooShort = next.length > 0 && next.length < 8;
+
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
-    setError('');
+    if (mismatch || tooShort) return;
+    setBusy(true);
+    setError("");
     setDone(false);
-    if (next !== confirm) {
-      setError('New passwords do not match');
-      return;
-    }
-    if (next.length < 8) {
-      setError('New password must be at least 8 characters');
-      return;
-    }
-    setLoading(true);
     try {
-      await api.post('/auth/change-password', { currentPassword: current, newPassword: next });
+      await api.post("/auth/change-password", {
+        currentPassword: current,
+        newPassword: next,
+      });
       setDone(true);
-      setCurrent('');
-      setNext('');
-      setConfirm('');
-    } catch (err: any) {
-      setError(err?.message || 'Could not change password');
+      setCurrent("");
+      setNext("");
+      setAgain("");
+    } catch (err) {
+      setError(errorText(err, "Your password was not changed. Try again."));
+    } finally {
+      setBusy(false);
     }
-    setLoading(false);
   };
 
   return (
-    <Card title="Change password">
+    <Panel
+      title="Change password"
+      description="You will be signed out on your other devices."
+    >
       <form onSubmit={submit} className="space-y-4">
-        {error && <div className="p-3 rounded-lg bg-danger/10 text-danger text-sm">{error}</div>}
         {done && (
-          <div className="p-3 rounded-lg bg-accent/10 text-accent text-sm">
-            Password changed. Other devices have been signed out.
-          </div>
+          <Notice tone="positive">
+            Password changed. Your other devices have been signed out.
+          </Notice>
         )}
-        <div>
-          <label className="block text-sm font-medium text-slate-700 mb-1">Current password</label>
-          <input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} required
-            className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary" />
-        </div>
-        <div>
-          <label className="block text-sm font-medium text-slate-700 mb-1">New password</label>
-          <input type="password" value={next} onChange={(e) => setNext(e.target.value)} required minLength={8}
-            className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary" />
-        </div>
-        <div>
-          <label className="block text-sm font-medium text-slate-700 mb-1">Confirm new password</label>
-          <input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)} required
-            className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary" />
-        </div>
-        <button type="submit" disabled={loading}
-          className="py-2 px-4 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark disabled:opacity-50 transition">
-          {loading ? 'Saving...' : 'Change password'}
-        </button>
+        {error && <Notice tone="critical">{error}</Notice>}
+        <Field label="Current password">
+          <Input
+            type="password"
+            value={current}
+            onChange={(e) => setCurrent(e.target.value)}
+            autoComplete="current-password"
+            required
+          />
+        </Field>
+        <Field
+          label="New password"
+          hint="At least 8 characters."
+          error={tooShort ? "Use at least 8 characters." : undefined}
+        >
+          <Input
+            type="password"
+            value={next}
+            onChange={(e) => setNext(e.target.value)}
+            autoComplete="new-password"
+            required
+          />
+        </Field>
+        <Field
+          label="New password again"
+          error={mismatch ? "These two do not match." : undefined}
+        >
+          <Input
+            type="password"
+            value={again}
+            onChange={(e) => setAgain(e.target.value)}
+            autoComplete="new-password"
+            required
+          />
+        </Field>
+        <Button
+          type="submit"
+          loading={busy}
+          disabled={!current || !next || !again || mismatch || tooShort}
+        >
+          Change password
+        </Button>
       </form>
-    </Card>
+    </Panel>
   );
 }
 
-function TwoFactorCard({ enabled, onChange }: { enabled: boolean; onChange: () => Promise<void> }) {
-  const [step, setStep] = useState<'idle' | 'setup' | 'recovery'>('idle');
-  const [qr, setQr] = useState('');
-  const [otpauth, setOtpauth] = useState('');
-  const [code, setCode] = useState('');
-  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
+type Step = "idle" | "setup" | "recovery";
 
-  const [disableValue, setDisableValue] = useState('');
-  const [disableError, setDisableError] = useState('');
+function TwoFactor({
+  enabled,
+  onChange,
+}: {
+  enabled: boolean;
+  onChange: () => Promise<void>;
+}) {
+  const [step, setStep] = useState<Step>("idle");
+  const [qr, setQr] = useState("");
+  const [secret, setSecret] = useState("");
+  const [code, setCode] = useState("");
+  const [codes, setCodes] = useState<string[]>([]);
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [disableValue, setDisableValue] = useState("");
 
-  const beginSetup = async () => {
-    setError('');
-    setLoading(true);
+  const guard = async (action: () => Promise<void>, fallback: string) => {
+    setBusy(true);
+    setError("");
     try {
-      const res = await api.post<{ otpauthUrl: string; qrDataUrl: string }>('/auth/2fa/setup');
+      await action();
+    } catch (err) {
+      setError(errorText(err, fallback));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const begin = () =>
+    guard(async () => {
+      const res = await api.post<{ otpauthUrl: string; qrDataUrl: string }>(
+        "/auth/2fa/setup",
+      );
       setQr(res.qrDataUrl);
-      setOtpauth(res.otpauthUrl);
-      setStep('setup');
-    } catch (err: any) {
-      setError(err?.message || 'Could not start 2FA setup');
-    }
-    setLoading(false);
-  };
+      setSecret(new URL(res.otpauthUrl).searchParams.get("secret") ?? "");
+      setStep("setup");
+    }, "Setup did not start. Try again.");
 
-  const confirmEnable = async (e: React.FormEvent) => {
+  const confirm = (e: FormEvent) => {
     e.preventDefault();
-    setError('');
-    setLoading(true);
-    try {
-      const res = await api.post<{ recoveryCodes: string[] }>('/auth/2fa/enable', { code: code.trim() });
-      setRecoveryCodes(res.recoveryCodes);
-      setStep('recovery');
-      setCode('');
+    void guard(async () => {
+      const res = await api.post<{ recoveryCodes: string[] }>(
+        "/auth/2fa/enable",
+        { code: code.trim() },
+      );
+      setCodes(res.recoveryCodes);
+      setCode("");
+      setStep("recovery");
       await onChange();
-    } catch (err: any) {
-      setError(err?.message || 'Invalid code');
-    }
-    setLoading(false);
+    }, "That code did not work. Check the app and try again.");
   };
 
-  const disable = async (e: React.FormEvent) => {
+  const disable = (e: FormEvent) => {
     e.preventDefault();
-    setDisableError('');
-    setLoading(true);
-    try {
+    void guard(async () => {
       const value = disableValue.trim();
-      // A 6-digit value is treated as a TOTP code, anything else as a password.
-      const body = /^\d{6}$/.test(value) ? { code: value } : { password: value };
-      await api.post('/auth/2fa/disable', body);
-      setDisableValue('');
+      // Six digits is a code from the app; anything else is taken as the password.
+      await api.post(
+        "/auth/2fa/disable",
+        /^\d{6}$/.test(value) ? { code: value } : { password: value },
+      );
+      setDisableValue("");
       await onChange();
-    } catch (err: any) {
-      setDisableError(err?.message || 'Could not disable 2FA');
-    }
-    setLoading(false);
+    }, "The extra code was not turned off. Check what you entered.");
   };
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(codes.join("\n"));
+      setCopied(true);
+    } catch {
+      setError("Copying did not work. Write the codes down instead.");
+    }
+  };
+
+  if (step === "recovery") {
+    return (
+      <Panel title="Save your recovery codes">
+        <div className="space-y-4">
+          <Notice tone="positive">The extra code is now on.</Notice>
+          <p className="text-sm">
+            Each code works once if you lose your phone. They are not shown
+            again, so keep them somewhere safe.
+          </p>
+          <ul className="grid grid-cols-2 gap-2 rounded-md bg-sunken p-3 font-mono text-sm">
+            {codes.map((c) => (
+              <li key={c}>{c}</li>
+            ))}
+          </ul>
+          {error && <Notice tone="critical">{error}</Notice>}
+          <div className="flex flex-wrap gap-2">
+            <Button variant="secondary" onClick={copy}>
+              {copied ? "Copied" : "Copy codes"}
+            </Button>
+            <Button
+              onClick={() => {
+                setStep("idle");
+                setCodes([]);
+                setCopied(false);
+              }}
+            >
+              I have saved them
+            </Button>
+          </div>
+        </div>
+      </Panel>
+    );
+  }
 
   if (enabled) {
     return (
-      <Card title="Two-factor authentication">
-        <div className="flex items-center gap-2 text-sm">
-          <span className="inline-flex items-center rounded-full bg-accent/10 text-accent px-2.5 py-0.5 text-xs font-medium">Enabled</span>
-          <span className="text-muted">Your account is protected by an authenticator app.</span>
-        </div>
-        <form onSubmit={disable} className="space-y-3 pt-2">
-          {disableError && <div className="p-3 rounded-lg bg-danger/10 text-danger text-sm">{disableError}</div>}
-          <label className="block text-sm font-medium text-slate-700">Disable 2FA</label>
-          <p className="text-xs text-muted">Enter a current 6-digit code or your account password to turn off two-factor authentication.</p>
-          <div className="flex gap-2">
-            <input type="text" value={disableValue} onChange={(e) => setDisableValue(e.target.value)} required
-              placeholder="Code or password"
-              className="flex-1 px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary" />
-            <button type="submit" disabled={loading}
-              className="py-2 px-4 bg-danger text-white rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50 transition">
-              Disable
-            </button>
-          </div>
+      <Panel
+        title="Extra sign-in code"
+        actions={<Status value="on" label="On" tone="positive" />}
+        description="You enter a code from your authenticator app each time you sign in."
+      >
+        <form onSubmit={disable} className="space-y-4">
+          {error && <Notice tone="critical">{error}</Notice>}
+          <Field label="To turn it off, enter a current code or your password">
+            <Input
+              value={disableValue}
+              onChange={(e) => setDisableValue(e.target.value)}
+              autoComplete="off"
+              required
+            />
+          </Field>
+          <Button
+            type="submit"
+            variant="danger"
+            loading={busy}
+            disabled={!disableValue.trim()}
+          >
+            Turn off extra code
+          </Button>
         </form>
-      </Card>
+      </Panel>
     );
   }
 
   return (
-    <Card title="Two-factor authentication">
-      {error && <div className="p-3 rounded-lg bg-danger/10 text-danger text-sm">{error}</div>}
-
-      {step === 'idle' && (
-        <>
-          <p className="text-sm text-muted">
-            Add a second layer of security with an authenticator app (Google Authenticator, 1Password, Authy).
-          </p>
-          <button type="button" onClick={beginSetup} disabled={loading}
-            className="py-2 px-4 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark disabled:opacity-50 transition">
-            {loading ? 'Starting...' : 'Set up 2FA'}
-          </button>
-        </>
+    <Panel
+      title="Extra sign-in code"
+      description="Use an authenticator app such as Google Authenticator, Authy or 1Password. Anyone who gets your password still cannot sign in without it."
+    >
+      {error && (
+        <Notice tone="critical" className="mb-4">
+          {error}
+        </Notice>
       )}
-
-      {step === 'setup' && (
-        <form onSubmit={confirmEnable} className="space-y-4">
-          <p className="text-sm text-muted">1. Scan this QR code with your authenticator app.</p>
+      {step === "idle" ? (
+        <Button loading={busy} onClick={begin}>
+          Set up extra code
+        </Button>
+      ) : (
+        <form onSubmit={confirm} className="space-y-4">
+          <p className="text-sm">1. Scan this with your authenticator app.</p>
           {qr && (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={qr} alt="2FA QR code" className="w-44 h-44 border border-border rounded-lg" />
+            <img
+              src={qr}
+              alt="QR code for your authenticator app"
+              className="size-44 rounded-md border border-border bg-white"
+            />
           )}
-          <details className="text-xs text-muted">
-            <summary className="cursor-pointer">Can&apos;t scan? Enter the setup key manually</summary>
-            <code className="block mt-2 break-all bg-slate-50 p-2 rounded">{otpauth}</code>
-          </details>
-          <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">2. Enter the 6-digit code</label>
-            <input type="text" inputMode="numeric" value={code} onChange={(e) => setCode(e.target.value)} required
-              placeholder="123456"
-              className="w-full px-3 py-2 border border-border rounded-lg text-sm tracking-widest focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary" />
-          </div>
-          <div className="flex gap-2">
-            <button type="submit" disabled={loading}
-              className="py-2 px-4 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark disabled:opacity-50 transition">
-              {loading ? 'Verifying...' : 'Enable 2FA'}
-            </button>
-            <button type="button" onClick={() => { setStep('idle'); setError(''); setCode(''); }}
-              className="py-2 px-4 text-sm text-muted hover:text-primary transition">
+          {secret && (
+            <p className="text-sm text-muted">
+              Cannot scan? Enter this key instead:{" "}
+              <code className="break-all font-mono text-ink">{secret}</code>
+            </p>
+          )}
+          <Field label="2. Enter the 6-digit code the app shows">
+            <Input
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              className="sm:max-w-48"
+              required
+            />
+          </Field>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="submit"
+              loading={busy}
+              disabled={code.trim().length < 6}
+            >
+              Turn on
+            </Button>
+            <Button
+              variant="quiet"
+              onClick={() => {
+                setStep("idle");
+                setError("");
+                setCode("");
+              }}
+            >
               Cancel
-            </button>
+            </Button>
           </div>
         </form>
       )}
-
-      {step === 'recovery' && (
-        <div className="space-y-3">
-          <div className="p-3 rounded-lg bg-accent/10 text-accent text-sm font-medium">2FA is now enabled.</div>
-          <p className="text-sm text-slate-700">
-            Save these recovery codes somewhere safe. Each can be used once if you lose access to your
-            authenticator app. <strong>They won&apos;t be shown again.</strong>
-          </p>
-          <div className="grid grid-cols-2 gap-2 bg-slate-50 border border-border rounded-lg p-3 font-mono text-sm">
-            {recoveryCodes.map((rc) => (
-              <span key={rc}>{rc}</span>
-            ))}
-          </div>
-          <button type="button"
-            onClick={() => {
-              try { navigator.clipboard?.writeText(recoveryCodes.join('\n')); } catch { /* ignore */ }
-            }}
-            className="py-2 px-4 border border-border rounded-lg text-sm font-medium hover:bg-slate-50 transition">
-            Copy codes
-          </button>
-          <button type="button" onClick={() => { setStep('idle'); setRecoveryCodes([]); }}
-            className="block text-sm text-primary hover:underline">
-            I&apos;ve saved my codes
-          </button>
-        </div>
-      )}
-    </Card>
+    </Panel>
   );
 }
