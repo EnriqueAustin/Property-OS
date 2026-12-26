@@ -1,8 +1,10 @@
 'use client';
 
 import { useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { Check, Copy } from 'lucide-react';
 import { Button, LinkButton, Notice } from '../components/ui';
+import { useAuth } from '../lib/auth-context';
 
 function CopyRow({ label, text, multiline }: { label: string; text: string; multiline?: boolean }) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
@@ -46,9 +48,17 @@ interface DoneProps {
 }
 
 export default function Done({ propertyName, slug, published, hasPayment, roomTypes, rooms, onFinish }: DoneProps) {
+  const { refreshProperties, selectProperty } = useAuth();
+  const router = useRouter();
   const origin = typeof window === 'undefined' ? '' : window.location.origin;
   const bookingUrl = `${origin}/book/${slug}`;
   const embed = `<iframe src="${bookingUrl}" title="Book ${propertyName}" style="width:100%;height:720px;border:0"></iframe>`;
+
+  const openImport = async () => {
+    const property = (await refreshProperties()).find((p) => p.slug === slug);
+    if (property) selectProperty(property);
+    router.push('/dashboard/bookings/import');
+  };
 
   return (
     <div className="space-y-6">
@@ -64,6 +74,10 @@ export default function Done({ propertyName, slug, published, hasPayment, roomTy
           No payment method is switched on, so guests cannot pay online yet. You can still take bookings and record payments yourself.
         </Notice>
       )}
+
+      <Notice tone="info" action={<Button size="sm" variant="secondary" onClick={openImport}>Import bookings</Button>}>
+        Do you already have bookings? Import them before you share your link, so no room is booked twice.
+      </Notice>
 
       <CopyRow label="Your booking link" text={bookingUrl} />
       <CopyRow label="To show it on your own website, paste this where you want it" text={embed} multiline />
