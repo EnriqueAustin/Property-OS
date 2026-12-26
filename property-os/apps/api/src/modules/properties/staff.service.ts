@@ -20,6 +20,7 @@ import {
   ALL_PERMISSIONS,
   DEFAULT_PERMISSIONS,
   PERMISSION_GROUPS,
+  getRoleDefaultPermissions,
 } from '../../common/permissions/permissions.enum';
 
 const INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 3 days
@@ -55,12 +56,31 @@ export class StaffService {
     }
   }
 
-  async listStaff(propertyId: string) {
+  /**
+   * Owners may grant anything; everyone else only what they hold themselves.
+   * An empty list means the role's defaults, so those are checked instead.
+   */
+  private assertCanGrantPermissions(
+    requester: PropertyUser,
+    role: PropertyUserRole,
+    permissions: Permission[] = [],
+  ) {
+    if (requester.role === PropertyUserRole.OWNER) return;
+    const granted = permissions.length > 0 ? permissions : getRoleDefaultPermissions(role);
+    const held = requester.getEffectivePermissions();
+    if (granted.some((p) => !held.includes(p))) {
+      throw new ForbiddenException('Cannot grant permissions you do not have');
+    }
+  }
+
+  async listStaff(propertyId: string, requester: PropertyUser) {
     const members = await this.puRepo.find({
       where: { property_id: propertyId },
       relations: ['user'],
       order: { created_at: 'ASC' },
     });
+
+    const hidden = await this.membersAlsoWorkingElsewhere(propertyId, requester.user_id);
 
     return members.map((m) => ({
       id: m.id,
@@ -72,13 +92,37 @@ export class StaffService {
       first_name: m.user?.first_name,
       last_name: m.user?.last_name,
       email: m.user?.email,
-      phone: m.user?.phone,
-      last_login_at: m.user?.last_login_at,
+      phone: hidden.has(m.user_id) ? null : m.user?.phone,
+      last_login_at: hidden.has(m.user_id) ? null : m.user?.last_login_at,
     }));
+  }
+
+  /**
+   * Members who also belong to a property the requester has no access to. An
+   * account can be added by email alone, so its details stay private to them.
+   */
+  private async membersAlsoWorkingElsewhere(
+    propertyId: string,
+    requesterId: string,
+  ): Promise<Set<string>> {
+    const rows: { user_id: string }[] = await this.puRepo.query(
+      `SELECT DISTINCT here.user_id
+         FROM property_users here
+         JOIN property_users elsewhere
+           ON elsewhere.user_id = here.user_id AND elsewhere.property_id <> here.property_id
+        WHERE here.property_id = $1
+          AND here.user_id <> $2
+          AND NOT EXISTS (
+            SELECT 1 FROM property_users mine
+             WHERE mine.user_id = $2 AND mine.is_active AND mine.property_id = elsewhere.property_id)`,
+      [propertyId, requesterId],
+    );
+    return new Set(rows.map((r) => r.user_id));
   }
 
   async inviteStaff(propertyId: string, dto: InviteStaffDto, requester: PropertyUser) {
     this.assertCanAssignRole(requester, dto.role);
+    this.assertCanGrantPermissions(requester, dto.role, dto.permissions);
 
     const email = dto.email.trim().toLowerCase();
     let user = await this.usersRepo.findOne({ where: { email } });
@@ -157,6 +201,9 @@ export class StaffService {
 
     // Only an owner may promote someone to owner or manager.
     this.assertCanAssignRole(requester, dto.role);
+    if (dto.permissions || pu.role !== dto.role) {
+      this.assertCanGrantPermissions(requester, dto.role, dto.permissions);
+    }
 
     if (pu.role === PropertyUserRole.OWNER && dto.role !== PropertyUserRole.OWNER) {
       const ownerCount = await this.puRepo.count({
@@ -208,13 +255,7 @@ export class StaffService {
       throw new ForbiddenException('Only owners and managers can edit permissions');
     }
 
-    if (requestingUser.role === PropertyUserRole.MANAGER) {
-      const managerPerms = requestingUser.getEffectivePermissions();
-      const hasEscalation = dto.permissions.some((p) => !managerPerms.includes(p));
-      if (hasEscalation) {
-        throw new ForbiddenException('Cannot grant permissions you do not have');
-      }
-    }
+    this.assertCanGrantPermissions(requestingUser, pu.role, dto.permissions);
 
     const validPermissions = dto.permissions.filter((p) =>
       ALL_PERMISSIONS.includes(p),

@@ -6,7 +6,8 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { isUUID } from 'class-validator';
+import { ILike, Not, Repository } from 'typeorm';
 import { ChannexClient } from './channex.client';
 import {
   ChannexAvailabilityValue,
@@ -85,6 +86,20 @@ export class ChannexService {
   // --- Provisioning ---------------------------------------------------------
 
   /**
+   * All properties share one Channex account, so Channex will confirm any id in
+   * it. An id linked elsewhere gets the answer an unknown id would.
+   */
+  private async assertLinkable(channexPropertyId: string, propertyId: string): Promise<void> {
+    const linkedElsewhere =
+      !isUUID(channexPropertyId) ||
+      (await this.channelsRepo.existsBy({
+        channex_property_id: ILike(channexPropertyId),
+        property_id: Not(propertyId),
+      }));
+    if (linkedElsewhere) throw new NotFoundException('Channex property not found');
+  }
+
+  /**
    * Create a Channex property for this PropertyOS property (or link an existing
    * one when `channexPropertyId` is supplied), storing the id on the channel.
    */
@@ -101,8 +116,14 @@ export class ChannexService {
     const channel = await this.getChannexChannel(channelId, propertyId);
 
     if (channexPropertyId) {
+      await this.assertLinkable(channexPropertyId, propertyId);
       // Link an existing Channex property; verify it is reachable.
-      await this.client.getProperty(channexPropertyId);
+      await this.client.getProperty(channexPropertyId).catch((err: Error) => {
+        if (/HTTP 40[34]\)/.test(err.message)) {
+          throw new NotFoundException('Channex property not found');
+        }
+        throw err;
+      });
       channel.channex_property_id = channexPropertyId;
       channel.status = ChannelStatus.ACTIVE;
       await this.channelsRepo.save(channel);

@@ -3,6 +3,7 @@ import { UploadController } from './upload.controller';
 
 describe('UploadController photo delete (N1)', () => {
   const repo = (row: any) => ({
+    findOneBy: jest.fn().mockResolvedValue(row),
     findOneByOrFail: jest.fn().mockResolvedValue(row),
     save: jest.fn(async (r: any) => r),
   });

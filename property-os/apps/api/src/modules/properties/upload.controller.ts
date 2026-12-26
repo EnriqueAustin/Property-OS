@@ -58,6 +58,18 @@ export class UploadController {
     return current.filter((p) => p !== filename);
   }
 
+  private async findRoomType(id: string, propertyId: string): Promise<RoomType> {
+    const roomType = await this.roomTypesRepo.findOneBy({ id, property_id: propertyId });
+    if (!roomType) throw new NotFoundException('Room type not found');
+    return roomType;
+  }
+
+  private async findRoom(id: string, propertyId: string): Promise<Room> {
+    const room = await this.roomsRepo.findOneBy({ id, property_id: propertyId });
+    if (!room) throw new NotFoundException('Room not found');
+    return room;
+  }
+
   private async storeImages(files: Express.Multer.File[]): Promise<string[]> {
     const validated = validateUploadedImages(files);
     const stored = await this.storageService.saveMany(validated);
@@ -106,7 +118,7 @@ export class UploadController {
   ) {
     if (!files?.length) throw new BadRequestException('No files uploaded');
 
-    const roomType = await this.roomTypesRepo.findOneByOrFail({ id: rtId, property_id: propertyId });
+    const roomType = await this.findRoomType(rtId, propertyId);
     const keys = await this.storeImages(files);
     roomType.photos = [...(roomType.photos || []), ...keys];
     await this.roomTypesRepo.save(roomType);
@@ -121,7 +133,7 @@ export class UploadController {
     @Param('rtId', ParseUUIDPipe) rtId: string,
     @Param('filename') filename: string,
   ) {
-    const roomType = await this.roomTypesRepo.findOneByOrFail({ id: rtId, property_id: propertyId });
+    const roomType = await this.findRoomType(rtId, propertyId);
     roomType.photos = this.removePhoto(roomType.photos, filename);
     await this.roomTypesRepo.save(roomType);
 
@@ -140,7 +152,7 @@ export class UploadController {
   ) {
     if (!files?.length) throw new BadRequestException('No files uploaded');
 
-    const room = await this.roomsRepo.findOneByOrFail({ id: roomId, property_id: propertyId });
+    const room = await this.findRoom(roomId, propertyId);
     const keys = await this.storeImages(files);
     room.photos = [...(room.photos || []), ...keys];
     await this.roomsRepo.save(room);
@@ -155,7 +167,7 @@ export class UploadController {
     @Param('roomId', ParseUUIDPipe) roomId: string,
     @Param('filename') filename: string,
   ) {
-    const room = await this.roomsRepo.findOneByOrFail({ id: roomId, property_id: propertyId });
+    const room = await this.findRoom(roomId, propertyId);
     room.photos = this.removePhoto(room.photos, filename);
     await this.roomsRepo.save(room);
 

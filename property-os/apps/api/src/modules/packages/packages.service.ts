@@ -196,6 +196,8 @@ export class PackagesService {
   }
 
   async getBookingPackages(bookingId: string, propertyId: string) {
+    const owned = await this.bookingsRepo.existsBy({ id: bookingId, property_id: propertyId });
+    if (!owned) throw new NotFoundException('Booking not found');
     return this.bookingPackagesRepo.find({
       where: { booking_id: bookingId, property_id: propertyId },
       relations: ['package'],

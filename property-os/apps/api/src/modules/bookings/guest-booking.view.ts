@@ -32,9 +32,14 @@ export type GuestBookingView = Pick<Booking, (typeof GUEST_VISIBLE)[number]> & {
  * is linked to that person's existing profile.
  */
 export function toGuestBooking(booking: Booking): GuestBookingView {
-  const visible = Object.fromEntries(GUEST_VISIBLE.map((field) => [field, booking[field]]));
+  const visible = Object.fromEntries(
+    GUEST_VISIBLE.map((field) => [field, booking[field]]),
+  );
   return {
     ...(visible as Pick<Booking, (typeof GUEST_VISIBLE)[number]>),
-    room: { name: booking.room?.name, room_type: { name: booking.room?.room_type?.name } },
+    room: {
+      name: booking.room?.name,
+      room_type: { name: booking.room?.room_type?.name },
+    },
   };
 }

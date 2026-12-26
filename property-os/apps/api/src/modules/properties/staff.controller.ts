@@ -24,8 +24,8 @@ export class StaffController {
 
   @Get()
   @RequirePermission(Permission.STAFF_VIEW)
-  list(@Param('propertyId', ParseUUIDPipe) propertyId: string) {
-    return this.staffService.listStaff(propertyId);
+  list(@Request() req, @Param('propertyId', ParseUUIDPipe) propertyId: string) {
+    return this.staffService.listStaff(propertyId, req.propertyUser);
   }
 
   @Get('permissions-schema')
