@@ -5,6 +5,9 @@ import type { FormEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '../lib/auth-context';
+import { Button, Field, Input, Notice } from '../components/ui';
+import AuthShell from '../components/marketing/auth-shell';
+import GoogleButton from '../components/marketing/google-button';
 
 const CHALLENGE_KEY = 'pos_2fa_challenge';
 
@@ -20,9 +23,9 @@ function LoginForm() {
   const searchParams = useSearchParams();
   const sessionExpired = searchParams.get('expired') === '1';
   const returnTo = searchParams.get('returnTo');
+  const googleFailed = searchParams.get('error') === 'google';
 
-  // A Google sign-in that needs 2FA stashes its challenge token here before
-  // redirecting back to /login (keeps the token out of the URL).
+  // A Google sign-in that needs 2FA stashes its challenge token here, which keeps it out of the URL.
   useEffect(() => {
     try {
       const stashed = sessionStorage.getItem(CHALLENGE_KEY);
@@ -31,7 +34,7 @@ function LoginForm() {
         setChallengeToken(stashed);
       }
     } catch {
-      /* ignore */
+      // Storage can be blocked; the user just signs in again.
     }
   }, []);
 
@@ -40,14 +43,14 @@ function LoginForm() {
     setError('');
     setLoading(true);
     try {
-      const result = await login(email, password);
+      const result = await login(email.trim(), password);
       if (result.twoFactorRequired && result.challengeToken) {
         setChallengeToken(result.challengeToken);
       } else {
         router.push(returnTo || '/dashboard');
       }
-    } catch (err: any) {
-      setError(err.message || 'Login failed');
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : 'We could not sign you in. Check your email and password, then try again.');
     }
     setLoading(false);
   };
@@ -60,127 +63,95 @@ function LoginForm() {
     try {
       await verifyTwoFactor(challengeToken, code.trim());
       router.push(returnTo || '/dashboard');
-    } catch (err: any) {
-      setError(err.message || 'Invalid authentication code');
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : 'That code did not work. Check it and try again.');
     }
     setLoading(false);
   };
 
+  if (challengeToken) {
+    return (
+      <AuthShell
+        title="Enter your code"
+        description="Open your authenticator app and type the 6-digit code, or use one of your recovery codes."
+      >
+        <form onSubmit={handleVerify} className="space-y-4">
+          {error && <Notice tone="critical">{error}</Notice>}
+          <Field label="Authentication code">
+            <Input
+              name="code"
+              type="text"
+              inputMode="text"
+              autoComplete="one-time-code"
+              autoFocus
+              required
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              className="tracking-widest"
+            />
+          </Field>
+          <Button type="submit" loading={loading} className="w-full">Verify and sign in</Button>
+          <Button
+            variant="quiet"
+            className="w-full"
+            onClick={() => { setChallengeToken(null); setCode(''); setError(''); }}
+          >
+            Back to sign in
+          </Button>
+        </form>
+      </AuthShell>
+    );
+  }
+
   return (
-    <div className="min-h-screen flex items-center justify-center bg-bg px-4">
-      <div className="w-full max-w-sm">
-        <div className="text-center mb-8">
-          <h1 className="text-2xl font-bold text-primary">Property OS</h1>
-          <p className="text-sm text-muted mt-1">
-            {challengeToken ? 'Two-factor authentication' : 'Sign in to your account'}
-          </p>
+    <AuthShell
+      title="Sign in"
+      footer={<>New here? <Link href="/register" className="font-medium text-primary hover:underline">Start your free trial</Link></>}
+    >
+      <form onSubmit={handleSubmit} className="space-y-4">
+        {sessionExpired && !error && <Notice tone="attention">You were signed out. Sign in again to carry on.</Notice>}
+        {googleFailed && !error && <Notice tone="critical">Google sign-in did not finish. Try again, or sign in with your email and password.</Notice>}
+        {error && <Notice tone="critical">{error}</Notice>}
+
+        <Field label="Email">
+          <Input
+            name="email"
+            type="email"
+            autoComplete="username"
+            autoCapitalize="none"
+            spellCheck={false}
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+          />
+        </Field>
+
+        <Field label="Password">
+          <Input
+            name="password"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </Field>
+
+        <Button type="submit" loading={loading} className="w-full">Sign in</Button>
+
+        <p className="text-center text-sm">
+          <Link href="/forgot-password" className="inline-flex min-h-11 items-center font-medium text-primary hover:underline">
+            Forgot your password?
+          </Link>
+        </p>
+
+        <div className="flex items-center gap-3 text-xs text-muted" aria-hidden>
+          <span className="h-px flex-1 bg-border" />or<span className="h-px flex-1 bg-border" />
         </div>
 
-        {sessionExpired && !challengeToken && (
-          <div className="p-3 rounded-lg bg-warning/10 text-warning text-sm mb-4 text-center">
-            Your session has expired. Please sign in again.
-          </div>
-        )}
-
-        {challengeToken ? (
-          <form onSubmit={handleVerify} className="bg-white rounded-xl border border-border shadow-sm p-6 space-y-4">
-            {error && (
-              <div className="p-3 rounded-lg bg-danger/10 text-danger text-sm">{error}</div>
-            )}
-            <p className="text-sm text-muted">
-              Enter the 6-digit code from your authenticator app, or one of your recovery codes.
-            </p>
-            <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Authentication code</label>
-              <input
-                type="text"
-                inputMode="text"
-                autoComplete="one-time-code"
-                autoFocus
-                value={code}
-                onChange={(e) => setCode(e.target.value)}
-                required
-                className="w-full px-3 py-2 border border-border rounded-lg text-sm tracking-widest focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-                placeholder="123456"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full py-2.5 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark disabled:opacity-50 transition"
-            >
-              {loading ? 'Verifying...' : 'Verify'}
-            </button>
-            <button
-              type="button"
-              onClick={() => { setChallengeToken(null); setCode(''); setError(''); }}
-              className="w-full text-sm text-muted hover:text-primary transition"
-            >
-              Back to sign in
-            </button>
-          </form>
-        ) : (
-          <form onSubmit={handleSubmit} className="bg-white rounded-xl border border-border shadow-sm p-6 space-y-4">
-            {error && (
-              <div className="p-3 rounded-lg bg-danger/10 text-danger text-sm">{error}</div>
-            )}
-
-            <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Email</label>
-              <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                required
-                className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-                placeholder="you@example.com"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Password</label>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-                className="w-full px-3 py-2 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full py-2.5 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark disabled:opacity-50 transition"
-            >
-              {loading ? 'Signing in...' : 'Sign In'}
-            </button>
-
-            <div className="relative my-2">
-              <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-border" /></div>
-              <div className="relative flex justify-center text-xs"><span className="bg-white px-2 text-muted">or</span></div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
-                window.location.href = `${apiUrl}/auth/google`;
-              }}
-              className="w-full py-2.5 bg-white border border-border rounded-lg text-sm font-medium hover:bg-slate-50 transition flex items-center justify-center gap-2"
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24"><path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.2 3.32v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.1z" fill="#4285F4"/><path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/><path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/><path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/></svg>
-              Sign in with Google
-            </button>
-
-            <div className="flex items-center justify-between text-sm text-muted">
-              <Link href="/forgot-password" className="text-primary hover:underline">Forgot password?</Link>
-              <Link href="/register" className="text-primary hover:underline">Create account</Link>
-            </div>
-          </form>
-        )}
-      </div>
-    </div>
+        <GoogleButton label="Sign in with Google" />
+      </form>
+    </AuthShell>
   );
 }
 

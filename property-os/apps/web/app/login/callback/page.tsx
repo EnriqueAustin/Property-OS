@@ -8,20 +8,28 @@ import { api } from '../../lib/api';
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
 const CHALLENGE_KEY = 'pos_2fa_challenge';
 
+function Waiting({ text }: { text: string }) {
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-bg px-4">
+      <p role="status" className="flex items-center gap-2 text-sm text-muted">
+        <Loader2 size={18} className="animate-spin text-primary" aria-hidden /> {text}
+      </p>
+    </main>
+  );
+}
+
 function CallbackHandler() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
   useEffect(() => {
     const code = searchParams.get('code');
-
     if (!code) {
-      router.replace('/login');
+      router.replace('/login?error=google');
       return;
     }
 
-    // Exchange the one-time code for session cookies via POST (tokens never
-    // touch the URL or localStorage — the API sets httpOnly cookies).
+    // The one-time code is exchanged by POST so tokens never touch the URL or localStorage.
     fetch(`${API_URL}/auth/google/exchange`, {
       method: 'POST',
       credentials: 'include',
@@ -33,37 +41,23 @@ function CallbackHandler() {
         const json = await res.json();
         const data = json?.data || json;
         if (data?.twoFactorRequired && data.challengeToken) {
-          // Hand the challenge to the login page's 2FA step.
-          try { sessionStorage.setItem(CHALLENGE_KEY, data.challengeToken); } catch { /* ignore */ }
+          try { sessionStorage.setItem(CHALLENGE_KEY, data.challengeToken); } catch { /* the user signs in again */ }
           window.location.href = '/login';
           return;
         }
-        // Cookies are set; mark the client session flag and continue.
         api.setToken('cookie');
         window.location.href = '/dashboard';
       })
-      .catch(() => router.replace('/login'));
+      .catch(() => router.replace('/login?error=google'));
   }, [searchParams, router]);
 
-  return (
-    <div className="text-center">
-      <Loader2 className="w-8 h-8 animate-spin text-primary mx-auto mb-4" />
-      <p className="text-sm text-muted">Signing you in...</p>
-    </div>
-  );
+  return <Waiting text="Signing you in" />;
 }
 
 export default function LoginCallbackPage() {
   return (
-    <div className="min-h-screen flex items-center justify-center bg-bg">
-      <Suspense fallback={
-        <div className="text-center">
-          <Loader2 className="w-8 h-8 animate-spin text-primary mx-auto mb-4" />
-          <p className="text-sm text-muted">Loading...</p>
-        </div>
-      }>
-        <CallbackHandler />
-      </Suspense>
-    </div>
+    <Suspense fallback={<Waiting text="Loading" />}>
+      <CallbackHandler />
+    </Suspense>
   );
 }

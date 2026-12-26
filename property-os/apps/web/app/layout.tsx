@@ -11,25 +11,25 @@ const hanken = Hanken_Grotesk({ subsets: ['latin', 'latin-ext'], variable: '--fo
 export const metadata: Metadata = {
   metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || 'https://propertyos.co.za'),
   title: {
-    default: 'Property OS — Booking engine & PMS for SA guesthouses',
+    default: 'Property OS — Bookings and deposits for South African guest houses',
     template: '%s · Property OS',
   },
   description:
-    'Property OS is a South African booking engine and property management system for guesthouses, B&Bs and lodges — commission-free direct bookings in ZAR with PayFast, EFT and SnapScan, channel iCal sync, and POPIA compliance.',
+    'Answer enquiries with a quote, take the deposit in rand, and have the booking ready for check-in. For South African guest houses, B&Bs and small lodges.',
   applicationName: 'Property OS',
   openGraph: {
     type: 'website',
     siteName: 'Property OS',
     locale: 'en_ZA',
-    title: 'Property OS — Booking engine & PMS for SA guesthouses',
+    title: 'Property OS — Bookings and deposits for South African guest houses',
     description:
-      'Commission-free direct bookings in ZAR with PayFast, EFT and SnapScan, channel iCal sync and POPIA compliance — built for South African hospitality.',
+      'Answer enquiries with a quote, take the deposit in rand, and have the booking ready for check-in. For South African guest houses, B&Bs and small lodges.',
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Property OS — Booking engine & PMS for SA guesthouses',
+    title: 'Property OS — Bookings and deposits for South African guest houses',
     description:
-      'Commission-free direct bookings in ZAR, channel iCal sync and POPIA compliance for South African guesthouses, B&Bs and lodges.',
+      'Answer enquiries with a quote, take the deposit in rand, and have the booking ready for check-in. For South African guest houses, B&Bs and small lodges.',
   },
 };
 

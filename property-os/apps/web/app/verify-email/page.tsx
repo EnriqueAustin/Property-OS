@@ -2,8 +2,10 @@
 
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
-import Link from 'next/link';
+import { Loader2 } from 'lucide-react';
 import { api } from '../lib/api';
+import { LinkButton } from '../components/ui';
+import AuthShell from '../components/marketing/auth-shell';
 
 type Status = 'verifying' | 'success' | 'error';
 
@@ -17,84 +19,55 @@ function VerifyEmailInner() {
   useEffect(() => {
     if (ran.current) return;
     ran.current = true;
-
     if (!token) {
       setStatus('error');
-      setMessage('This verification link is missing or invalid.');
+      setMessage('This verification link is missing or incomplete.');
       return;
     }
     api
       .post('/auth/verify-email', { token })
-      .then(() => {
-        setStatus('success');
-      })
-      .catch((err: any) => {
+      .then(() => setStatus('success'))
+      .catch((err) => {
         setStatus('error');
-        setMessage(err?.message || 'This verification link is invalid or has expired.');
+        setMessage(err instanceof Error && err.message ? err.message : 'This verification link is invalid or has expired.');
       });
   }, [token]);
 
+  if (status === 'verifying') {
+    return (
+      <AuthShell title="Checking your email">
+        <p role="status" className="flex items-center gap-2 text-sm text-muted">
+          <Loader2 size={16} className="animate-spin" aria-hidden /> One moment.
+        </p>
+      </AuthShell>
+    );
+  }
+
+  if (status === 'success') {
+    return (
+      <AuthShell title="Email confirmed" description="Thanks, your email address is confirmed.">
+        <LinkButton href="/dashboard" className="w-full">Open dashboard</LinkButton>
+      </AuthShell>
+    );
+  }
+
   return (
-    <div className="w-full max-w-sm">
-      <div className="text-center mb-8">
-        <h1 className="text-2xl font-bold text-primary">Property OS</h1>
-        <p className="text-sm text-muted mt-1">Email verification</p>
+    <AuthShell title="We could not confirm your email" description={message}>
+      <p className="text-sm text-muted">
+        You can ask for a new link in your security settings after you sign in.
+      </p>
+      <div className="mt-5 flex flex-col gap-2">
+        <LinkButton href="/dashboard/security">Open security settings</LinkButton>
+        <LinkButton href="/login" variant="secondary">Go to sign in</LinkButton>
       </div>
-
-      <div className="bg-white rounded-xl border border-border shadow-sm p-6 space-y-4 text-center">
-        {status === 'verifying' && (
-          <>
-            <div className="w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin mx-auto" />
-            <p className="text-sm text-muted">Verifying your email...</p>
-          </>
-        )}
-
-        {status === 'success' && (
-          <>
-            <div className="w-12 h-12 rounded-full bg-accent/10 flex items-center justify-center mx-auto">
-              <svg className="w-6 h-6 text-accent" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-              </svg>
-            </div>
-            <h2 className="text-lg font-semibold">Email verified</h2>
-            <p className="text-sm text-muted">Thanks — your email address is now confirmed.</p>
-            <Link
-              href="/dashboard"
-              className="inline-block px-4 py-2 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark transition"
-            >
-              Go to dashboard
-            </Link>
-          </>
-        )}
-
-        {status === 'error' && (
-          <>
-            <h2 className="text-lg font-semibold text-danger">Verification failed</h2>
-            <p className="text-sm text-muted">{message}</p>
-            <p className="text-sm text-muted">
-              You can request a new link from{' '}
-              <Link href="/dashboard/security" className="text-primary hover:underline">your security settings</Link>.
-            </p>
-            <Link href="/login" className="inline-block text-sm text-primary hover:underline">
-              Back to sign in
-            </Link>
-          </>
-        )}
-      </div>
-    </div>
+    </AuthShell>
   );
 }
 
 export default function VerifyEmailPage() {
   return (
-    <div className="min-h-screen flex items-center justify-center bg-bg px-4">
-      <Suspense fallback={
-        <div className="text-center">
-          <p className="text-sm text-muted">Loading...</p>
-        </div>
-      }>
-        <VerifyEmailInner />
-      </Suspense>
-    </div>
+    <Suspense fallback={null}>
+      <VerifyEmailInner />
+    </Suspense>
   );
 }

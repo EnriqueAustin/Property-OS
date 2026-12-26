@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { Wordmark } from './brand';
 
 const COLUMNS: { title: string; links: { href: string; label: string }[] }[] = [
   {
@@ -21,34 +22,29 @@ const COLUMNS: { title: string; links: { href: string; label: string }[] }[] = [
   },
   {
     title: 'Company',
-    links: [
-      { href: '/contact', label: 'Contact' },
-    ],
+    links: [{ href: '/contact', label: 'Contact' }],
   },
 ];
 
 export default function MarketingFooter() {
   return (
-    <footer className="border-t border-border bg-white">
-      <div className="max-w-6xl mx-auto px-4 py-12">
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-8">
+    <footer className="border-t border-border bg-surface">
+      <div className="mx-auto max-w-6xl px-4 py-10 md:py-12">
+        <div className="grid grid-cols-2 gap-x-6 gap-y-8 md:grid-cols-4">
           <div className="col-span-2 md:col-span-1">
-            <div className="flex items-center gap-2 font-bold text-primary text-lg">
-              <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-white text-sm">P</span>
-              Property OS
-            </div>
-            <p className="text-sm text-muted mt-3 max-w-xs">
-              The booking engine and property management system built for South African guesthouses, B&amp;Bs and lodges.
+            <Wordmark className="-ml-0.5" />
+            <p className="mt-2 max-w-xs text-sm text-muted">
+              Bookings, deposits and check-in for South African guest houses, B&amp;Bs and small lodges.
             </p>
           </div>
 
           {COLUMNS.map((col) => (
             <div key={col.title}>
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-3">{col.title}</h3>
-              <ul className="space-y-2">
+              <h2 className="text-sm font-semibold">{col.title}</h2>
+              <ul className="mt-2 space-y-0.5">
                 {col.links.map((l) => (
                   <li key={l.href}>
-                    <Link href={l.href} className="text-sm text-slate-600 hover:text-primary transition">
+                    <Link href={l.href} className="inline-flex min-h-11 items-center text-sm text-muted hover:text-ink md:min-h-9">
                       {l.label}
                     </Link>
                   </li>
@@ -58,14 +54,9 @@ export default function MarketingFooter() {
           ))}
         </div>
 
-        <div className="mt-10 pt-6 border-t border-border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-          <p className="text-xs text-muted">
-            &copy; {new Date().getFullYear()} [Company Name] (Pty) Ltd. All rights reserved. Prices in ZAR, excl. VAT.
-          </p>
-          <p className="text-xs text-muted">
-            POPIA-ready &middot; Hosted in South Africa &middot; Made for SA hospitality
-          </p>
-        </div>
+        <p className="mt-8 border-t border-border pt-5 text-xs text-muted">
+          &copy; {new Date().getFullYear()} [Company Name] (Pty) Ltd. All rights reserved. Prices in ZAR, excl. VAT.
+        </p>
       </div>
     </footer>
   );
