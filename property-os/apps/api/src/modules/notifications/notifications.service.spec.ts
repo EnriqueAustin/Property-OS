@@ -285,11 +285,19 @@ describe('NotificationsService', () => {
       mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
       mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
 
-      mockSettingsRepo.findOne.mockResolvedValue(null);
+      mockSettingsRepo.findOne.mockResolvedValue({ whatsapp_booking_confirmation: true });
       await service.onBookingCancelled('book-1', 'Guest request');
 
       expect(mockEmailProvider.send).toHaveBeenCalled();
       expect(mockWhatsappProvider.send).toHaveBeenCalled();
+    });
+
+    it('sends no WhatsApp when the property has not switched it on', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
+      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+      mockSettingsRepo.findOne.mockResolvedValue(null);
+      await service.onBookingCancelled('book-1');
+      expect(mockWhatsappProvider.send).not.toHaveBeenCalled();
     });
   });
 
