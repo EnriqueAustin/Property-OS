@@ -1,149 +1,254 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { BedDouble, TrendingUp, CalendarCheck, ClipboardList } from 'lucide-react';
+import type { ReactNode } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { ChevronRight, Phone } from 'lucide-react';
 import { useAuth } from '../lib/auth-context';
 import { api } from '../lib/api';
-import { formatCurrency, formatDate } from '../lib/format';
+import { formatDateLong, formatTime } from '../lib/format';
+import { Button, EmptyState, ErrorState, Money, PageHeader, Panel, SkeletonRows, Status, cx } from '../components/ui';
+import { useFlash } from './_catalog/flash';
+import { plural } from './_catalog/text';
+import { useLoad } from './_catalog/use-load';
+import { CheckInDialog, CheckOutDialog } from './_desk/stay-dialogs';
+import type { DeskStay } from './_desk/stay-dialogs';
 
-interface Booking {
-  id: string;
-  reference_number: string;
-  check_in: string;
-  check_out: string;
+interface TodayStay {
+  bookingId: string;
+  reference: string;
+  guestName: string;
+  guestPhone: string | null;
+  roomName: string | null;
+  checkIn: string;
+  checkOut: string;
+  nights: number;
+  guestCount: number;
   status: string;
-  total_price: number;
-  guest: { first_name: string; last_name: string } | null;
-  room: { name: string } | null;
+  balanceDue: number | null;
+  depositDue: number | null;
+  onlineCheckInCompleted: boolean;
+  expectedArrivalTime: string | null;
+  roomReady: boolean;
 }
 
-interface DashboardStats {
-  totalBookings: number;
-  revenue: number;
-  todayCheckIns: number;
-  todayCheckOuts: number;
-  occupancyRate: number;
+interface TodayData {
+  revenue: { amount: number; periodStart: string } | null;
+  today: { date: string; arrivals: TodayStay[]; departures: TodayStay[]; inHouse: TodayStay[] };
+  next7: { date: string; occupied: number; totalRooms: number }[];
+  attention: { pendingDeposits: number; unpaidInHouse: number; roomsToClean: number };
 }
 
-export default function DashboardPage() {
-  const { user, property } = useAuth();
-  const [bookings, setBookings] = useState<Booking[]>([]);
-  const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+interface EnquiryMeta {
+  counts: Record<string, number>;
+  followUpsDue: number;
+}
 
+const toDesk = (s: TodayStay): DeskStay => ({
+  id: s.bookingId,
+  guestName: s.guestName,
+  room: s.roomName,
+  balance: s.balanceDue,
+  roomReady: s.roomReady,
+  idOnFile: s.onlineCheckInCompleted,
+});
+
+const weekday = (ymd: string) =>
+  new Date(`${ymd}T00:00:00Z`).toLocaleDateString('en-ZA', { weekday: 'short', timeZone: 'UTC' });
+
+export default function TodayPage() {
+  const router = useRouter();
+  const { can, permissionsLoading, property } = useAuth();
+  const { data, error, loading, reload, retry } = useLoad((id) => api.get<TodayData>(`/properties/${id}/dashboard`));
+  const { show, notice } = useFlash();
+  const [enquiries, setEnquiries] = useState<EnquiryMeta | null>(null);
+  const [dialog, setDialog] = useState<{ kind: 'in' | 'out'; stay: TodayStay } | null>(null);
+
+  const cleansOnly = !permissionsLoading && can('housekeeping:view') && !can('frontdesk:view') && !can('bookings:manage');
   useEffect(() => {
-    if (!property) return;
-    setLoading(true);
-    setError('');
-    Promise.all([
-      api.get<{ data: Booking[]; meta: any }>(`/properties/${property.id}/bookings?limit=10`)
-        .then((res) => setBookings(res.data || [])),
-      api.get<any>(`/properties/${property.id}/dashboard`)
-        .then((s) => {
-          const kpis = s?.kpis || s;
-          setStats({
-            totalBookings: kpis.total_bookings ?? kpis.totalBookings ?? 0,
-            revenue: kpis.revenue_mtd ?? kpis.revenue ?? 0,
-            todayCheckIns: kpis.todays_checkins ?? kpis.todayCheckIns ?? 0,
-            todayCheckOuts: kpis.todays_checkouts ?? kpis.todayCheckOuts ?? 0,
-            occupancyRate: kpis.occupancy_rate ?? kpis.occupancyRate ?? 0,
-          });
-        })
-        .catch(() => null),
-    ])
-      .catch((err) => setError(err?.message || 'Failed to load dashboard data'))
-      .finally(() => setLoading(false));
-  }, [property]);
+    if (cleansOnly) router.replace('/dashboard/housekeeping');
+  }, [cleansOnly, router]);
 
-  const todayCheckIns = stats?.todayCheckIns ?? 0;
-  const todayCheckOuts = stats?.todayCheckOuts ?? 0;
-  const activeBookings = bookings.filter((b) => !['cancelled', 'no_show'].includes(b.status));
-  const totalBookings = stats?.totalBookings ?? activeBookings.length;
-  const revenue = stats?.revenue ?? activeBookings.reduce((s, b) => s + Number(b.total_price), 0);
+  const seesEnquiries = !permissionsLoading && can('bookings:manage') && can('guests:view');
+  useEffect(() => {
+    if (!property || !seesEnquiries) return;
+    api
+      .get<{ meta: EnquiryMeta }>(`/properties/${property.id}/enquiries?limit=1`)
+      .then((res) => setEnquiries(res.meta))
+      .catch(() => setEnquiries(null));
+  }, [property, seesEnquiries]);
 
-  const KPI_CARDS = [
-    { label: 'Total Bookings', value: totalBookings, icon: ClipboardList, color: 'text-primary bg-primary/10' },
-    { label: 'Revenue', value: formatCurrency(revenue), icon: TrendingUp, color: 'text-accent bg-accent/10' },
-    { label: "Today's Check-ins", value: todayCheckIns, icon: CalendarCheck, color: 'text-warning bg-warning/10' },
-    { label: "Today's Check-outs", value: todayCheckOuts, icon: BedDouble, color: 'text-danger bg-danger/10' },
-  ];
+  if (error) return <Panel><ErrorState message={error} onRetry={retry} /></Panel>;
+  if (loading || !data || cleansOnly) return <Panel flush><SkeletonRows rows={6} /></Panel>;
 
-  const statusBadge = (status: string) => {
-    const map: Record<string, string> = {
-      confirmed: 'bg-accent/10 text-accent',
-      pending: 'bg-warning/10 text-warning',
-      checked_in: 'bg-primary/10 text-primary',
-      checked_out: 'bg-slate-100 text-slate-600',
-      cancelled: 'bg-danger/10 text-danger',
-      no_show: 'bg-slate-200 text-slate-500',
-    };
-    return map[status] || 'bg-slate-100 text-slate-600';
+  const { today, next7, attention, revenue } = data;
+  const tonight = next7[0];
+  const manages = can('bookings:manage');
+  const done = (message: string) => {
+    setDialog(null);
+    show(message);
+    void reload();
   };
 
+  const newEnquiries = enquiries?.counts.new ?? 0;
+  const needs = [
+    { count: newEnquiries, text: `${plural(newEnquiries, 'enquiry', 'enquiries')} to answer`, href: '/dashboard/enquiries?status=new' },
+    { count: enquiries?.followUpsDue ?? 0, text: `${plural(enquiries?.followUpsDue ?? 0, 'follow-up')} due`, href: '/dashboard/enquiries?followUp=due' },
+    { count: attention.pendingDeposits, text: `${plural(attention.pendingDeposits, 'booking')} waiting for a deposit`, href: '/dashboard/bookings?status=pending' },
+    { count: attention.unpaidInHouse, text: `${plural(attention.unpaidInHouse, 'guest')} in house with money owing`, href: can('payments:view') ? '/dashboard/payments' : '/dashboard/frontdesk' },
+    { count: attention.roomsToClean, text: `${plural(attention.roomsToClean, 'room')} to clean`, href: '/dashboard/housekeeping' },
+  ].filter((n) => n.count > 0);
+
   return (
-    <div className="max-w-7xl mx-auto">
-      <h2 className="text-2xl font-bold mb-6">
-        Good {new Date().getHours() < 12 ? 'morning' : 'afternoon'}, {user?.firstName}
-      </h2>
+    <>
+      <PageHeader
+        title={formatDateLong(today.date)}
+        description={`${plural(today.arrivals.length, 'arrival')}, ${plural(today.departures.length, 'departure')}${tonight ? `, ${tonight.occupied} of ${plural(tonight.totalRooms, 'room')} taken tonight` : ''}.`}
+      />
+      {notice}
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-        {KPI_CARDS.map((kpi) => (
-          <div key={kpi.label} className="bg-white rounded-xl p-5 border border-border shadow-sm">
-            <div className="flex items-center justify-between mb-3">
-              <span className="text-sm text-muted">{kpi.label}</span>
-              <div className={`w-9 h-9 rounded-lg flex items-center justify-center ${kpi.color}`}>
-                <kpi.icon size={18} />
-              </div>
-            </div>
-            <p className="text-2xl font-bold">{loading ? '...' : kpi.value}</p>
-          </div>
-        ))}
-      </div>
+      <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_20rem]">
+        <div className="min-w-0 space-y-6">
+          <Panel flush title="Arriving">
+            {today.arrivals.length === 0 ? (
+              <EmptyState title="Nobody arrives today" />
+            ) : (
+              <ul className="divide-y divide-border">
+                {today.arrivals.map((s) => (
+                  <StayRow
+                    key={s.bookingId}
+                    stay={s}
+                    detail={[
+                      s.roomName ?? 'No room yet',
+                      plural(s.nights, 'night'),
+                      plural(s.guestCount, 'guest'),
+                      s.expectedArrivalTime && `expected ${formatTime(s.expectedArrivalTime)}`,
+                    ]}
+                    warn={s.status !== 'checked_in' && !s.roomReady ? 'Room not cleaned yet' : undefined}
+                    action={
+                      s.status === 'checked_in' ? (
+                        <Status value="checked_in" />
+                      ) : manages ? (
+                        <Button size="sm" onClick={() => setDialog({ kind: 'in', stay: s })}>Check in</Button>
+                      ) : (
+                        <Status value={s.status} />
+                      )
+                    }
+                  />
+                ))}
+              </ul>
+            )}
+          </Panel>
 
-      {/* Recent Bookings */}
-      <div className="bg-white rounded-xl border border-border shadow-sm">
-        <div className="p-5 border-b border-border">
-          <h3 className="font-semibold">Recent Bookings</h3>
+          <Panel flush title="Leaving">
+            {today.departures.length === 0 ? (
+              <EmptyState title="Nobody leaves today" />
+            ) : (
+              <ul className="divide-y divide-border">
+                {today.departures.map((s) => (
+                  <StayRow
+                    key={s.bookingId}
+                    stay={s}
+                    detail={[s.roomName ?? 'No room', `stayed ${plural(s.nights, 'night')}`]}
+                    action={
+                      s.status === 'checked_in' && manages ? (
+                        <Button size="sm" variant="secondary" onClick={() => setDialog({ kind: 'out', stay: s })}>Check out</Button>
+                      ) : (
+                        <Status value={s.status} />
+                      )
+                    }
+                  />
+                ))}
+              </ul>
+            )}
+          </Panel>
         </div>
-        {loading ? (
-          <div className="p-8 text-center text-muted">Loading...</div>
-        ) : bookings.length === 0 ? (
-          <div className="p-8 text-center text-muted">No bookings yet. Create your first booking to get started.</div>
-        ) : (
-          <div className="overflow-x-auto">
+
+        <div className="order-first space-y-6 xl:order-none">
+          <Panel flush title="Needs you">
+            {needs.length === 0 ? (
+              <p className="px-4 py-4 text-sm text-muted md:px-5">Nothing is waiting.</p>
+            ) : (
+              <ul className="divide-y divide-border">
+                {needs.map((n) => (
+                  <li key={n.href}>
+                    <Link href={n.href} className="flex min-h-12 items-center justify-between gap-3 px-4 py-2.5 text-sm font-medium hover:bg-sunken md:px-5">
+                      {n.text}
+                      <ChevronRight size={18} className="shrink-0 text-muted" aria-hidden />
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Panel>
+
+          <Panel title="Next 7 nights" className="hidden sm:block">
             <table className="w-full text-sm">
-              <thead>
-                <tr className="text-left text-muted border-b border-border">
-                  <th className="px-5 py-3 font-medium">Reference</th>
-                  <th className="px-5 py-3 font-medium">Guest</th>
-                  <th className="px-5 py-3 font-medium">Room</th>
-                  <th className="px-5 py-3 font-medium">Dates</th>
-                  <th className="px-5 py-3 font-medium">Amount</th>
-                  <th className="px-5 py-3 font-medium">Status</th>
-                </tr>
-              </thead>
+              <caption className="sr-only">Rooms taken per night</caption>
               <tbody>
-                {bookings.map((b) => (
-                  <tr key={b.id} className="border-b border-border last:border-0 hover:bg-slate-50">
-                    <td className="px-5 py-3 font-mono text-xs">{b.reference_number}</td>
-                    <td className="px-5 py-3">{b.guest ? `${b.guest.first_name} ${b.guest.last_name}` : '—'}</td>
-                    <td className="px-5 py-3">{b.room?.name || '—'}</td>
-                    <td className="px-5 py-3 whitespace-nowrap">{formatDate(b.check_in)} → {formatDate(b.check_out)}</td>
-                    <td className="px-5 py-3">{formatCurrency(Number(b.total_price))}</td>
-                    <td className="px-5 py-3">
-                      <span className={`inline-block px-2 py-0.5 rounded-full text-xs font-medium ${statusBadge(b.status)}`}>
-                        {b.status.replace('_', ' ')}
+                {next7.map((d) => (
+                  <tr key={d.date}>
+                    <th scope="row" className="w-16 py-1.5 text-left font-normal text-muted">
+                      {weekday(d.date)} {Number(d.date.slice(8))}
+                    </th>
+                    <td aria-hidden className="py-1.5">
+                      <span className="block h-2 rounded-sm bg-sunken">
+                        <span
+                          className="block h-2 rounded-sm bg-primary"
+                          style={{ width: `${d.totalRooms ? (d.occupied / d.totalRooms) * 100 : 0}%` }}
+                        />
                       </span>
                     </td>
+                    <td className="tabular w-20 py-1.5 text-right">{d.occupied} of {d.totalRooms}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </div>
+          </Panel>
+
+          {revenue && (
+            <Panel className="hidden sm:block">
+              <p className="text-sm text-muted">Payments received this month</p>
+              <p className="mt-1 text-xl font-semibold"><Money amount={revenue.amount} /></p>
+              <Link href="/dashboard/financial" className="mt-2 inline-flex min-h-11 items-center text-sm font-medium text-primary hover:underline md:min-h-0">
+                Open the money summary
+              </Link>
+            </Panel>
+          )}
+        </div>
+      </div>
+
+      {dialog?.kind === 'in' && <CheckInDialog stay={toDesk(dialog.stay)} onClose={() => setDialog(null)} onDone={done} />}
+      {dialog?.kind === 'out' && <CheckOutDialog stay={toDesk(dialog.stay)} onClose={() => setDialog(null)} onDone={done} />}
+    </>
+  );
+}
+
+function StayRow({ stay, detail, warn, action }: { stay: TodayStay; detail: (string | null | false)[]; warn?: string; action: ReactNode }) {
+  const owed = stay.depositDue || stay.balanceDue;
+  return (
+    <li className="flex items-center gap-3 px-4 py-3 md:px-5">
+      <div className="min-w-0 flex-1">
+        <Link href={`/dashboard/bookings?booking=${stay.bookingId}`} className="font-medium hover:underline">
+          {stay.guestName}
+        </Link>
+        <p className="text-sm text-muted">{detail.filter(Boolean).join(', ')}</p>
+        {(!!owed || warn) && (
+          <p className={cx('mt-0.5 flex flex-wrap gap-x-3 text-sm text-attention-ink')}>
+            {!!owed && (
+              <span>{stay.depositDue ? 'Deposit owed' : 'Owes'} <Money amount={owed} /></span>
+            )}
+            {warn && <span>{warn}</span>}
+          </p>
         )}
       </div>
-    </div>
+      {stay.guestPhone && (
+        <a href={`tel:${stay.guestPhone}`} aria-label={`Call ${stay.guestName}`} className="grid size-11 shrink-0 place-items-center rounded-md text-muted hover:bg-sunken hover:text-ink">
+          <Phone size={18} aria-hidden />
+        </a>
+      )}
+      {action}
+    </li>
   );
 }
