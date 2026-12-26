@@ -4,6 +4,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { PromosService } from './promos.service';
 import { PromoCode, DiscountType } from './entities/promo-code.entity';
 import { Property } from '../properties/entities/property.entity';
+import { addDays, todayIn } from '../../common/dates';
 
 const mockRepo = () => ({
   findOne: jest.fn(),
@@ -13,10 +14,10 @@ const mockRepo = () => ({
   remove: jest.fn(),
 });
 
-const today = new Date().toISOString().split('T')[0];
-const yesterday = new Date(Date.now() - 86400000).toISOString().split('T')[0];
-const tomorrow = new Date(Date.now() + 86400000).toISOString().split('T')[0];
-const nextMonth = new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0];
+const today = todayIn();
+const yesterday = addDays(today, -1);
+const tomorrow = addDays(today, 1);
+const nextMonth = addDays(today, 30);
 
 const mockPromo = (overrides: Partial<PromoCode> = {}): PromoCode => ({
   id: 'promo-1',

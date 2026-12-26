@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import * as dotenv from 'dotenv';
 import * as bcrypt from 'bcrypt';
+import { addDays, todayIn, toYmd } from './common/dates';
 import { DataSource } from 'typeorm';
 import { randomBytes } from 'crypto';
 import { mkdirSync, existsSync } from 'fs';
@@ -82,9 +83,7 @@ async function clearDatabase() {
 }
 
 function makeDate(daysFromNow: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() + daysFromNow);
-  return d.toISOString().slice(0, 10);
+  return addDays(todayIn(), daysFromNow);
 }
 
 function makeTimestamp(daysFromNow: number, hoursOffset = 0): Date {
@@ -503,7 +502,7 @@ async function seed() {
       date.setDate(today.getDate() + d);
       records.push({
         room_id: room.id,
-        date: date.toISOString().slice(0, 10),
+        date: toYmd(date),
         status: AvailabilityStatus.AVAILABLE,
       });
     }
@@ -579,6 +578,7 @@ async function seed() {
     source: BookingSource; status: BookingStatus; guestCount: number;
     specialRequests?: string; internalNotes?: string;
     cancelledDaysAgo?: number; cancellationReason?: string;
+    depositPaid?: boolean;
   }
 
   const bookingDefs: BookingDef[] = [
@@ -599,11 +599,15 @@ async function seed() {
 
     // Currently checked in
     { roomIdx: 0, guestIdx: 0, checkIn: -1, checkOut: 3, source: BookingSource.DIRECT, status: BookingStatus.CHECKED_IN, guestCount: 2, specialRequests: 'Sea-facing room please', internalNotes: 'Returning guest - 5th stay' },
-    { roomIdx: 1, guestIdx: 14, checkIn: -2, checkOut: 2, source: BookingSource.AIRBNB, status: BookingStatus.CHECKED_IN, guestCount: 1 },
+    { roomIdx: 1, guestIdx: 14, checkIn: -2, checkOut: 0, source: BookingSource.AIRBNB, status: BookingStatus.CHECKED_IN, guestCount: 1 },
     { roomIdx: 3, guestIdx: 6, checkIn: -1, checkOut: 4, source: BookingSource.DIRECT, status: BookingStatus.CHECKED_IN, guestCount: 2, specialRequests: 'Fresh flowers and chocolates', internalNotes: 'VIP - complimentary breakfast' },
     { roomIdx: 5, guestIdx: 10, checkIn: 0, checkOut: 5, source: BookingSource.PHONE, status: BookingStatus.CHECKED_IN, guestCount: 2, specialRequests: 'Anniversary celebration - cake at check-in' },
-    { roomIdx: 7, guestIdx: 18, checkIn: -1, checkOut: 2, source: BookingSource.WALK_IN, status: BookingStatus.CHECKED_IN, guestCount: 2 },
+    { roomIdx: 7, guestIdx: 18, checkIn: -1, checkOut: 0, source: BookingSource.WALK_IN, status: BookingStatus.CHECKED_IN, guestCount: 2 },
     { roomIdx: 10, guestIdx: 17, checkIn: 0, checkOut: 3, source: BookingSource.DIRECT, status: BookingStatus.CHECKED_IN, guestCount: 1, internalNotes: 'Monthly business guest' },
+
+    // Arriving today, not yet checked in: one with the deposit paid, one still owing it
+    { roomIdx: 2, guestIdx: 11, checkIn: 0, checkOut: 2, source: BookingSource.DIRECT, status: BookingStatus.CONFIRMED, guestCount: 2, depositPaid: true },
+    { roomIdx: 4, guestIdx: 12, checkIn: 0, checkOut: 3, source: BookingSource.PHONE, status: BookingStatus.CONFIRMED, guestCount: 2, depositPaid: false, specialRequests: 'Arriving after 17:00' },
 
     // Confirmed future bookings
     { roomIdx: 0, guestIdx: 5, checkIn: 5, checkOut: 10, source: BookingSource.BOOKING_COM, status: BookingStatus.CONFIRMED, guestCount: 2 },
@@ -650,6 +654,7 @@ async function seed() {
       nights,
       total_price: rate * nights,
       nightly_rate: rate,
+      deposit_amount: Math.round(rate * nights * 0.5 * 100) / 100,
       currency: 'ZAR',
       status: b.status,
       source: b.source,
@@ -685,7 +690,7 @@ async function seed() {
       paymentDefs.push({ bookingIdx: payIdx, type: 'DEPOSIT', status: 'COMPLETED', provider: pick(['PAYFAST', 'EFT']), paidDaysAgo: Math.abs(bDef.checkIn) + 3 });
       paymentDefs.push({ bookingIdx: payIdx, type: 'BALANCE', status: 'PENDING', provider: 'PAYFAST' });
     } else if (bDef.status === BookingStatus.CONFIRMED) {
-      if (payIdx % 2 === 0) {
+      if (bDef.depositPaid ?? payIdx % 2 === 0) {
         paymentDefs.push({ bookingIdx: payIdx, type: 'DEPOSIT', status: 'COMPLETED', provider: 'PAYFAST', paidDaysAgo: 2 });
       } else {
         paymentDefs.push({ bookingIdx: payIdx, type: 'DEPOSIT', status: 'PENDING', provider: 'PAYFAST' });
@@ -716,9 +721,9 @@ async function seed() {
       property_id: property.id,
       amount: Math.round(amount * 100) / 100,
       currency: 'ZAR',
-      payment_type: pd.type as any,
-      status: pd.status as any,
-      provider: pd.provider as any,
+      payment_type: pd.type.toLowerCase() as any,
+      status: pd.status.toLowerCase() as any,
+      provider: pd.provider.toLowerCase() as any,
       provider_ref: pd.status === 'COMPLETED' ? `PF-${Date.now()}-${randomInt(1000, 9999)}` : undefined,
       eft_reference: pd.provider === 'EFT' ? `EFT-POS-${String(eftCounter++).padStart(3, '0')}` : undefined,
       eft_confirmed_by: pd.provider === 'EFT' && pd.status === 'COMPLETED' ? manager.id : undefined,
@@ -1101,7 +1106,7 @@ async function seed() {
     const booking = allBookings[cb.idx];
     // Find the deposit payment for this booking
     const depositPayment = await paymentRepo.findOne({
-      where: { booking_id: booking.id, payment_type: 'DEPOSIT' as any, status: 'COMPLETED' as any },
+      where: { booking_id: booking.id, payment_type: 'deposit' as any, status: 'completed' as any },
     });
     if (!depositPayment) continue;
 
@@ -1129,7 +1134,7 @@ async function seed() {
   // Add a pending refund for a service issue
   const serviceRefundBooking = allBookings[9]; // checked-out booking
   const servicePayment = await paymentRepo.findOne({
-    where: { booking_id: serviceRefundBooking.id, payment_type: 'DEPOSIT' as any, status: 'COMPLETED' as any },
+    where: { booking_id: serviceRefundBooking.id, payment_type: 'deposit' as any, status: 'completed' as any },
   });
   if (servicePayment) {
     await refundRepo.save(refundRepo.create({
@@ -1153,7 +1158,7 @@ async function seed() {
   const noShowIdx = bookingDefs.findIndex(b => b.status === BookingStatus.NO_SHOW);
   const noShowBooking = noShowIdx >= 0 ? allBookings[noShowIdx] : undefined;
   const noShowPayment = noShowBooking ? await paymentRepo.findOne({
-    where: { booking_id: noShowBooking.id, status: 'COMPLETED' as any },
+    where: { booking_id: noShowBooking.id, status: 'completed' as any },
   }) : null;
   if (noShowBooking && noShowPayment) {
     await refundRepo.save(refundRepo.create({
@@ -1643,6 +1648,7 @@ async function seed() {
       due_date: task.due_date,
       assigned_to: task.assigned_to || null,
       completed_at: task.completed_at || null,
+      created_at: task.completed_at ? new Date(task.completed_at.getTime() - randomInt(30, 120) * 60_000) : makeTimestamp(-1),
       notes: task.notes || null,
       blocks_room: task.blocks_room || false,
       estimated_cost: task.estimated_cost || null,
@@ -2443,8 +2449,8 @@ async function seed() {
   // 18 months of past bookings + payments + availability so year-over-year,
   // occupancy, revenue, KPI, tax, and tourism-levy monthly reports all have data.
 
-  const histToday = new Date();
-  histToday.setHours(0, 0, 0, 0);
+  const [histY, histM, histD] = todayIn().split('-').map(Number);
+  const histToday = new Date(histY, histM - 1, histD);
 
   // Past availability records – 550 days back (~18 months) for all rooms
   const histStartDate = new Date(histToday);
@@ -2456,7 +2462,7 @@ async function seed() {
     while (d < histToday) {
       histAvailBatch.push({
         room_id: room.id,
-        date: d.toISOString().slice(0, 10),
+        date: toYmd(d),
         status: AvailabilityStatus.AVAILABLE,
       });
       d.setDate(d.getDate() + 1);
@@ -2504,8 +2510,8 @@ async function seed() {
       histRIdx++;
       histGIdx++;
 
-      const ciStr = checkInDate.toISOString().slice(0, 10);
-      const coStr = checkOutDate.toISOString().slice(0, 10);
+      const ciStr = toYmd(checkInDate);
+      const coStr = toYmd(checkOutDate);
 
       const hb = await bookingRepo.save({
         property_id: property.id,
@@ -2538,9 +2544,9 @@ async function seed() {
         property_id: property.id,
         amount: Math.round(total * 0.5 * 100) / 100,
         currency: 'ZAR',
-        payment_type: 'DEPOSIT' as any,
-        status: 'COMPLETED' as any,
-        provider: pick(['PAYFAST', 'EFT', 'CARD_MANUAL']),
+        payment_type: 'deposit' as any,
+        status: 'completed' as any,
+        provider: pick(['payfast', 'eft', 'card_manual']) as any,
         provider_ref: `PF-H-${Date.now()}-${randomInt(1000, 9999)}`,
         paid_at: depositDate,
       } as any));
@@ -2551,9 +2557,9 @@ async function seed() {
         property_id: property.id,
         amount: Math.round(total * 0.5 * 100) / 100,
         currency: 'ZAR',
-        payment_type: 'BALANCE' as any,
-        status: 'COMPLETED' as any,
-        provider: pick(['PAYFAST', 'EFT', 'CASH']),
+        payment_type: 'balance' as any,
+        status: 'completed' as any,
+        provider: pick(['payfast', 'eft', 'cash']) as any,
         provider_ref: `PF-H-${Date.now()}-${randomInt(1000, 9999)}`,
         paid_at: checkInDate,
       } as any));
@@ -2599,6 +2605,16 @@ async function seed() {
     }
   }
   console.log(`Created ${histBookingCount} historical bookings | ${histPaymentCount} payments | ${histLevyCount} levy records`);
+
+  // Stay counts come from the checked-out bookings, so lists, reports and the repeat-guest flag agree.
+  await ds.query(`UPDATE guests SET total_stays = 0, total_revenue = 0, last_stay_date = NULL`);
+  await ds.query(
+    `UPDATE guests g
+        SET total_stays = s.stays, total_revenue = s.revenue, last_stay_date = s.last_stay
+       FROM (SELECT guest_id, COUNT(*) AS stays, SUM(total_price) AS revenue, MAX(check_out) AS last_stay
+               FROM bookings WHERE status = 'checked_out' GROUP BY guest_id) s
+      WHERE g.id = s.guest_id`,
+  );
 
   // ─── SUMMARY ───
   console.log('\n════════════════════════════════════════');

@@ -8,6 +8,7 @@ import { Repository } from 'typeorm';
 import { PromoCode, DiscountType } from './entities/promo-code.entity';
 import { Property } from '../properties/entities/property.entity';
 import { CreatePromoCodeDto, UpdatePromoCodeDto } from './dto/promo-code.dto';
+import { todayIn } from '../../common/dates';
 
 @Injectable()
 export class PromosService {
@@ -96,7 +97,8 @@ export class PromosService {
 
     if (!promo) return { valid: false, reason: 'Invalid promo code' };
 
-    const today = new Date().toISOString().split('T')[0];
+    const property = await this.propertiesRepo.findOne({ where: { id: propertyId }, select: ['id', 'timezone'] });
+    const today = todayIn(property?.timezone);
     if (promo.valid_from && today < promo.valid_from) {
       return { valid: false, reason: 'Promo code is not yet active' };
     }

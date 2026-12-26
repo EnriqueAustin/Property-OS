@@ -15,6 +15,7 @@ import { CSV_REPORT_TYPES, PDF_REPORT_TYPES, PdfReportService } from './pdf-repo
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
+import { todayIn } from '../../common/dates';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -33,7 +34,7 @@ export function validateExportParams(
   }
   // outstanding-balances is point-in-time and takes no date range.
   if (type === 'outstanding-balances' && !startDate && !endDate) {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = todayIn();
     return { start: today, end: today };
   }
   if (

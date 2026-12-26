@@ -7,6 +7,7 @@ import { DataSource, Repository } from 'typeorm';
 import { SmartAlert, AlertType, AlertSeverity, AlertStatus } from './entities/smart-alert.entity';
 import { AlertSettings } from './entities/alert-settings.entity';
 import { Property } from '../properties/entities/property.entity';
+import { addDays, todayIn } from '../../common/dates';
 
 export const ALERT_CREATED_EVENT = 'alert.created';
 
@@ -63,11 +64,14 @@ export class AlertsService {
     return { created };
   }
 
+  private async propertyToday(propertyId: string): Promise<string> {
+    const property = await this.propertiesRepo.findOne({ where: { id: propertyId }, select: ['id', 'timezone'] });
+    return todayIn(property?.timezone);
+  }
+
   private async checkLowOccupancy(propertyId: string, settings: AlertSettings) {
-    const today = new Date().toISOString().slice(0, 10);
-    const endDate = new Date();
-    endDate.setDate(endDate.getDate() + settings.low_occupancy_lookahead_days);
-    const end = endDate.toISOString().slice(0, 10);
+    const today = await this.propertyToday(propertyId);
+    const end = addDays(today, settings.low_occupancy_lookahead_days);
 
     const result = await this.dataSource.query(
       `SELECT
@@ -148,10 +152,8 @@ export class AlertsService {
   }
 
   private async suggestPricing(propertyId: string, settings: AlertSettings) {
-    const today = new Date().toISOString().slice(0, 10);
-    const weekEnd = new Date();
-    weekEnd.setDate(weekEnd.getDate() + 7);
-    const end = weekEnd.toISOString().slice(0, 10);
+    const today = await this.propertyToday(propertyId);
+    const end = addDays(today, 7);
 
     const result = await this.dataSource.query(
       `SELECT

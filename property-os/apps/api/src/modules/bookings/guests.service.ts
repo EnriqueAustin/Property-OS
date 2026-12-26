@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Guest } from './entities/guest.entity';
 import { Booking } from './entities/booking.entity';
+import { toYmd } from '../../common/dates';
 import { UpdateGuestDto } from './dto/guest.dto';
 import {
   csvSafe,
@@ -35,6 +36,7 @@ export class GuestsService {
       .createQueryBuilder('g')
       .leftJoin('bookings', 'b', 'b.guest_id = g.id AND b.property_id = g.property_id')
       .addSelect('COUNT(b.id)', 'booking_count')
+      .addSelect("COUNT(b.id) FILTER (WHERE b.status = 'checked_out')", 'stay_count')
       .addSelect('COALESCE(SUM(b.total_price), 0)', 'total_spent')
       .where('g.property_id = :propertyId', { propertyId })
       .groupBy('g.id');
@@ -64,7 +66,8 @@ export class GuestsService {
       ...toStaffGuest(guest),
       bookingCount: parseInt(raw.raw[i]?.booking_count || '0', 10),
       totalSpent: parseFloat(raw.raw[i]?.total_spent || '0'),
-      isRepeatGuest: parseInt(raw.raw[i]?.booking_count || '0', 10) > 1,
+      stayCount: parseInt(raw.raw[i]?.stay_count || '0', 10),
+      isRepeatGuest: parseInt(raw.raw[i]?.stay_count || '0', 10) >= 2,
     }));
 
     return {
@@ -150,11 +153,7 @@ export class GuestsService {
     for (let i = 0; i < guests.entities.length; i++) {
       const g = guests.entities[i];
       const r = guests.raw[i];
-      const lastStay = r.last_stay
-        ? r.last_stay instanceof Date
-          ? r.last_stay.toISOString().slice(0, 10)
-          : String(r.last_stay).slice(0, 10)
-        : '';
+      const lastStay = r.last_stay ? toYmd(r.last_stay) : '';
       rows.push([
         csvSafe(g.first_name),
         csvSafe(g.last_name),

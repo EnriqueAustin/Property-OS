@@ -74,9 +74,11 @@ export class PropertiesController {
   @Get(':propertyId/dashboard')
   @UseGuards(PropertyGuard)
   async dashboard(
+    @Request() req,
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
   ) {
-    return this.propertiesService.getDashboard(propertyId);
+    const canViewMoney = req.propertyUser?.hasPermission(Permission.PAYMENTS_VIEW) === true;
+    return this.propertiesService.getDashboard(propertyId, { canViewMoney });
   }
 
   @Get(':propertyId/settings/booking')

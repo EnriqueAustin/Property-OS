@@ -15,6 +15,85 @@ import { UpdatePropertyDto } from './dto/update-property.dto';
 import { UpdateBookingSettingsDto } from './dto/booking-settings.dto';
 import { CacheService } from '../../common/cache/cache.service';
 import { slugify } from './utils/slugify';
+import { addDays, todayIn } from '../../common/dates';
+import { computeLedgers } from '../payments/utils/ledger';
+import { fromCents, toCents } from '../payments/utils/money';
+
+/** Shared by the dashboard and the portfolio so both count the same check-ins. */
+export const ARRIVAL_STATUSES = ['confirmed', 'checked_in'];
+const DEPARTURE_STATUSES = ['checked_in', 'checked_out'];
+
+interface TodayRow {
+  id: string;
+  reference_number: string;
+  check_in: string;
+  check_out: string;
+  nights: number;
+  guest_count: number;
+  status: string;
+  total_price: string | number;
+  deposit_amount: string | number;
+  expected_arrival_time: string | null;
+  online_check_in_completed: boolean;
+  room_id: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  phone: string | null;
+  room_name: string | null;
+}
+
+export interface TodayItem {
+  bookingId: string;
+  reference: string;
+  guestName: string;
+  guestPhone: string | null;
+  roomName: string | null;
+  checkIn: string;
+  checkOut: string;
+  nights: number;
+  guestCount: number;
+  status: string;
+  balanceDue: number | null;
+  depositDue: number | null;
+  onlineCheckInCompleted: boolean;
+  expectedArrivalTime: string | null;
+  roomReady: boolean;
+}
+
+export interface DashboardResult {
+  property: { id: string; name: string };
+  kpis: {
+    occupancy_rate: number;
+    revenue_mtd: number | null;
+    todays_checkins: number;
+    todays_checkouts: number;
+    total_bookings: number;
+  };
+  revenue: { amount: number; periodStart: string; periodEnd: string; basis: 'payments_received' } | null;
+  today: { date: string; arrivals: TodayItem[]; departures: TodayItem[]; inHouse: TodayItem[] };
+  next7: Array<{ date: string; occupied: number; totalRooms: number }>;
+  attention: { pendingDeposits: number; unpaidInHouse: number; roomsToClean: number };
+  todays_activity: Array<{
+    bookingId: string;
+    reference: string;
+    guestName: string;
+    roomName: string | null;
+    type: 'check_in' | 'check_out';
+    status: string;
+  }>;
+  booking_sources: Array<{ source: string; count: number; revenue: number | null }>;
+  recent_bookings: Array<{
+    id: string;
+    reference: string;
+    guestName: string;
+    roomName: string | null;
+    checkIn: string;
+    checkOut: string;
+    status: string;
+    totalPrice: number | null;
+    source: string;
+  }>;
+}
 
 @Injectable()
 export class PropertiesService {
@@ -82,9 +161,10 @@ export class PropertiesService {
     return this.propertiesRepository.save(property);
   }
 
-  async getDashboard(propertyId: string) {
-    const cacheKey = `dashboard:${propertyId}`;
-    const cached = await this.cache.get(cacheKey);
+  async getDashboard(propertyId: string, opts: { canViewMoney?: boolean } = {}) {
+    const canViewMoney = opts.canViewMoney === true;
+    const cacheKey = `dashboard:${propertyId}:${canViewMoney ? 'money' : 'nomoney'}`;
+    const cached = await this.cache.get<DashboardResult>(cacheKey);
     if (cached) return cached;
 
     const property = await this.propertiesRepository.findOne({
@@ -92,11 +172,9 @@ export class PropertiesService {
     });
     if (!property) throw new NotFoundException('Property not found');
 
-    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Johannesburg' });
+    const today = todayIn(property.timezone);
     const monthStart = today.slice(0, 7) + '-01';
-    const monthEnd = today;
 
-    // Occupancy rate for current month
     const occupancyResult = await this.dataSource.query(
       `SELECT
         COUNT(CASE WHEN ra.status = 'booked' THEN 1 END) AS booked,
@@ -105,85 +183,117 @@ export class PropertiesService {
        JOIN rooms r ON ra.room_id = r.id
        WHERE r.property_id = $1
          AND ra.date BETWEEN $2 AND $3`,
-      [propertyId, monthStart, monthEnd],
+      [propertyId, monthStart, today],
     );
     const booked = parseInt(occupancyResult[0]?.booked || '0', 10);
     const total = parseInt(occupancyResult[0]?.total || '1', 10);
     const occupancyRate = total > 0 ? Math.round((booked / total) * 1000) / 10 : 0;
 
-    // Revenue MTD (payments first, fall back to booking value)
     const revenueResult = await this.dataSource.query(
       `SELECT COALESCE(SUM(p.amount), 0) AS revenue
        FROM payments p
        WHERE p.property_id = $1
          AND p.status = 'completed'
-         AND p.paid_at >= $2`,
-      [propertyId, monthStart],
+         AND p.payment_type != 'refund'
+         AND p.paid_at >= $2::date
+         AND p.paid_at < ($3::date + INTERVAL '1 day')`,
+      [propertyId, monthStart, today],
     );
-    const paymentRevenue = parseFloat(revenueResult[0]?.revenue || '0');
+    const revenueMtd = parseFloat(revenueResult[0]?.revenue || '0');
 
-    let revenueMtd = paymentRevenue;
-    if (revenueMtd === 0) {
-      const bookingRevenueResult = await this.dataSource.query(
-        `SELECT COALESCE(SUM(b.total_price), 0) AS revenue
-         FROM bookings b
-         WHERE b.property_id = $1
-           AND b.status NOT IN ('cancelled', 'no_show')
-           AND b.check_in >= $2`,
-        [propertyId, monthStart],
-      );
-      revenueMtd = parseFloat(bookingRevenueResult[0]?.revenue || '0');
-    }
-
-    // Today's check-ins and check-outs
-    const todayActivity = await this.dataSource.query(
+    const todayRows: TodayRow[] = await this.dataSource.query(
       `SELECT
-        b.id, b.reference_number, b.check_in, b.check_out, b.status,
-        b.total_price, b.source,
-        g.first_name, g.last_name,
+        b.id, b.reference_number, b.check_in::text AS check_in, b.check_out::text AS check_out,
+        b.nights, b.guest_count, b.status, b.total_price, b.deposit_amount,
+        b.expected_arrival_time, b.online_check_in_completed, b.room_id,
+        g.first_name, g.last_name, g.phone,
         r.name AS room_name
        FROM bookings b
        LEFT JOIN guests g ON b.guest_id = g.id
        LEFT JOIN rooms r ON b.room_id = r.id
        WHERE b.property_id = $1
-         AND b.status NOT IN ('cancelled', 'no_show')
-         AND (b.check_in = $2 OR b.check_out = $2)
-       ORDER BY b.check_in`,
+         AND (
+           (b.check_in = $2 AND b.status = ANY($3))
+           OR (b.check_out = $2 AND b.status = ANY($4))
+           OR b.status = 'checked_in'
+         )
+       ORDER BY b.check_in, b.created_at`,
+      [propertyId, today, ARRIVAL_STATUSES, DEPARTURE_STATUSES],
+    );
+
+    const arrivalRows = todayRows.filter((b) => b.check_in === today && ARRIVAL_STATUSES.includes(b.status));
+    const departureRows = todayRows.filter((b) => b.check_out === today && DEPARTURE_STATUSES.includes(b.status));
+    const inHouseRows = todayRows.filter((b) => b.status === 'checked_in');
+
+    const ledgers = await computeLedgers(this.dataSource, propertyId, todayRows.map((b) => ({ id: b.id, total_price: b.total_price })));
+    const notReadyRoomIds = await this.roomsNeedingClean(propertyId, today);
+
+    const toTodayItem = (b: TodayRow) => {
+      const ledger = ledgers[b.id];
+      const depositDueCents = Math.max(0, toCents(b.deposit_amount) - (ledger?.paidCents ?? 0) + (ledger?.refundedCents ?? 0));
+      return {
+        bookingId: b.id,
+        reference: b.reference_number,
+        guestName: [b.first_name, b.last_name].filter(Boolean).join(' ') || 'Unknown',
+        guestPhone: b.phone ?? null,
+        roomName: b.room_name ?? null,
+        checkIn: b.check_in,
+        checkOut: b.check_out,
+        nights: b.nights,
+        guestCount: b.guest_count,
+        status: b.status,
+        balanceDue: canViewMoney ? fromCents(Math.max(0, ledger?.balanceCents ?? 0)) : null,
+        depositDue: canViewMoney ? fromCents(depositDueCents) : null,
+        onlineCheckInCompleted: !!b.online_check_in_completed,
+        expectedArrivalTime: b.expected_arrival_time ?? null,
+        roomReady: b.room_id ? !notReadyRoomIds.has(b.room_id) : false,
+      };
+    };
+
+    const unpaidInHouse = inHouseRows.filter((b) => (ledgers[b.id]?.balanceCents ?? 0) > 0).length;
+
+    const pendingDepositsResult = await this.dataSource.query(
+      `SELECT COUNT(*) AS cnt
+       FROM bookings b
+       WHERE b.property_id = $1
+         AND b.status IN ('pending', 'confirmed')
+         AND b.check_in >= $2
+         AND b.deposit_amount > 0
+         AND b.deposit_amount > COALESCE((
+           SELECT SUM(CASE WHEN p.payment_type = 'refund' THEN -p.amount ELSE p.amount END)
+           FROM payments p
+           WHERE p.booking_id = b.id AND p.status = 'completed'
+         ), 0)`,
       [propertyId, today],
     );
 
-    const toDateStr = (d: any) => d instanceof Date ? d.toISOString().slice(0, 10) : String(d).slice(0, 10);
-    const todayCheckIns = todayActivity.filter((a: any) => toDateStr(a.check_in) === today);
-    const todayCheckOuts = todayActivity.filter((a: any) => toDateStr(a.check_out) === today);
+    const next7 = await this.nextSevenDays(propertyId, today);
 
-    // Total bookings this month
     const bookingCountResult = await this.dataSource.query(
       `SELECT COUNT(*) AS cnt
        FROM bookings
        WHERE property_id = $1
          AND status NOT IN ('cancelled', 'no_show')
-         AND created_at >= $2`,
+         AND created_at >= $2::date`,
       [propertyId, monthStart],
     );
     const totalBookings = parseInt(bookingCountResult[0]?.cnt || '0', 10);
 
-    // Booking sources this month
     const sourcesResult = await this.dataSource.query(
       `SELECT source, COUNT(*) AS count,
               COALESCE(SUM(total_price), 0) AS revenue
        FROM bookings
        WHERE property_id = $1
          AND status NOT IN ('cancelled', 'no_show')
-         AND created_at >= $2
+         AND created_at >= $2::date
        GROUP BY source
        ORDER BY count DESC`,
       [propertyId, monthStart],
     );
 
-    // Recent bookings (last 10)
     const recentBookings = await this.dataSource.query(
       `SELECT
-        b.id, b.reference_number, b.check_in, b.check_out,
+        b.id, b.reference_number, b.check_in::text AS check_in, b.check_out::text AS check_out,
         b.status, b.total_price, b.source, b.created_at,
         g.first_name, g.last_name,
         r.name AS room_name
@@ -196,101 +306,182 @@ export class PropertiesService {
       [propertyId],
     );
 
-    const result = {
+    const arrivals = arrivalRows.map(toTodayItem);
+    const departures = departureRows.map(toTodayItem);
+    const guestName = (a: { first_name?: string | null; last_name?: string | null }) =>
+      [a.first_name, a.last_name].filter(Boolean).join(' ') || 'Unknown';
+
+    const result: DashboardResult = {
       property: { id: property.id, name: property.name },
       kpis: {
         occupancy_rate: occupancyRate,
-        revenue_mtd: revenueMtd,
-        todays_checkins: todayCheckIns.length,
-        todays_checkouts: todayCheckOuts.length,
+        revenue_mtd: canViewMoney ? revenueMtd : null,
+        todays_checkins: arrivals.length,
+        todays_checkouts: departures.length,
         total_bookings: totalBookings,
       },
-      todays_activity: todayActivity.map((a: any) => ({
-        bookingId: a.id,
-        reference: a.reference_number,
-        guestName: `${a.first_name} ${a.last_name}`,
-        roomName: a.room_name,
-        type: toDateStr(a.check_in) === today ? 'check_in' : 'check_out',
-        status: a.status,
-      })),
+      revenue: canViewMoney
+        ? { amount: revenueMtd, periodStart: monthStart, periodEnd: today, basis: 'payments_received' }
+        : null,
+      today: {
+        date: today,
+        arrivals,
+        departures,
+        inHouse: inHouseRows.map(toTodayItem),
+      },
+      next7,
+      attention: {
+        pendingDeposits: parseInt(pendingDepositsResult[0]?.cnt || '0', 10),
+        unpaidInHouse,
+        roomsToClean: notReadyRoomIds.size,
+      },
+      todays_activity: [
+        ...arrivalRows.map((a) => ({
+          bookingId: a.id,
+          reference: a.reference_number,
+          guestName: guestName(a),
+          roomName: a.room_name,
+          type: 'check_in' as const,
+          status: a.status,
+        })),
+        ...departureRows.map((a) => ({
+          bookingId: a.id,
+          reference: a.reference_number,
+          guestName: guestName(a),
+          roomName: a.room_name,
+          type: 'check_out' as const,
+          status: a.status,
+        })),
+      ],
       booking_sources: sourcesResult.map((s: any) => ({
         source: s.source,
         count: parseInt(s.count, 10),
-        revenue: parseFloat(s.revenue),
+        revenue: canViewMoney ? parseFloat(s.revenue) : null,
       })),
       recent_bookings: recentBookings.map((b: any) => ({
         id: b.id,
         reference: b.reference_number,
-        guestName: `${b.first_name} ${b.last_name}`,
+        guestName: guestName(b),
         roomName: b.room_name,
         checkIn: b.check_in,
         checkOut: b.check_out,
         status: b.status,
-        totalPrice: parseFloat(b.total_price),
+        totalPrice: canViewMoney ? parseFloat(b.total_price) : null,
         source: b.source,
       })),
     };
 
-    await this.cache.set(cacheKey, result, 120);
+    await this.cache.set(cacheKey, result, 30);
     return result;
+  }
+
+  private async roomsNeedingClean(propertyId: string, today: string): Promise<Set<string>> {
+    const rows = await this.dataSource.query(
+      `SELECT DISTINCT room_id
+       FROM housekeeping_tasks
+       WHERE property_id = $1
+         AND task_type = 'checkout_clean'
+         AND status IN ('pending', 'in_progress')
+         AND due_date <= $2
+         AND room_id IS NOT NULL`,
+      [propertyId, today],
+    );
+    return new Set<string>(rows.map((r: { room_id: string }) => r.room_id));
+  }
+
+  private async nextSevenDays(propertyId: string, today: string) {
+    const totalRoomsRows = await this.dataSource.query(
+      `SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = $1 AND is_active = true`,
+      [propertyId],
+    );
+    const totalRooms = parseInt(totalRoomsRows[0]?.cnt || '0', 10);
+
+    const rows = await this.dataSource.query(
+      `SELECT ra.date::text AS date, COUNT(*) AS occupied
+       FROM room_availability ra
+       JOIN rooms r ON ra.room_id = r.id
+       WHERE r.property_id = $1
+         AND r.is_active = true
+         AND ra.status = 'booked'
+         AND ra.date >= $2 AND ra.date <= $3
+       GROUP BY ra.date`,
+      [propertyId, today, addDays(today, 6)],
+    );
+    const occupiedByDate = new Map<string, number>(rows.map((r: { date: string; occupied: string }) => [r.date, parseInt(r.occupied, 10)]));
+    return Array.from({ length: 7 }, (_, i) => {
+      const date = addDays(today, i);
+      return { date, occupied: occupiedByDate.get(date) ?? 0, totalRooms };
+    });
   }
 
   async getPortfolioOverview(userId: string) {
     const properties = await this.listForUser(userId);
     if (properties.length === 0) return { properties: [], totals: { revenue_mtd: 0, total_bookings: 0, avg_occupancy: 0 } };
 
-    const ids = properties.map((p) => p.id);
-    const today = new Date().toISOString().slice(0, 10);
-    const monthStart = today.slice(0, 7) + '-01';
+    const byToday = new Map<string, string[]>();
+    for (const p of properties) {
+      const day = todayIn(p.timezone);
+      byToday.set(day, [...(byToday.get(day) ?? []), p.id]);
+    }
 
-    const revenueRows = await this.dataSource.query(
-      `SELECT p.property_id, COALESCE(SUM(p.amount), 0) AS revenue
-       FROM payments p
-       WHERE p.property_id = ANY($1)
-         AND p.status = 'completed'
-         AND p.paid_at >= $2
-       GROUP BY p.property_id`,
-      [ids, monthStart],
-    );
-    const revenueMap = new Map<string, number>(revenueRows.map((r: any) => [r.property_id, parseFloat(r.revenue)]));
+    const revenueMap = new Map<string, number>();
+    const bookingMap = new Map<string, number>();
+    const occMap = new Map<string, { booked: number; total: number }>();
+    const checkinMap = new Map<string, number>();
 
-    const bookingRows = await this.dataSource.query(
-      `SELECT property_id, COUNT(*) AS cnt
-       FROM bookings
-       WHERE property_id = ANY($1)
-         AND status NOT IN ('cancelled', 'no_show')
-         AND created_at >= $2
-       GROUP BY property_id`,
-      [ids, monthStart],
-    );
-    const bookingMap = new Map<string, number>(bookingRows.map((r: any) => [r.property_id, parseInt(r.cnt, 10)]));
+    for (const [today, ids] of byToday) {
+      const monthStart = today.slice(0, 7) + '-01';
 
-    const occupancyRows = await this.dataSource.query(
-      `SELECT r.property_id,
-              COUNT(CASE WHEN ra.status = 'booked' THEN 1 END) AS booked,
-              COUNT(*) AS total
-       FROM room_availability ra
-       JOIN rooms r ON ra.room_id = r.id
-       WHERE r.property_id = ANY($1)
-         AND ra.date BETWEEN $2 AND $3
-       GROUP BY r.property_id`,
-      [ids, monthStart, today],
-    );
-    const occMap = new Map<string, { booked: number; total: number }>(occupancyRows.map((r: any) => [r.property_id, {
-      booked: parseInt(r.booked, 10),
-      total: parseInt(r.total, 10),
-    }]));
+      const revenueRows = await this.dataSource.query(
+        `SELECT p.property_id, COALESCE(SUM(p.amount), 0) AS revenue
+         FROM payments p
+         WHERE p.property_id = ANY($1)
+           AND p.status = 'completed'
+           AND p.payment_type != 'refund'
+           AND p.paid_at >= $2::date
+           AND p.paid_at < ($3::date + INTERVAL '1 day')
+         GROUP BY p.property_id`,
+        [ids, monthStart, today],
+      );
+      revenueRows.forEach((r: any) => revenueMap.set(r.property_id, parseFloat(r.revenue)));
 
-    const checkinsRows = await this.dataSource.query(
-      `SELECT property_id, COUNT(*) AS cnt
-       FROM bookings
-       WHERE property_id = ANY($1)
-         AND status NOT IN ('cancelled', 'no_show')
-         AND check_in = $2
-       GROUP BY property_id`,
-      [ids, today],
-    );
-    const checkinMap = new Map<string, number>(checkinsRows.map((r: any) => [r.property_id, parseInt(r.cnt, 10)]));
+      const bookingRows = await this.dataSource.query(
+        `SELECT property_id, COUNT(*) AS cnt
+         FROM bookings
+         WHERE property_id = ANY($1)
+           AND status NOT IN ('cancelled', 'no_show')
+           AND created_at >= $2::date
+         GROUP BY property_id`,
+        [ids, monthStart],
+      );
+      bookingRows.forEach((r: any) => bookingMap.set(r.property_id, parseInt(r.cnt, 10)));
+
+      const occupancyRows = await this.dataSource.query(
+        `SELECT r.property_id,
+                COUNT(CASE WHEN ra.status = 'booked' THEN 1 END) AS booked,
+                COUNT(*) AS total
+         FROM room_availability ra
+         JOIN rooms r ON ra.room_id = r.id
+         WHERE r.property_id = ANY($1)
+           AND ra.date BETWEEN $2 AND $3
+         GROUP BY r.property_id`,
+        [ids, monthStart, today],
+      );
+      occupancyRows.forEach((r: any) =>
+        occMap.set(r.property_id, { booked: parseInt(r.booked, 10), total: parseInt(r.total, 10) }),
+      );
+
+      const checkinsRows = await this.dataSource.query(
+        `SELECT property_id, COUNT(*) AS cnt
+         FROM bookings
+         WHERE property_id = ANY($1)
+           AND status = ANY($3)
+           AND check_in = $2
+         GROUP BY property_id`,
+        [ids, today, ARRIVAL_STATUSES],
+      );
+      checkinsRows.forEach((r: any) => checkinMap.set(r.property_id, parseInt(r.cnt, 10)));
+    }
 
     const propertyData = properties.map((prop) => {
       const occ = occMap.get(prop.id);

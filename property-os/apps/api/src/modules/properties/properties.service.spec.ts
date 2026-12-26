@@ -172,29 +172,94 @@ describe('PropertiesService', () => {
   });
 
   describe('getDashboard', () => {
-    it('should return cached data when available', async () => {
+    const today = '2026-03-10';
+    const arrival = {
+      id: 'b-1', reference_number: 'PO-1', check_in: today, check_out: '2026-03-12', nights: 2, guest_count: 2,
+      status: 'confirmed', total_price: '2000.00', deposit_amount: '1000.00', expected_arrival_time: '15:00',
+      online_check_in_completed: false, room_id: 'room-1', first_name: 'Ann', last_name: 'Smith', phone: '0821234567', room_name: 'Room 1',
+    };
+    const inHouse = {
+      ...arrival, id: 'b-2', reference_number: 'PO-2', check_in: '2026-03-08', check_out: today, status: 'checked_in',
+      room_id: 'room-2', room_name: 'Room 2', deposit_amount: '0',
+    };
+
+    function stubQueries() {
+      mockPropertiesRepo.findOne.mockResolvedValue({ ...mockProperty, timezone: 'Africa/Johannesburg' });
+      mockDataSource.query.mockImplementation(async (sql: string) => {
+        if (sql.includes('FROM bookings b') && sql.includes('b.check_out::text AS check_out') && sql.includes('ANY($3)')) return [arrival, inHouse];
+        if (sql.includes('FROM folio_items')) return [];
+        if (sql.includes('FROM payments') && sql.includes('booking_id = ANY')) {
+          return [{ booking_id: 'b-1', payment_type: 'deposit', status: 'completed', amount: '400.00' }];
+        }
+        if (sql.includes('FROM housekeeping_tasks')) return [{ room_id: 'room-2' }];
+        if (sql.includes('FROM rooms WHERE')) return [{ cnt: '5' }];
+        if (sql.includes('FROM payments p') && sql.includes('SUM(p.amount)')) return [{ revenue: '1500' }];
+        if (sql.includes('COUNT(*) AS cnt')) return [{ cnt: '3' }];
+        return [];
+      });
+    }
+
+    beforeEach(() => {
+      mockCache.get.mockResolvedValue(null);
+      mockCache.set.mockClear();
+      mockDataSource.query.mockReset();
+      jest.useFakeTimers({ now: new Date('2026-03-10T08:00:00Z'), doNotFake: ['nextTick', 'setImmediate', 'setTimeout'] });
+    });
+    afterEach(() => jest.useRealTimers());
+
+    it('returns cached data for the same permission level', async () => {
       const cachedDashboard = { property: { id: 'prop-1', name: 'Cached' }, kpis: {} };
       mockCache.get.mockResolvedValue(cachedDashboard);
 
-      const result = await service.getDashboard('prop-1');
+      const result = await service.getDashboard('prop-1', { canViewMoney: true });
 
       expect(result).toEqual(cachedDashboard);
+      expect(mockCache.get).toHaveBeenCalledWith('dashboard:prop-1:money');
       expect(mockDataSource.query).not.toHaveBeenCalled();
     });
 
-    it('should query database and cache result when not cached', async () => {
-      mockCache.get.mockResolvedValue(null);
-      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
-      mockDataSource.query.mockResolvedValue([{ booked: '5', total: '10', revenue: '5000', cnt: '3', source: 'direct', count: '3' }]);
+    it('caches money and no-money views under different keys', async () => {
+      stubQueries();
+      await service.getDashboard('prop-1', { canViewMoney: false });
+      expect(mockCache.set).toHaveBeenCalledWith('dashboard:prop-1:nomoney', expect.any(Object), 30);
+    });
 
-      const result = await service.getDashboard('prop-1');
+    it('builds the today payload with ledger balances, deposits and room readiness', async () => {
+      stubQueries();
 
-      expect(result.property.name).toBe('Seaside Guesthouse');
-      expect(mockCache.set).toHaveBeenCalledWith(
-        'dashboard:prop-1',
-        expect.any(Object),
-        120,
-      );
+      const result = await service.getDashboard('prop-1', { canViewMoney: true });
+
+      expect(result.today.date).toBe(today);
+      expect(result.today.arrivals).toHaveLength(1);
+      expect(result.today.arrivals[0]).toMatchObject({
+        bookingId: 'b-1', balanceDue: 1600, depositDue: 600, roomReady: true, guestName: 'Ann Smith',
+      });
+      expect(result.today.departures.map((d) => d.bookingId)).toEqual(['b-2']);
+      expect(result.today.departures[0].roomReady).toBe(false);
+      expect(result.today.inHouse.map((d) => d.bookingId)).toEqual(['b-2']);
+      expect(result.attention).toEqual({ pendingDeposits: 3, unpaidInHouse: 1, roomsToClean: 1 });
+      expect(result.next7).toHaveLength(7);
+      expect(result.next7[0]).toEqual({ date: today, occupied: 0, totalRooms: 5 });
+      expect(result.kpis.todays_checkins).toBe(1);
+      expect(result.revenue).toEqual({ amount: 1500, periodStart: '2026-03-01', periodEnd: today, basis: 'payments_received' });
+    });
+
+    it('hides every money field without payments:view', async () => {
+      stubQueries();
+
+      const result = await service.getDashboard('prop-1', { canViewMoney: false });
+
+      expect(result.revenue).toBeNull();
+      expect(result.kpis.revenue_mtd).toBeNull();
+      expect(result.today.arrivals[0].balanceDue).toBeNull();
+      expect(result.today.arrivals[0].depositDue).toBeNull();
+      expect(result.recent_bookings.every((b) => b.totalPrice === null)).toBe(true);
+      expect(result.booking_sources.every((b) => b.revenue === null)).toBe(true);
+    });
+
+    it('throws when the property does not exist', async () => {
+      mockPropertiesRepo.findOne.mockResolvedValue(null);
+      await expect(service.getDashboard('prop-1')).rejects.toThrow(NotFoundException);
     });
   });
 });

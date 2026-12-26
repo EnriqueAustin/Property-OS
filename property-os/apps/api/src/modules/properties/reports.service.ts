@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 import { CacheService } from '../../common/cache/cache.service';
 import { computeLedgers } from '../payments/utils/ledger';
 import { fromCents } from '../payments/utils/money';
+import { daysBetween, todayIn, toYmd } from '../../common/dates';
 
 @Injectable()
 export class ReportsService {
@@ -114,7 +115,7 @@ export class ReportsService {
        WHERE p.property_id = $1
          AND p.status = 'completed'
          AND p.payment_type != 'refund'
-         AND p.paid_at BETWEEN $2 AND ($3::date + INTERVAL '1 day')`,
+         AND p.paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day')`,
       [propertyId, startDate, endDate],
     );
 
@@ -138,21 +139,7 @@ export class ReportsService {
        WHERE p.property_id = $1
          AND p.status = 'completed'
          AND p.payment_type != 'refund'
-         AND p.paid_at BETWEEN $2 AND ($3::date + INTERVAL '1 day')
-       GROUP BY period
-       ORDER BY period`,
-      [propertyId, startDate, endDate],
-    );
-
-    const bookingPeriods = await this.dataSource.query(
-      `SELECT
-        ${group.replace('ra.date', 'b.check_in')} AS period,
-        COALESCE(SUM(b.total_price), 0) AS revenue,
-        COUNT(*) AS booking_count
-       FROM bookings b
-       WHERE b.property_id = $1
-         AND b.status NOT IN ('cancelled', 'no_show')
-         AND b.check_in BETWEEN $2 AND $3
+         AND p.paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day')
        GROUP BY period
        ORDER BY period`,
       [propertyId, startDate, endDate],
@@ -167,7 +154,7 @@ export class ReportsService {
        WHERE p.property_id = $1
          AND p.status = 'completed'
          AND p.payment_type != 'refund'
-         AND p.paid_at BETWEEN $2 AND ($3::date + INTERVAL '1 day')
+         AND p.paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day')
        GROUP BY p.provider
        ORDER BY revenue DESC`,
       [propertyId, startDate, endDate],
@@ -178,16 +165,20 @@ export class ReportsService {
 
     return {
       overall: {
-        totalRevenue: paymentRevenue || totalBookingValue,
+        totalRevenue: paymentRevenue,
         paymentRevenue,
-        bookingRevenue: totalBookingValue,
+        periodStart: startDate,
+        periodEnd: endDate,
+        basis: 'payments_received' as const,
+        // Value of stays arriving in the period: not cash received, and not bookings made in the period.
+        bookedValueOfArrivals: totalBookingValue,
+        arrivalsCount: parseInt(bookingRevenue[0]?.booking_count || '0', 10),
         paymentCount: parseInt(overall[0]?.payment_count || '0', 10),
-        bookingCount: parseInt(bookingRevenue[0]?.booking_count || '0', 10),
       },
-      periods: (periods.length > 0 ? periods : bookingPeriods).map((p: any) => ({
+      periods: periods.map((p: any) => ({
         period: p.period,
         revenue: parseFloat(p.revenue),
-        paymentCount: parseInt(p.payment_count || p.booking_count || '0', 10),
+        paymentCount: parseInt(p.payment_count || '0', 10),
       })),
       byProvider: byProvider.map((p: any) => ({
         provider: p.provider,
@@ -212,8 +203,8 @@ export class ReportsService {
         COALESCE(AVG(total_price), 0) AS avg_booking_value
        FROM bookings
        WHERE property_id = $1
-         AND status NOT IN ('cancelled')
-         AND booked_at BETWEEN $2 AND ($3::date + INTERVAL '1 day')
+         AND status NOT IN ('cancelled', 'no_show')
+         AND booked_at >= $2 AND booked_at < ($3::date + INTERVAL '1 day')
        GROUP BY source
        ORDER BY total_revenue DESC`,
       [propertyId, startDate, endDate],
@@ -232,36 +223,22 @@ export class ReportsService {
 
     const revenue = await this.dataSource.query(
       `SELECT
-        COALESCE(SUM(CASE WHEN payment_type != 'refund' AND status = 'completed' THEN amount ELSE 0 END), 0) AS gross_revenue,
-        COALESCE(SUM(CASE WHEN payment_type = 'refund' AND status = 'completed' THEN amount ELSE 0 END), 0) AS total_refunds,
-        COALESCE(SUM(CASE WHEN payment_type = 'deposit' AND status = 'completed' THEN amount ELSE 0 END), 0) AS deposits_collected,
-        COALESCE(SUM(CASE WHEN payment_type = 'balance' AND status = 'completed' THEN amount ELSE 0 END), 0) AS balances_collected,
-        COALESCE(SUM(CASE WHEN payment_type = 'full' AND status = 'completed' THEN amount ELSE 0 END), 0) AS full_payments,
-        COUNT(CASE WHEN status = 'completed' AND payment_type != 'refund' THEN 1 END) AS completed_count,
-        COUNT(CASE WHEN status = 'failed' THEN 1 END) AS failed_count,
-        COUNT(CASE WHEN status = 'pending' THEN 1 END) AS pending_count
+        COALESCE(SUM(CASE WHEN payment_type != 'refund' AND status = 'completed' AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day') THEN amount ELSE 0 END), 0) AS gross_revenue,
+        COALESCE(SUM(CASE WHEN payment_type = 'refund' AND status = 'completed' AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day') THEN amount ELSE 0 END), 0) AS total_refunds,
+        COALESCE(SUM(CASE WHEN payment_type = 'deposit' AND status = 'completed' AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day') THEN amount ELSE 0 END), 0) AS deposits_collected,
+        COALESCE(SUM(CASE WHEN payment_type = 'balance' AND status = 'completed' AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day') THEN amount ELSE 0 END), 0) AS balances_collected,
+        COALESCE(SUM(CASE WHEN payment_type = 'full' AND status = 'completed' AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day') THEN amount ELSE 0 END), 0) AS full_payments,
+        COUNT(CASE WHEN status = 'completed' AND payment_type != 'refund' AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day') THEN 1 END) AS completed_count,
+        COUNT(CASE WHEN status = 'failed' AND created_at >= $2 AND created_at < ($3::date + INTERVAL '1 day') THEN 1 END) AS failed_count,
+        COUNT(CASE WHEN status = 'pending' AND created_at >= $2 AND created_at < ($3::date + INTERVAL '1 day') THEN 1 END) AS pending_count
        FROM payments
-       WHERE property_id = $1
-         AND created_at BETWEEN $2 AND ($3::date + INTERVAL '1 day')`,
+       WHERE property_id = $1`,
       [propertyId, startDate, endDate],
     );
 
     const r = revenue[0];
-    let grossRevenue = parseFloat(r.gross_revenue);
+    const grossRevenue = parseFloat(r.gross_revenue);
     const totalRefunds = parseFloat(r.total_refunds);
-
-    // If no payment records, fall back to booking values
-    if (grossRevenue === 0) {
-      const bookingFallback = await this.dataSource.query(
-        `SELECT COALESCE(SUM(total_price), 0) AS booking_revenue
-         FROM bookings
-         WHERE property_id = $1
-           AND status NOT IN ('cancelled', 'no_show')
-           AND check_in BETWEEN $2 AND $3`,
-        [propertyId, startDate, endDate],
-      );
-      grossRevenue = parseFloat(bookingFallback[0]?.booking_revenue || '0');
-    }
 
     const netRevenue = grossRevenue - totalRefunds;
     const vatRate = 15;
@@ -269,6 +246,9 @@ export class ReportsService {
     const revenueExVat = Math.round((netRevenue - vatAmount) * 100) / 100;
 
     return {
+      periodStart: startDate,
+      periodEnd: endDate,
+      basis: 'payments_received' as const,
       grossRevenue,
       totalRefunds,
       netRevenue,
@@ -296,7 +276,7 @@ export class ReportsService {
        FROM payments p
        WHERE p.property_id = $1
          AND p.status = 'completed'
-         AND p.paid_at BETWEEN $2 AND ($3::date + INTERVAL '1 day')
+         AND p.paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day')
        GROUP BY period
        ORDER BY period`,
       [propertyId, startDate, endDate],
@@ -378,6 +358,7 @@ export class ReportsService {
   async outstandingBalancesReport(propertyId: string) {
     // B14: same ledger as the booking payment summary (room + folio charges - discounts
     // - payments + refunds), see payments/utils/ledger.ts.
+    const today = await this.propertyToday(propertyId);
     const bookings: Array<{
       id: string;
       reference_number: string;
@@ -385,13 +366,13 @@ export class ReportsService {
       total_price: string;
       currency: string;
     }> = await this.dataSource.query(
-      `SELECT b.id, b.reference_number, b.check_in, b.total_price, b.currency
+      `SELECT b.id, b.reference_number, b.check_in::text AS check_in, b.total_price, b.currency
          FROM bookings b
         WHERE b.property_id = $1
           AND b.status IN ('confirmed', 'pending', 'checked_in')
-          AND (b.check_in >= CURRENT_DATE OR b.status = 'checked_in')
+          AND (b.check_in >= $2 OR b.status = 'checked_in')
         ORDER BY b.check_in ASC`,
-      [propertyId],
+      [propertyId, today],
     );
     const ledgers = await computeLedgers(this.dataSource, propertyId, bookings);
     const results = bookings
@@ -416,10 +397,8 @@ export class ReportsService {
       over30Days: 0,
     };
 
-    const now = new Date();
     for (const r of results) {
-      const checkIn = new Date(r.check_in);
-      const daysUntil = Math.ceil((checkIn.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+      const daysUntil = daysBetween(today, toYmd(r.check_in));
       const balance = Number(r.balance);
       if (daysUntil <= 7) aging.within7Days += balance;
       else if (daysUntil <= 30) aging.within30Days += balance;
@@ -461,7 +440,7 @@ export class ReportsService {
        WHERE property_id = $1
          AND status = 'completed'
          AND payment_type != 'refund'
-         AND paid_at BETWEEN $2 AND ($3::date + INTERVAL '1 day')
+         AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day')
        GROUP BY provider, payment_type
        ORDER BY total_amount DESC`,
       [propertyId, startDate, endDate],
@@ -495,22 +474,16 @@ export class ReportsService {
         SELECT COALESCE(SUM(amount), 0) AS total_revenue
         FROM payments
         WHERE property_id = $1 AND status = 'completed' AND payment_type != 'refund'
-          AND paid_at BETWEEN $2 AND ($3::date + INTERVAL '1 day')
-      ),
-      booking_revenue AS (
-        SELECT COALESCE(SUM(total_price), 0) AS total_booking_value
-        FROM bookings
-        WHERE property_id = $1 AND status NOT IN ('cancelled', 'no_show')
-          AND check_in BETWEEN $2 AND $3
+          AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day')
       ),
       booking_stats AS (
-        SELECT COUNT(*) AS total_bookings
+        SELECT COUNT(*) AS total_bookings, COALESCE(AVG(total_price), 0) AS avg_booking_value
         FROM bookings
-        WHERE property_id = $1 AND status NOT IN ('cancelled')
-          AND booked_at BETWEEN $2 AND ($3::date + INTERVAL '1 day')
+        WHERE property_id = $1 AND status NOT IN ('cancelled', 'no_show')
+          AND booked_at >= $2 AND booked_at < ($3::date + INTERVAL '1 day')
       )
-      SELECT rn.total_nights, rn.nights_sold, rev.total_revenue, br.total_booking_value, bs.total_bookings
-      FROM room_nights rn, revenue rev, booking_revenue br, booking_stats bs`,
+      SELECT rn.total_nights, rn.nights_sold, rev.total_revenue, bs.total_bookings, bs.avg_booking_value
+      FROM room_nights rn, revenue rev, booking_stats bs`,
       [propertyId, startDate, endDate],
     );
 
@@ -518,16 +491,18 @@ export class ReportsService {
     const totalNights = parseInt(r.total_nights || '0', 10);
     const nightsSold = parseInt(r.nights_sold || '0', 10);
     const paymentRevenue = parseFloat(r.total_revenue || '0');
-    const bookingRevenue = parseFloat(r.total_booking_value || '0');
-    const totalRevenue = paymentRevenue || bookingRevenue;
+    const totalRevenue = paymentRevenue;
     const totalBookings = parseInt(r.total_bookings || '0', 10);
 
     const occupancyRate = totalNights > 0 ? Math.round((nightsSold / totalNights) * 1000) / 10 : 0;
     const adr = nightsSold > 0 ? Math.round((totalRevenue / nightsSold) * 100) / 100 : 0;
     const revpar = totalNights > 0 ? Math.round((totalRevenue / totalNights) * 100) / 100 : 0;
-    const avgBookingValue = totalBookings > 0 ? Math.round((totalRevenue / totalBookings) * 100) / 100 : 0;
+    const avgBookingValue = Math.round(parseFloat(r.avg_booking_value || '0') * 100) / 100;
 
     const result = {
+      periodStart: startDate,
+      periodEnd: endDate,
+      revenueBasis: 'payments_received' as const,
       occupancyRate,
       adr,
       revpar,
@@ -569,7 +544,7 @@ export class ReportsService {
         COALESCE(SUM(amount), 0) AS revenue
       FROM payments
       WHERE property_id = $1 AND status = 'completed' AND payment_type != 'refund'
-        AND paid_at BETWEEN $2 AND ($3::date + INTERVAL '1 day')
+        AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day')
       GROUP BY month
       ORDER BY month`;
 
@@ -685,6 +660,11 @@ export class ReportsService {
       default:
         throw new BadRequestException(`Unknown report type: ${type}`);
     }
+  }
+
+  private async propertyToday(propertyId: string): Promise<string> {
+    const rows = await this.dataSource.query('SELECT timezone FROM properties WHERE id = $1', [propertyId]);
+    return todayIn(rows[0]?.timezone);
   }
 
   private toCsv(rows: string[][]): string {

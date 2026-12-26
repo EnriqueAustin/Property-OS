@@ -5,6 +5,7 @@ import { OnEvent } from '@nestjs/event-emitter';
 import { HousekeepingTask, TaskStatus, TaskType, TaskPriority } from './entities/housekeeping-task.entity';
 import { CreateHousekeepingTaskDto, UpdateHousekeepingTaskDto } from './dto/housekeeping-task.dto';
 import { Booking } from '../bookings/entities/booking.entity';
+import { addDays, todayIn } from '../../common/dates';
 
 @Injectable()
 export class HousekeepingService {
@@ -127,7 +128,7 @@ export class HousekeepingService {
   async onCheckout(payload: { bookingId: string }) {
     const booking = await this.bookingsRepo.findOne({
       where: { id: payload.bookingId },
-      relations: ['room'],
+      relations: ['room', 'property'],
     });
     if (!booking || !booking.room_id) return;
 
@@ -145,7 +146,7 @@ export class HousekeepingService {
       booking_id: booking.id,
       task_type: TaskType.CHECKOUT_CLEAN,
       title: `Checkout clean — ${booking.room?.name || 'Room'}`,
-      due_date: new Date().toISOString().slice(0, 10),
+      due_date: todayIn(booking.property?.timezone),
       priority: TaskPriority.HIGH,
       status: TaskStatus.PENDING,
     });
@@ -174,7 +175,7 @@ export class HousekeepingService {
   }
 
   async getPerformanceMetrics(propertyId: string) {
-    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const thirtyDaysAgo = addDays(await this.propertyToday(propertyId), -30);
 
     const completedTasks = await this.tasksRepo
       .createQueryBuilder('t')
@@ -184,6 +185,7 @@ export class HousekeepingService {
       .where('t.property_id = :propertyId', { propertyId })
       .andWhere('t.status = :status', { status: 'completed' })
       .andWhere('t.completed_at IS NOT NULL')
+      .andWhere('t.completed_at >= t.created_at')
       .andWhere('t.due_date >= :since', { since: thirtyDaysAgo })
       .groupBy('t.assigned_to')
       .getRawMany();
@@ -212,6 +214,11 @@ export class HousekeepingService {
         total: parseInt(r.total, 10),
       })),
     };
+  }
+
+  private async propertyToday(propertyId: string): Promise<string> {
+    const rows = await this.dataSource.query('SELECT timezone FROM properties WHERE id = $1', [propertyId]);
+    return todayIn(rows[0]?.timezone);
   }
 
   private async blockRoomForMaintenance(propertyId: string, roomId: string, date: string) {

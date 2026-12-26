@@ -43,3 +43,42 @@ describe('ReportsService.outstandingBalancesReport (B14)', () => {
     expect(report.aging.within7Days).toBe(800);
   });
 });
+
+describe('ReportsService money figures', () => {
+  function makeService(rows: (sql: string) => any[]) {
+    const dataSource: any = { query: jest.fn(async (sql: string) => rows(sql)) };
+    return new ReportsService(dataSource, { get: jest.fn(), set: jest.fn() } as any);
+  }
+
+  it('revenue report counts payments only and says so, even when bookings exist', async () => {
+    const service = makeService((sql) => {
+      if (sql.includes('total_booking_value')) return [{ total_booking_value: '9000', booking_count: '4' }];
+      if (sql.includes('total_revenue')) return [{ total_revenue: '0', payment_count: '0' }];
+      return [];
+    });
+
+    const report = await service.revenueReport('prop-1', '2026-03-01', '2026-03-31');
+
+    expect(report.overall).toMatchObject({
+      totalRevenue: 0,
+      basis: 'payments_received',
+      periodStart: '2026-03-01',
+      periodEnd: '2026-03-31',
+      bookedValueOfArrivals: 9000,
+      arrivalsCount: 4,
+    });
+    expect(report.periods).toEqual([]);
+  });
+
+  it('KPI average booking value is the mean booking price of non-cancelled bookings made in the period', async () => {
+    const service = makeService(() => [
+      { total_nights: '100', nights_sold: '50', total_revenue: '0', total_bookings: '4', avg_booking_value: '1234.567' },
+    ]);
+
+    const kpi: any = await service.kpiReport('prop-1', '2026-03-01', '2026-03-31');
+
+    expect(kpi.avgBookingValue).toBe(1234.57);
+    expect(kpi.totalBookings).toBe(4);
+    expect(kpi.revenueBasis).toBe('payments_received');
+  });
+});

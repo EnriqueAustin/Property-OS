@@ -5,6 +5,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
 import { Property } from '../properties/entities/property.entity';
+import { addDays, todayIn } from '../../common/dates';
 import {
   Notification,
   NotificationChannel,
@@ -65,9 +66,7 @@ export class NotificationsAutomationService {
       if (!settings?.email_pre_arrival && !settings?.whatsapp_check_in_info) continue;
 
       const daysBefore = settings.pre_arrival_days_before || 1;
-      const targetDate = new Date();
-      targetDate.setDate(targetDate.getDate() + daysBefore);
-      const targetDateStr = targetDate.toISOString().split('T')[0]!;
+      const targetDateStr = addDays(todayIn(property.timezone), daysBefore);
 
       const bookings = await this.bookingsRepo.find({
         where: {
@@ -154,9 +153,7 @@ export class NotificationsAutomationService {
       if (!settings?.email_post_stay_review) continue;
 
       const daysAfter = settings.post_stay_days_after || 1;
-      const targetDate = new Date();
-      targetDate.setDate(targetDate.getDate() - daysAfter);
-      const targetDateStr = targetDate.toISOString().split('T')[0]!;
+      const targetDateStr = addDays(todayIn(property.timezone), -daysAfter);
 
       const bookings = await this.bookingsRepo.find({
         where: {

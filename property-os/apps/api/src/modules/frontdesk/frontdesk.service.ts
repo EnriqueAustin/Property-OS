@@ -19,6 +19,7 @@ import { Refund, RefundReason, RefundStatus } from '../payments/entities/refund.
 import { computeLedger, computeLedgers } from '../payments/utils/ledger';
 import { fromCents, toCents } from '../payments/utils/money';
 import { todayInTz } from '../payments/utils/dates';
+import { addDays, toYmd } from '../../common/dates';
 import { withMaskedBookingGuest } from '../guests/pii-mask.util';
 import { InventoryService } from '../inventory/inventory.service';
 import { PricingService } from '../pricing/pricing.service';
@@ -414,7 +415,7 @@ export class FrontdeskService {
   ): Promise<number> {
     let totalCents = 0;
     for (let i = 0; i < nights; i++) {
-      const night = new Date(Date.parse(`${fromDate}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10);
+      const night = addDays(fromDate, i);
       let base = await this.inventoryService.getEffectivePrice(roomTypeId, propertyId, night);
       ({ price: base } = await this.inventoryService.getDerivedPrice(roomTypeId, base, booking.guest_count));
       const { price } = await this.pricingService.calculatePrice(
@@ -486,11 +487,10 @@ export class FrontdeskService {
           ORDER BY date FOR UPDATE`,
         [dto.roomId, fromDate, booking.check_out],
       );
-      const norm = (d: string | Date) => (d instanceof Date ? d.toISOString().slice(0, 10) : String(d).slice(0, 10));
-      const have = new Map(rows.map((r) => [norm(r.date), r.status]));
+      const have = new Map(rows.map((r) => [toYmd(r.date), r.status]));
       const unavailable: string[] = [];
       for (let i = 0; i < nights; i++) {
-        const d = new Date(Date.parse(fromDate) + i * 86_400_000).toISOString().slice(0, 10);
+        const d = addDays(fromDate, i);
         if (have.get(d) !== 'available') unavailable.push(d);
       }
       if (unavailable.length) {

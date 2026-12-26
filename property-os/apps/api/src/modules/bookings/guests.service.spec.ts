@@ -90,6 +90,28 @@ describe('GuestsService', () => {
       expect(result.meta.page).toBe(1);
     });
 
+    it('flags a repeat guest only from two or more completed stays', async () => {
+      const rawRows = [{ booking_count: '3', stay_count: '1' }, { booking_count: '2', stay_count: '2' }];
+      const qb = {
+        leftJoin: jest.fn().mockReturnThis(),
+        addSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        addOrderBy: jest.fn().mockReturnThis(),
+        groupBy: jest.fn().mockReturnThis(),
+        offset: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnThis(),
+        getRawAndEntities: jest.fn().mockResolvedValue({ entities: [mockGuest, mockGuest], raw: rawRows }),
+      };
+      const countQb = { where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(), getCount: jest.fn().mockResolvedValue(2) };
+      mockGuestsRepo.createQueryBuilder.mockReturnValueOnce(qb).mockReturnValueOnce(countQb);
+
+      const result = await service.listGuests('prop-1', { page: 1, limit: 20 });
+
+      expect(result.data.map((g) => g.isRepeatGuest)).toEqual([false, true]);
+    });
+
     it('should apply search filter', async () => {
       const mainQb = {
         leftJoin: jest.fn().mockReturnThis(),
