@@ -116,7 +116,7 @@ export default function StaffPage() {
     setUnsent(result.emailSent ? null : result);
     if (result.emailSent) {
       flash.show(
-        `We emailed ${result.email} an invitation. They join once they accept.`,
+        `We are emailing ${result.email} an invitation. They join once they accept. If it has not arrived in a few minutes, send it again.`,
       );
     }
   };
