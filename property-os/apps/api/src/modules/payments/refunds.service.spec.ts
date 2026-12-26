@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { RefundsService } from './refunds.service';
 import { Refund, RefundReason, RefundStatus } from './entities/refund.entity';
@@ -12,6 +13,7 @@ import { PAYMENT_EVENTS } from './events/payment.events';
 const mockRepo = () => ({
   findOne: jest.fn(),
   find: jest.fn(),
+  update: jest.fn().mockResolvedValue({ affected: 1 }),
   create: jest.fn((data) => data),
   save: jest.fn((data) => ({ id: 'refund-1', ...data })),
   createQueryBuilder: jest.fn(() => ({
@@ -67,12 +69,26 @@ describe('RefundsService', () => {
   let paymentsRepo: ReturnType<typeof mockRepo>;
   let settingsRepo: ReturnType<typeof mockRepo>;
   let bookingsRepo: ReturnType<typeof mockRepo>;
+  let otherMembers: { role: string; permissions: string[] }[];
 
   beforeEach(async () => {
     refundsRepo = mockRepo();
     paymentsRepo = mockRepo();
     settingsRepo = mockRepo();
     bookingsRepo = mockRepo();
+    otherMembers = [{ role: 'manager', permissions: [] }];
+    const repo = (entity: unknown) => (entity === Refund ? refundsRepo : paymentsRepo);
+    const manager = {
+      findOne: (e: unknown, o: unknown) => repo(e).findOne(o),
+      find: (e: unknown, o: unknown) => repo(e).find(o),
+      create: (e: unknown, d: unknown) => repo(e).create(d),
+      save: (e: unknown, d: unknown) => repo(e).save(d),
+      update: (e: unknown, w: unknown, d: unknown) => (repo(e).update as jest.Mock)(w, d),
+    };
+    const dataSource = {
+      transaction: (fn: any) => fn(manager),
+      query: jest.fn(async () => otherMembers),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -82,6 +98,7 @@ describe('RefundsService', () => {
         { provide: getRepositoryToken(PaymentSettings), useValue: settingsRepo },
         { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
         { provide: EventEmitter2, useValue: mockEventEmitter },
+        { provide: DataSource, useValue: dataSource },
       ],
     }).compile();
 
@@ -108,6 +125,7 @@ describe('RefundsService', () => {
       // N10: the payment lookup is scoped to the refund's booking.
       expect(paymentsRepo.findOne).toHaveBeenCalledWith({
         where: { id: 'pay-1', property_id: 'prop-1', booking_id: 'booking-1' },
+        lock: { mode: 'pessimistic_write' },
       });
     });
 
@@ -223,6 +241,21 @@ describe('RefundsService', () => {
       ).rejects.toThrow(ForbiddenException);
       expect(refundsRepo.save).not.toHaveBeenCalled();
     });
+  });
+
+  it('lets an owner working alone approve their own refund, and records it', async () => {
+    otherMembers = [{ role: 'housekeeping', permissions: [] }];
+    refundsRepo.findOne.mockResolvedValue(mockRefund());
+    const result = await service.approveRefund('refund-1', 'prop-1', 'user-1', {});
+    expect(result.status).toBe(RefundStatus.APPROVED);
+    expect(result.notes).toContain('nobody else at the property');
+  });
+
+  it('pays out only once when two people press the button together', async () => {
+    refundsRepo.findOne.mockResolvedValue(mockRefund({ status: RefundStatus.APPROVED }));
+    refundsRepo.update.mockResolvedValue({ affected: 0 });
+    await expect(service.processRefund('refund-1', 'prop-1', 'admin-1')).rejects.toMatchObject({ status: 409 });
+    expect(paymentsRepo.save).not.toHaveBeenCalled();
   });
 
   describe('rejectRefund', () => {

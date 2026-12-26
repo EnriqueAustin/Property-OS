@@ -3,6 +3,7 @@ export const PAYMENT_EVENTS = {
   FAILED: 'payment.failed',
   REFUNDED: 'payment.refunded',
   UNPLACED: 'payment.unplaced',
+  UNMATCHED: 'payment.unmatched',
   BALANCE_DUE: 'payment.balance_due',
   INVOICE_GENERATED: 'payment.invoice_generated',
   INVOICE_SEND_REQUESTED: 'invoice.send_requested',
@@ -41,6 +42,17 @@ export class PaymentUnplacedEvent {
     public readonly referenceNumber: string,
     public readonly amount: number,
     public readonly method: string,
+  ) {}
+}
+
+/** PayFast took a payment that could not be matched to what was asked for, so nothing was recorded. */
+export class PaymentUnmatchedEvent {
+  constructor(
+    public readonly propertyId: string,
+    public readonly bookingId: string,
+    public readonly paymentId: string,
+    public readonly receivedAmount: string,
+    public readonly problem: string,
   ) {}
 }
 

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -7,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { Refund, RefundStatus } from './entities/refund.entity';
 import {
   Payment,
@@ -20,6 +21,13 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { CreateRefundDto, ApproveRefundDto, RejectRefundDto } from './dto/refund.dto';
 import { PAYMENT_EVENTS, PaymentRefundedEvent } from './events/payment.events';
 import { refundPayfastPayment } from './utils/payfast.util';
+import { fromCents, toCents } from './utils/money';
+import { getRoleDefaultPermissions, Permission } from '../../common/permissions/permissions.enum';
+
+/** How long a payout may be in flight before staff can say how it ended. */
+const PAYOUT_IN_FLIGHT_MS = 60_000;
+
+const addNote = (refund: Refund, note: string) => (refund.notes ? `${refund.notes}\n${note}` : note);
 
 /** How a given refund is actually settled. */
 export type RefundMode = 'payfast_api' | 'manual';
@@ -38,6 +46,7 @@ export class RefundsService {
     @InjectRepository(Booking)
     private bookingsRepo: Repository<Booking>,
     private eventEmitter: EventEmitter2,
+    private dataSource: DataSource,
   ) {}
 
   async createRefund(propertyId: string, userId: string, dto: CreateRefundDto) {
@@ -46,42 +55,57 @@ export class RefundsService {
     });
     if (!booking) throw new NotFoundException('Booking not found');
 
-    const payment = await this.paymentsRepo.findOne({
-      // N10: the payment must belong to the refund's booking, not just the property.
-      where: { id: dto.originalPaymentId, property_id: propertyId, booking_id: dto.bookingId },
-    });
-    if (!payment) throw new NotFoundException('Original payment not found');
-    if (payment.status !== PaymentStatus.COMPLETED) {
-      throw new BadRequestException('Can only refund completed payments');
-    }
+    return this.dataSource.transaction(async (manager) => {
+      const payment = await manager.findOne(Payment, {
+        // N10: the payment must belong to the refund's booking, not just the property.
+        where: { id: dto.originalPaymentId, property_id: propertyId, booking_id: dto.bookingId },
+        // Makes simultaneous requests queue, so together they can't refund more than was paid.
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!payment) throw new NotFoundException('Original payment not found');
+      if (payment.status !== PaymentStatus.COMPLETED || payment.payment_type === PaymentType.REFUND) {
+        throw new BadRequestException('Can only refund completed payments');
+      }
 
-    const existingRefunds = await this.refundsRepo.find({
-      where: { original_payment_id: payment.id },
-    });
-    const alreadyRefunded = existingRefunds
-      .filter((r) => r.status !== RefundStatus.REJECTED && r.status !== RefundStatus.FAILED)
-      .reduce((sum, r) => sum + Number(r.amount), 0);
+      const existing = await manager.find(Refund, { where: { original_payment_id: payment.id } });
+      const usedCents = existing
+        .filter((r) => r.status !== RefundStatus.REJECTED && r.status !== RefundStatus.FAILED)
+        .reduce((sum, r) => sum + toCents(r.amount), 0);
+      if (usedCents + toCents(dto.amount) > toCents(payment.amount)) {
+        throw new BadRequestException(
+          `Refund amount exceeds available balance. Original: ${payment.amount}, already refunded/pending: ${fromCents(usedCents)}`,
+        );
+      }
 
-    if (alreadyRefunded + dto.amount > Number(payment.amount)) {
-      throw new BadRequestException(
-        `Refund amount exceeds available balance. Original: ${payment.amount}, already refunded/pending: ${alreadyRefunded}`,
+      return manager.save(
+        Refund,
+        manager.create(Refund, {
+          booking_id: dto.bookingId,
+          property_id: propertyId,
+          original_payment_id: dto.originalPaymentId,
+          amount: dto.amount,
+          currency: booking.currency,
+          status: RefundStatus.REQUESTED,
+          reason: dto.reason,
+          reason_details: dto.reasonDetails,
+          requested_by: userId,
+          notes: dto.notes,
+        }),
       );
-    }
-
-    const refund = this.refundsRepo.create({
-      booking_id: dto.bookingId,
-      property_id: propertyId,
-      original_payment_id: dto.originalPaymentId,
-      amount: dto.amount,
-      currency: booking.currency,
-      status: RefundStatus.REQUESTED,
-      reason: dto.reason,
-      reason_details: dto.reasonDetails,
-      requested_by: userId,
-      notes: dto.notes,
     });
+  }
 
-    return this.refundsRepo.save(refund);
+  /** Whether anyone else at the property could approve this person's refund. */
+  private async hasOtherApprover(propertyId: string, userId: string): Promise<boolean> {
+    const members: { role: string; permissions: string[] | null }[] = await this.dataSource.query(
+      `SELECT role, permissions FROM property_users WHERE property_id = $1 AND is_active AND user_id <> $2`,
+      [propertyId, userId],
+    );
+    return members.some((m) =>
+      (m.permissions?.length ? m.permissions : getRoleDefaultPermissions(m.role)).includes(
+        Permission.PAYMENTS_MANAGE,
+      ),
+    );
   }
 
   async approveRefund(refundId: string, propertyId: string, userId: string, dto: ApproveRefundDto) {
@@ -89,8 +113,9 @@ export class RefundsService {
     if (refund.status !== RefundStatus.REQUESTED) {
       throw new BadRequestException('Refund is not in requested state');
     }
-    // B15: separation of duties. The person who requested a refund can't approve it.
-    if (refund.requested_by && userId && refund.requested_by === userId) {
+    // B15: separation of duties, wherever there is a second person to do the approving.
+    const ownRequest = !!userId && refund.requested_by === userId;
+    if (ownRequest && (await this.hasOtherApprover(propertyId, userId))) {
       throw new ForbiddenException({
         code: 'REFUND_SELF_APPROVAL',
         message: 'A refund must be approved by someone other than the person who requested it',
@@ -100,7 +125,8 @@ export class RefundsService {
     refund.status = RefundStatus.APPROVED;
     refund.approved_by = userId;
     refund.approved_at = new Date();
-    if (dto.notes) refund.notes = (refund.notes ? refund.notes + '\n' : '') + dto.notes;
+    if (ownRequest) refund.notes = addNote(refund, 'Approved by the person who asked for it: nobody else at the property can approve refunds.');
+    if (dto.notes) refund.notes = addNote(refund, dto.notes);
 
     return this.refundsRepo.save(refund);
   }
@@ -113,7 +139,7 @@ export class RefundsService {
 
     refund.status = RefundStatus.REJECTED;
     refund.approved_by = userId;
-    refund.notes = (refund.notes ? refund.notes + '\n' : '') + `Rejected: ${dto.reason}`;
+    refund.notes = addNote(refund, `Rejected: ${dto.reason}`);
 
     return this.refundsRepo.save(refund);
   }
@@ -181,10 +207,10 @@ export class RefundsService {
       throw new BadRequestException('Refund must be approved before processing');
     }
 
-    refund.status = RefundStatus.PROCESSING;
-    refund.processed_by = userId;
-    refund.processed_at = new Date();
-    await this.refundsRepo.save(refund);
+    const started = { status: RefundStatus.PROCESSING, processed_by: userId, processed_at: new Date() };
+    const claimed = await this.refundsRepo.update({ id: refund.id, status: RefundStatus.APPROVED }, started);
+    if (!claimed.affected) throw new ConflictException('This refund is already being paid out');
+    Object.assign(refund, started);
 
     const originalPayment = await this.paymentsRepo.findOne({
       where: { id: refund.original_payment_id },
@@ -205,13 +231,21 @@ export class RefundsService {
         sandbox: settings!.payfast_sandbox,
       });
 
+      if (!result.success && result.uncertain) {
+        refund.provider_data = { mode, error: result.error };
+        refund.notes = addNote(
+          refund,
+          'PayFast did not answer, so this refund may already have been paid. Check the PayFast dashboard before doing anything else.',
+        );
+        this.logger.error(`PayFast refund ${refund.id} has an unknown outcome: ${result.error}`);
+        return this.refundsRepo.save(refund);
+      }
+
       if (!result.success) {
         // Leave it clearly FAILED so the owner can retry or refund manually.
         refund.status = RefundStatus.FAILED;
         refund.provider_data = { mode, error: result.error, response: result.data };
-        refund.notes =
-          (refund.notes ? refund.notes + '\n' : '') +
-          `PayFast refund API failed: ${result.error}`;
+        refund.notes = addNote(refund, `PayFast refund API failed: ${result.error}`);
         const saved = await this.refundsRepo.save(refund);
         this.logger.warn(`PayFast refund ${refund.id} failed: ${result.error}`);
         return saved;
@@ -228,12 +262,26 @@ export class RefundsService {
     // (bank/EFT or the PayFast dashboard). We record it as completed so the
     // booking balance reflects reality.
     refund.provider_data = { mode };
-    refund.notes =
-      (refund.notes ? refund.notes + '\n' : '') +
-      'Manual refund — settle the payment outside PropertyOS, then it is recorded here.';
+    refund.notes = addNote(refund, 'Paid back by hand, outside Property OS.');
     await this.refundsRepo.save(refund);
     this.logger.log(`Manual refund ${refund.id} — owner settles the transfer`);
     return this.completeRefund(refundId, propertyId);
+  }
+
+  /** Staff say how a payout with an unknown outcome ended. */
+  async settleRefund(refundId: string, propertyId: string, paid: boolean) {
+    const refund = await this.getRefund(refundId, propertyId);
+    const inFlight = Date.now() - new Date(refund.processed_at ?? 0).getTime() < PAYOUT_IN_FLIGHT_MS;
+    if (refund.status !== RefundStatus.PROCESSING || inFlight) {
+      throw new BadRequestException('This refund is not waiting for an answer');
+    }
+    if (paid) return this.completeRefund(refundId, propertyId);
+    const notes = addNote(refund, 'Checked with PayFast: the money was not sent.');
+    await this.refundsRepo.update(
+      { id: refund.id, status: RefundStatus.PROCESSING },
+      { status: RefundStatus.FAILED, notes },
+    );
+    return this.getRefund(refundId, propertyId);
   }
 
   async completeRefund(refundId: string, propertyId: string) {
@@ -242,22 +290,26 @@ export class RefundsService {
       throw new BadRequestException('Refund is not in a processable state');
     }
 
-    refund.status = RefundStatus.COMPLETED;
-    refund.completed_at = new Date();
-    const saved = await this.refundsRepo.save(refund);
-
-    const refundPayment = this.paymentsRepo.create({
-      booking_id: refund.booking_id,
-      property_id: refund.property_id,
-      amount: refund.amount,
-      currency: refund.currency,
-      payment_type: PaymentType.REFUND,
-      status: PaymentStatus.COMPLETED,
-      paid_at: new Date(),
-      refunded_at: new Date(),
-      notes: `Refund ${refund.id} — ${refund.reason}`,
+    const done = { status: RefundStatus.COMPLETED, completed_at: new Date() };
+    await this.dataSource.transaction(async (manager) => {
+      const claimed = await manager.update(Refund, { id: refund.id, status: refund.status }, done);
+      if (!claimed.affected) throw new ConflictException('This refund has already been completed');
+      await manager.save(
+        Payment,
+        manager.create(Payment, {
+          booking_id: refund.booking_id,
+          property_id: refund.property_id,
+          amount: refund.amount,
+          currency: refund.currency,
+          payment_type: PaymentType.REFUND,
+          status: PaymentStatus.COMPLETED,
+          paid_at: new Date(),
+          refunded_at: new Date(),
+          notes: `Refund ${refund.id}: ${refund.reason}`,
+        }),
+      );
     });
-    await this.paymentsRepo.save(refundPayment);
+    Object.assign(refund, done);
 
     this.eventEmitter.emit(
       PAYMENT_EVENTS.REFUNDED,
@@ -265,7 +317,7 @@ export class RefundsService {
     );
 
     this.logger.log(`Refund ${refundId} completed: ${refund.currency} ${refund.amount}`);
-    return saved;
+    return refund;
   }
 
   async listRefunds(propertyId: string, query: { status?: string; page?: number; limit?: number }) {
@@ -301,7 +353,7 @@ export class RefundsService {
    * Whether this property can settle PayFast refunds automatically via the
    * PayFast refund API, plus a human-readable explanation for the dashboard.
    */
-  async getRefundCapability(propertyId: string) {
+  async getRefundCapability(propertyId: string, userId?: string) {
     const settings = await this.settingsRepo.findOne({
       where: { property_id: propertyId },
     });
@@ -313,6 +365,7 @@ export class RefundsService {
 
     return {
       payfastApiEnabled,
+      canApproveOwn: !!userId && !(await this.hasOtherApprover(propertyId, userId)),
       message: payfastApiEnabled
         ? 'PayFast card payments are refunded automatically through the PayFast refund API when you process them. EFT, cash and card-machine payments are settled manually by you and only recorded here.'
         : 'Refunds are manual: processing a refund records it here, but you transfer the money yourself via your bank or the PayFast dashboard. Add a PayFast merchant ID and passphrase in Payment Settings to enable automatic PayFast refunds.',

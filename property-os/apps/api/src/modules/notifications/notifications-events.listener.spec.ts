@@ -13,7 +13,7 @@ describe('NotificationsEventsListener (B20, B22)', () => {
       sendStandaloneEmail: jest.fn(),
       hasOptedOutOfMarketingEmail: jest.fn().mockResolvedValue(false),
     };
-    alerts = { getSettings: jest.fn().mockResolvedValue({ email_alerts: true }) };
+    alerts = { getSettings: jest.fn().mockResolvedValue({ email_alerts: true }), raiseAlert: jest.fn() };
     propertiesRepo = {
       findOne: jest.fn().mockResolvedValue({ id: 'prop-1', slug: 'sea-view', name: 'Sea View', email: 'owner@example.com' }),
     };
@@ -57,7 +57,8 @@ describe('NotificationsEventsListener (B20, B22)', () => {
     expect(notifications.sendStandaloneEmail).not.toHaveBeenCalled();
   });
 
-  it('tells the owner when a late payment has no room to go to', async () => {
+  it('tells the owner when a late payment has no room to go to, even with alert emails off', async () => {
+    alerts.getSettings.mockResolvedValue({ email_alerts: false });
     await listener.onPaymentUnplaced({
       propertyId: 'prop-1', bookingId: 'b1', referenceNumber: 'AB12-CD34', amount: 500, method: 'PayFast',
     });
@@ -65,5 +66,6 @@ describe('NotificationsEventsListener (B20, B22)', () => {
     expect([rtype, to]).toEqual([RecipientType.OWNER, 'owner@example.com']);
     expect(subject).toContain('AB12-CD34');
     expect(html).toContain('R 500.00');
+    expect(alerts.raiseAlert).toHaveBeenCalledTimes(1);
   });
 });

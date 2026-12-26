@@ -17,6 +17,8 @@ export enum AlertType {
   REVENUE_DROP = 'revenue_drop',
   INVOICE_FAILED = 'invoice_failed',
   CHANNEL_CONFLICT = 'channel_conflict',
+  PAYMENT_PROBLEM = 'payment_problem',
+  EMAIL_FAILED = 'email_failed',
 }
 
 export enum AlertSeverity {

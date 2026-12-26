@@ -42,6 +42,7 @@ import { RatePlansService } from '../inventory/rate-plans.service';
 import { PromosService } from '../promos/promos.service';
 import { TourismLevyService } from '../tourism-levy/tourism-levy.service';
 import { PaymentsService } from '../payments/payments.service';
+import { PaymentType } from '../payments/entities/payment.entity';
 import { RatePlan } from '../inventory/entities/rate-plan.entity';
 import { Package, PackagePricingType } from '../packages/entities/package.entity';
 import { BookingPackage } from '../packages/entities/booking-package.entity';
@@ -1457,8 +1458,9 @@ export class BookingsService {
       : [booking];
     const depositAmount = this.sumDeposits(group);
 
-    if (paymentType === 'eft' || (!settings.payfast_enabled && settings.eft_enabled)) {
-      if (!settings.eft_enabled) {
+    const methods = await this.paymentsService.getPublicPaymentMethods(booking.property_id);
+    if (paymentType === 'eft' || (!methods.payfast && methods.eft)) {
+      if (!methods.eft) {
         throw new BadRequestException('Online payment not configured');
       }
       return {
@@ -1475,11 +1477,18 @@ export class BookingsService {
       };
     }
 
-    if (settings.payfast_enabled) {
-      const result = await this.paymentsService.initiatePayfast(booking.property_id, {
+    if (methods.payfast) {
+      const viaSnapscan = paymentType === 'snapscan';
+      const payment = {
         bookingId: booking.id,
-        paymentType: paymentType as any || 'balance',
-      });
+        paymentType:
+          viaSnapscan || !paymentType
+            ? await this.paymentsService.nextPaymentType(booking)
+            : (paymentType as PaymentType),
+      };
+      const result = viaSnapscan
+        ? await this.paymentsService.initiateSnapscan(booking.property_id, payment)
+        : await this.paymentsService.initiatePayfast(booking.property_id, payment);
       return {
         redirectUrl: result.redirectUrl,
         status: booking.status,

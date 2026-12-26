@@ -81,10 +81,7 @@ export class BookingsCleanupService {
         `SELECT 1 FROM payments WHERE booking_id = ANY($1) AND status = 'completed' LIMIT 1`,
         [rows.map((b) => b.id)],
       );
-      if (paid.length) {
-        this.logger.warn(`Booking ${found.id} is past its hold but has a payment; left pending`);
-        return null;
-      }
+      if (paid.length) return 'paid' as const;
 
       const property = await manager.findOne(Property, { where: { id: found.property_id } });
       const text = autoCancelReason(pending[0].hold_expires_at, property?.timezone);
@@ -102,6 +99,11 @@ export class BookingsCleanupService {
       return { text, ids };
     });
     if (!released) return;
+    if (released === 'paid') {
+      // Covers a confirmation that was lost, for example to a restart just after the payment.
+      await this.confirmOnPayment({ bookingId: found.id } as PaymentCompletedEvent);
+      return;
+    }
 
     this.logger.log(`Released ${released.ids.length} unpaid booking(s) after the hold ran out`);
     for (const id of released.ids) {
@@ -127,13 +129,15 @@ export class BookingsCleanupService {
       if (!booking || booking.status !== BookingStatus.PENDING) return;
 
       const group = booking.group_id
-        ? await this.bookingsRepo.find({ where: { group_id: booking.group_id } })
+        ? (await this.bookingsRepo.find({ where: { group_id: booking.group_id } })).filter(
+            (b) => b.status !== BookingStatus.CANCELLED,
+          )
         : [booking];
       const pending = group.filter((b) => b.status === BookingStatus.PENDING);
       const ids = group.map((b) => b.id);
 
       const [{ paid_cents }] = await this.bookingsRepo.manager.query(
-        `SELECT COALESCE(SUM(ROUND(amount * 100)), 0)::bigint AS paid_cents
+        `SELECT COALESCE(SUM(ROUND(amount * 100) * CASE WHEN payment_type = 'refund' THEN -1 ELSE 1 END), 0)::bigint AS paid_cents
            FROM payments WHERE booking_id = ANY($1) AND status = 'completed'`,
         [ids],
       );

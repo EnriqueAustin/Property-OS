@@ -9,16 +9,13 @@ import { GRACE_DAYS } from './plans';
 import { runExclusive } from '../../common/locks/lock.service';
 
 /**
- * Daily dunning / trial lifecycle:
+ * Daily billing housekeeping:
  *  - trials ending within 3 days get a reminder email (once)
- *  - expired trials move trialing -> past_due
- *  - past_due older than the grace period move past_due -> suspended
- *
- * NOTE: like the other @Cron jobs in this codebase this is not yet guarded by a
- * distributed lock, so with multiple API instances it can run more than once.
- * Emails are de-duplicated via billing_events; the status transitions are
- * idempotent. A Redis lock / BullMQ queue is the P1 follow-up noted in the audit.
+ *  - expired trials and unpaid renewals become past_due
+ *  - past_due beyond the grace period, and cancelled plans whose paid time is over, are suspended
  */
+const RENEWAL_LATE_DAYS = 5;
+
 @Injectable()
 export class BillingLifecycleService {
   private readonly logger = new Logger(BillingLifecycleService.name);
@@ -36,6 +33,8 @@ export class BillingLifecycleService {
     await runExclusive('cron:billing-lifecycle', 30 * 60 * 1000, async () => {
       await this.notifyEndingTrials();
       await this.expireTrials();
+      await this.flagUnpaidRenewals();
+      await this.endCancelledPlans();
       await this.suspendOverdue();
     });
   }
@@ -84,8 +83,37 @@ export class BillingLifecycleService {
       sub.status = 'past_due';
       await this.subsRepo.save(sub);
       await this.billing.recordEvent(sub.id, 'trial_expired', {});
-      await this.billing.sendPaymentFailedEmail(sub.user_id);
+      await this.billing.sendTrialEndedEmail(sub.user_id);
       this.logger.log(`Trial expired -> past_due for subscription ${sub.id}`);
+    }
+  }
+
+  /** Paid plans whose renewal never arrived. PayFast retries a failed card for a few days first. */
+  async flagUnpaidRenewals() {
+    const cutoff = new Date(Date.now() - RENEWAL_LATE_DAYS * 24 * 60 * 60 * 1000);
+    const late = await this.subsRepo.find({
+      where: { status: 'active', current_period_end: LessThan(cutoff) },
+    });
+    for (const sub of late) {
+      sub.status = 'past_due';
+      await this.subsRepo.save(sub);
+      await this.billing.recordEvent(sub.id, 'renewal_missing', {});
+      await this.billing.sendPaymentFailedEmail(sub.user_id);
+      this.logger.log(`Renewal missing -> past_due for subscription ${sub.id}`);
+    }
+  }
+
+  /** A cancelled plan keeps working until the end of the time already paid for. */
+  async endCancelledPlans() {
+    const now = Date.now();
+    const cancelled = await this.subsRepo.find({ where: { status: 'cancelled' } });
+    for (const sub of cancelled) {
+      const until = sub.current_period_end ?? sub.trial_ends_at;
+      if (until && new Date(until).getTime() > now) continue;
+      sub.status = 'suspended';
+      await this.subsRepo.save(sub);
+      await this.billing.recordEvent(sub.id, 'suspended', { reason: 'cancelled' });
+      await this.billing.sendSuspendedEmail(sub.user_id);
     }
   }
 
