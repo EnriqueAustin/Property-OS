@@ -1,3 +1,4 @@
+import { toYmd } from '../../../common/dates';
 import {
   HttpException,
   BadRequestException,
@@ -110,6 +111,16 @@ export class ChannexService {
     if (linkedElsewhere) throw new NotFoundException('Channex property not found');
   }
 
+  /** The database allows one link per Channex property, which settles two requests at the same instant. */
+  private async saveLink(channel: Channel): Promise<void> {
+    try {
+      await this.channelsRepo.save(channel);
+    } catch (err: any) {
+      if (err?.driverError?.code === '23505') throw new NotFoundException('Channex property not found');
+      throw err;
+    }
+  }
+
   /**
    * Create a Channex property for this PropertyOS property (or link an existing
    * one when `channexPropertyId` is supplied), storing the id on the channel.
@@ -137,7 +148,7 @@ export class ChannexService {
       });
       channel.channex_property_id = channexPropertyId;
       channel.status = ChannelStatus.ACTIVE;
-      await this.channelsRepo.save(channel);
+      await this.saveLink(channel);
       return { channexPropertyId, created: false };
     }
 
@@ -369,9 +380,7 @@ export class ChannexService {
 
     const takenByDate = new Map<string, number>();
     for (const row of rows) {
-      const key =
-        row.date instanceof Date ? this.toDateStr(row.date) : String(row.date).slice(0, 10);
-      takenByDate.set(key, Number(row.taken));
+      takenByDate.set(toYmd(row.date), Number(row.taken));
     }
 
     const result = new Map<string, number>();

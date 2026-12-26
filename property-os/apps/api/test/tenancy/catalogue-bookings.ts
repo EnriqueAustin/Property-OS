@@ -21,7 +21,18 @@ const createBody = (t: Tenant) => ({
   ...stay(120),
 });
 
+/** The rows name rooms, not ids; booking-import.e2e-spec.ts tries another property's room. */
+const needsFile = {
+  control: {
+    status: 400,
+    message: 'Choose a CSV file to upload.',
+    because: 'the request carries no file',
+  },
+};
+
 export const bookingRoutes: Catalogue = {
+  [`POST ${P}/bookings/import/preview`]: needsFile,
+  [`POST ${P}/bookings/import`]: needsFile,
   [`POST ${P}/bookings/create`]: {
     body: createBody,
     ids: {
@@ -42,12 +53,14 @@ export const bookingRoutes: Catalogue = {
       },
       ratePlanId: {
         value: (t) => t.ids.ratePlan,
-        ignored: true,
+        status: 400,
+        message: 'Rate plan is not valid for this property or room type',
         body: (t) => ({ ...createBody(t), ...stay(132) }),
       },
       'packages.packageId': {
         value: (t) => t.ids.package,
-        ignored: true,
+        status: 400,
+        message: /package/i,
         body: (t) => ({ ...createBody(t), ...stay(136) }),
       },
     },
@@ -82,6 +95,13 @@ export const bookingRoutes: Catalogue = {
   },
   [`GET ${P}/guests/:guestId/id-number`]: {
     params: (t) => ({ guestId: t.ids.guest }),
+  },
+  [`GET ${P}/guests/:guestId/data-export`]: {
+    params: (t) => ({ guestId: t.ids.guest }),
+  },
+  [`POST ${P}/guests/:guestId/erase`]: {
+    params: (t) => ({ guestId: t.ids.erasableGuest }),
+    body: () => ({ confirm: 'Guest', reason: 'guest_request' }),
   },
   [`GET ${P}/consents/guest/:guestId`]: {
     params: (t) => ({ guestId: t.ids.guest }),

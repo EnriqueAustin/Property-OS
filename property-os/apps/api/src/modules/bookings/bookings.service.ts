@@ -36,6 +36,7 @@ import {
   BookingCancelledEvent,
   BookingModifiedEvent,
 } from './events/booking.events';
+import { PAYMENT_EVENTS, PaymentNoMethodEvent } from '../payments/events/payment.events';
 import { PricingService } from '../pricing/pricing.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { RatePlansService } from '../inventory/rate-plans.service';
@@ -541,7 +542,7 @@ export class BookingsService {
     hooks: Required<Pick<CreateBookingOpts, 'beforeCreate' | 'afterCreate'>>,
   ): Promise<Booking> {
     const room = await this.findBestAvailableRoom(stay.propertyId, stay.roomTypeId, stay.checkIn, stay.checkOut);
-    return (await this.createBooking(
+    const booking = (await this.createBooking(
       {
         propertyId: stay.propertyId,
         roomId: room.id,
@@ -561,6 +562,30 @@ export class BookingsService {
         status: quote.deposit > 0 ? BookingStatus.PENDING : BookingStatus.CONFIRMED,
       },
     )) as Booking;
+    await this.holdIfUnpayable([booking]);
+    return booking;
+  }
+
+  /**
+   * A guest who has no way to pay online needs time for the property to arrange
+   * payment, not the short online-payment hold, and the owner has to know.
+   */
+  private async holdIfUnpayable(bookings: Booking[]) {
+    const [first] = bookings;
+    if (first.status !== BookingStatus.PENDING) return;
+    try {
+      const methods = await this.paymentsService.getPublicPaymentMethods(first.property_id);
+      if (methods.payfast || methods.eft) return;
+      const settings = await this.paymentsService.getSettings(first.property_id);
+      const holdExpiresAt = await this.paymentsService.holdForEft(first, settings);
+      for (const booking of bookings) booking.hold_expires_at = holdExpiresAt;
+      this.eventEmitter.emit(
+        PAYMENT_EVENTS.NO_METHOD,
+        new PaymentNoMethodEvent(first.property_id, first.id, first.reference_number, holdExpiresAt),
+      );
+    } catch (err: any) {
+      this.logger.error(`Could not extend the hold on booking ${first.id}: ${err?.message ?? err}`);
+    }
   }
 
   // -- Public booking (widget) — supports multi-room --------------------------
@@ -676,6 +701,8 @@ export class BookingsService {
       depositAmount = depositAmount / 100;
     }
 
+    await this.holdIfUnpayable(bookings);
+
     if (isMultiRoom) {
       return {
         groupId: bookings[0].group_id,
@@ -713,7 +740,7 @@ export class BookingsService {
     guests?: number,
   ) {
     const property = await this.propertiesRepo.findOne({
-      where: { slug, is_active: true },
+      where: { slug, is_active: true, is_published: true },
     });
     if (!property) throw new NotFoundException('Property not found');
 
@@ -829,6 +856,7 @@ export class BookingsService {
       });
       hasSession = !!b;
     }
+    if (!property.is_published && !hasSession) throw new NotFoundException('Property not found');
 
     return {
       propertyName: property.name,
@@ -849,7 +877,7 @@ export class BookingsService {
 
   async getPublicProperty(slug: string) {
     const property = await this.propertiesRepo.findOne({
-      where: { slug, is_active: true },
+      where: { slug, is_active: true, is_published: true },
     });
     if (!property) throw new NotFoundException('Property not found');
 
@@ -893,7 +921,7 @@ export class BookingsService {
 
   async getPublicRatePlans(slug: string) {
     const property = await this.propertiesRepo.findOne({
-      where: { slug, is_active: true },
+      where: { slug, is_active: true, is_published: true },
     });
     if (!property) throw new NotFoundException('Property not found');
 

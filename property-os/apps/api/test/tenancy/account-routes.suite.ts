@@ -193,47 +193,66 @@ export function accountRouteSuite(getWorld: () => World): void {
     await db
       .getRepository('User')
       .update({ id }, { phone: '+27831112222', last_login_at: new Date() });
-    const staff = 'GET /api/properties/:propertyId/staff';
-    const invited = await send(
-      world,
-      'POST /api/properties/:propertyId/staff',
-      {
+    const invite = (address: string) =>
+      send(world, 'POST /api/properties/:propertyId/staff', {
         propertyId: a.propertyId,
         token,
         body: {
-          email,
+          email: address,
           first_name: 'Typed',
           last_name: 'Name',
+          phone: '0820001111',
           role: 'housekeeping',
         },
-      },
-    );
-    expect(invited.status).toBe(201);
+      });
 
-    type Member = {
-      user_id: string;
-      phone: string | null;
-      last_login_at: string | null;
+    type Member = { id: string; email: string; user_id: string | null };
+    const shapeOf = (member: object, address: string) =>
+      JSON.stringify(member)
+        .replaceAll(address, '<email>')
+        .replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, '<id>')
+        .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '<time>');
+    const listed = async (propertyId: string, viewer: string) => {
+      const res = await send(world, 'GET /api/properties/:propertyId/staff', {
+        propertyId,
+        token: viewer,
+      });
+      return (res.body as { data: Member[] }).data;
     };
-    const memberSeenBy = async (propertyId: string, viewer: string) => {
-      const res = await send(world, staff, { propertyId, token: viewer });
-      return (res.body as { data: Member[] }).data.find(
-        (m) => m.user_id === id,
+
+    const stranger = `nobody-${a.slug}@example.com`;
+    const seen: string[][] = [];
+    for (const address of [email, stranger]) {
+      const res = await invite(address);
+      expect(res.status).toBe(201);
+      const created = (res.body as { data: Member }).data;
+      const row = (await listed(a.propertyId, token)).find(
+        (m) => m.email === address,
       );
-    };
-    expect(await memberSeenBy(a.propertyId, token)).toMatchObject({
-      phone: null,
-      last_login_at: null,
+      expect(row).toMatchObject({
+        user_id: null,
+        pending: true,
+        is_active: false,
+        first_name: 'Typed',
+        last_name: 'Name',
+        phone: null,
+        last_login_at: null,
+      });
+      expectNoTraceOf(b, res, address);
+      seen.push([shapeOf(created, address), shapeOf(row as object, address)]);
+    }
+    expect(seen[0]).toEqual(seen[1]);
+
+    const theirs = (await listed(b.propertyId, b.users.owner.token)).find(
+      (m) => m.user_id === id,
+    );
+    expect(theirs).toMatchObject({
+      phone: '+27831112222',
+      last_login_at: expect.any(String),
     });
     await db
       .getRepository('PropertyUser')
       .delete({ user_id: id, property_id: a.propertyId });
-    expect(await memberSeenBy(b.propertyId, b.users.owner.token)).toMatchObject(
-      {
-        phone: '+27831112222',
-        last_login_at: expect.any(String),
-      },
-    );
   });
 
   it("links a Channex property only if no other customer's channel already uses it", async () => {

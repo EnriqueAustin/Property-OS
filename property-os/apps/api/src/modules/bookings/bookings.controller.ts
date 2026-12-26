@@ -71,6 +71,8 @@ export class BookingsController {
     }
     return masked(this.bookings.createBooking(dto, {
       totalOverride,
+      ratePlanId: dto.ratePlanId,
+      packages: dto.packages,
       overrideBy: req.user?.userId ?? req.user?.sub,
     }));
   }

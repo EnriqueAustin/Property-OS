@@ -15,7 +15,7 @@ import {
   isValidRecoveryEmail,
 } from '../bookings/abandoned-booking.service';
 import { AlertSeverity, AlertType } from '../alerts/entities/smart-alert.entity';
-import { PAYMENT_EVENTS, PaymentUnmatchedEvent, PaymentUnplacedEvent } from '../payments/events/payment.events';
+import { PAYMENT_EVENTS, PaymentNoMethodEvent, PaymentUnmatchedEvent, PaymentUnplacedEvent } from '../payments/events/payment.events';
 
 export interface AbandonedRecoveryPayload {
   propertyId: string;
@@ -93,6 +93,18 @@ export class NotificationsEventsListener {
       suggestedAction:
         'Check the payment in your PayFast dashboard, record it on the booking, and correct the PayFast details in Settings.',
       metadata: { bookingId: e.bookingId, paymentId: e.paymentId },
+    });
+  }
+
+  @OnEvent(PAYMENT_EVENTS.NO_METHOD)
+  async onNoPaymentMethod(e: PaymentNoMethodEvent) {
+    await this.reportMoneyProblem(e.propertyId, `no-method:${e.bookingId}`, {
+      title: `Booking ${e.referenceNumber} cannot pay its deposit`,
+      message:
+        `A guest booked and owes a deposit, but no payment method is switched on, so they cannot pay online. ` +
+        (e.holdExpiresAt ? 'The room is held for now and is released if no payment is recorded.' : 'The booking is not confirmed yet.'),
+      suggestedAction: 'Contact the guest to arrange payment, then set up PayFast or EFT in Settings, Payments.',
+      metadata: { bookingId: e.bookingId },
     });
   }
 

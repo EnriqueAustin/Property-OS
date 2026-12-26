@@ -4,6 +4,7 @@ export const PAYMENT_EVENTS = {
   REFUNDED: 'payment.refunded',
   UNPLACED: 'payment.unplaced',
   UNMATCHED: 'payment.unmatched',
+  NO_METHOD: 'payment.no_method',
   BALANCE_DUE: 'payment.balance_due',
   INVOICE_GENERATED: 'payment.invoice_generated',
   INVOICE_SEND_REQUESTED: 'invoice.send_requested',
@@ -53,6 +54,16 @@ export class PaymentUnmatchedEvent {
     public readonly paymentId: string,
     public readonly receivedAmount: string,
     public readonly problem: string,
+  ) {}
+}
+
+/** A guest owes a deposit but the property has no payment method switched on. */
+export class PaymentNoMethodEvent {
+  constructor(
+    public readonly propertyId: string,
+    public readonly bookingId: string,
+    public readonly referenceNumber: string,
+    public readonly holdExpiresAt: Date | null,
   ) {}
 }
 

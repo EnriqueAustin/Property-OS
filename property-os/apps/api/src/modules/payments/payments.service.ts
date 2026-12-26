@@ -714,6 +714,7 @@ export class PaymentsService {
       payfast: !!payfast,
       snapscan: !!payfast && !!s.snapscan_enabled,
       eft: !!s.eft_enabled && has(s.eft_account_number),
+      testMode: !!payfast && !!s.payfast_sandbox,
     };
   }
 

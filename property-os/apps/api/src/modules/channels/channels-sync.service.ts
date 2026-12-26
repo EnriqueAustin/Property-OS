@@ -1,3 +1,4 @@
+import { toYmd } from '../../common/dates';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { runExclusive } from '../../common/locks/lock.service';
@@ -106,7 +107,7 @@ export class ChannelsSyncService {
           .groupBy('a.date')
           .getRawMany();
 
-        const bookedDates = new Set(booked.map((r: any) => r.date));
+        const bookedDates = new Set(booked.map((r: any) => toYmd(r.date)));
         const dates: { date: string; available: boolean }[] = [];
         const d = new Date(today);
         const end = new Date(future);

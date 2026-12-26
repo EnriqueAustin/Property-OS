@@ -49,6 +49,9 @@ export const operationsRoutes: Catalogue = {
       role: 'staff',
     }),
   },
+  [`POST ${P}/staff/:membershipId/resend-invite`]: {
+    params: (t) => ({ membershipId: t.ids.pendingMembership }),
+  },
   [`PATCH ${P}/staff/:membershipId/role`]: {
     params: (t) => ({ membershipId: t.ids.spareMembership }),
     body: () => ({ role: 'housekeeping' }),

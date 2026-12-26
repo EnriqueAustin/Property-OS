@@ -2,6 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { randomBytes, randomUUID } from 'crypto';
 import { DataSource } from 'typeorm';
+import { addDays, DEFAULT_TIMEZONE, todayIn } from '../../src/common/dates';
 import { http } from './http';
 
 export type Role = 'owner' | 'manager' | 'staff' | 'housekeeping';
@@ -13,8 +14,8 @@ export type Save = (
   values: Record<string, unknown>,
 ) => Promise<Row>;
 
-export const day = (offset: number) =>
-  new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+/** Dates as the seeded properties see them, which is not the UTC date late in the evening. */
+export const day = (offset: number) => addDays(todayIn(DEFAULT_TIMEZONE), offset);
 
 /** One customer: a property, its people, and at least one row of every record type. */
 export interface Tenant {
@@ -118,6 +119,24 @@ export async function seedTenant(
       property_id: property.id,
       user_id: spare.id,
       role: 'staff',
+    })
+  ).id;
+
+  const invited = await save('User', {
+    email: `${slug}-invited@example.com`,
+    first_name: marker,
+    last_name: 'Invited',
+  });
+  ids.pendingMembership = (
+    await save('PropertyUser', {
+      property_id: property.id,
+      user_id: invited.id,
+      role: 'staff',
+      is_active: false,
+      accepted_at: null,
+      invite_token_hash: randomBytes(32).toString('hex'),
+      invite_expires_at: new Date(Date.now() + 3 * 86_400_000),
+      invited_as: { first_name: marker, last_name: 'Invited' },
     })
   ).id;
 
@@ -276,6 +295,7 @@ async function seedBookings({
   const main = await guest('guest', `${marker}-id-guest`);
   const other = await guest('otherGuest', `${marker}-id-otherGuest`);
   const regular = await guest('regularGuest');
+  await guest('erasableGuest');
 
   let start = 20;
   const booking = async (key: string, values: Record<string, unknown> = {}) => {
