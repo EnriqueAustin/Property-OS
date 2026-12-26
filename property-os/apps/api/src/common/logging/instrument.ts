@@ -16,6 +16,11 @@ if (dsn) {
     environment: process.env.NODE_ENV || 'development',
     release: process.env.SENTRY_RELEASE || undefined,
     // Keep performance tracing light by default; tune per environment.
+    // Scheduled jobs and event listeners log their failures instead of throwing,
+    // so logged errors have to reach Sentry too. Ordinary log lines stay out of it.
+    integrations: [
+      Sentry.pinoIntegration({ error: { levels: ['error', 'fatal'] }, log: { levels: [] } }),
+    ],
     tracesSampleRate: parseFloat(process.env.SENTRY_TRACES_SAMPLE_RATE || '0.1'),
   });
 }

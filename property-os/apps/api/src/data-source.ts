@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { join } from 'path';
 import * as dotenv from 'dotenv';
+import { databaseSsl } from './config/database';
 
 dotenv.config();
 
@@ -20,6 +21,7 @@ export default new DataSource({
   username: process.env.DB_USER || 'postgres',
   password: process.env.DB_PASSWORD || 'password',
   database: process.env.DB_NAME || 'property_os',
+  ssl: databaseSsl(),
   entities: [join(__dirname, 'modules', '**', 'entities', '*.entity.{ts,js}')],
   migrations: [join(__dirname, 'migrations', '*.{ts,js}')],
 });
