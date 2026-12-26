@@ -65,7 +65,7 @@ export class PlanLimitsService {
     const staffRow = await this.dataSource.query(
       `SELECT COUNT(DISTINCT pu2.user_id)::int AS cnt
        FROM property_users pu2
-       WHERE pu2.is_active = true
+       WHERE (pu2.is_active = true OR pu2.accepted_at IS NULL)
          AND pu2.user_id <> $1
          AND pu2.property_id IN (
            SELECT property_id FROM property_users

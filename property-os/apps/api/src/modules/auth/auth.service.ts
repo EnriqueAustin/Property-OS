@@ -19,7 +19,8 @@ import { LessThan, Repository } from 'typeorm';
 import { User } from '../users/entities/user.entity';
 import { RefreshToken } from '../users/entities/refresh-token.entity';
 import { RegisterDto } from './dto/register.dto';
-import { EmailProvider } from '../notifications/providers/email.provider';
+import { EmailProvider, maskEmail } from '../notifications/providers/email.provider';
+import { escapeHtml } from '../notifications/templates/html-escape.util';
 import { encrypt, decrypt } from '../accounting/crypto.util';
 import { REDIS_CLIENT } from '../../common/cache/cache.service';
 
@@ -31,7 +32,6 @@ export interface Tokens {
 
 const REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const RESET_TTL_MS = 60 * 60 * 1000; // 1 hour
-const INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 3 days
 const GOOGLE_CODE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const VERIFY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const TWO_FACTOR_CHALLENGE_TTL = '5m';
@@ -300,6 +300,8 @@ export class AuthService {
 
       if (user) {
         user.google_id = profile.googleId;
+        // Whoever registered this address never proved it was theirs, so their way in is closed.
+        if (!user.email_verified) await this.claimUnverifiedAccount(user);
         if (!user.avatar_url && profile.avatar) user.avatar_url = profile.avatar;
         await this.usersRepository.save(user);
       } else {
@@ -321,6 +323,18 @@ export class AuthService {
     }
 
     return user;
+  }
+
+  private async claimUnverifiedAccount(user: User): Promise<void> {
+    user.email_verified = true;
+    user.email_verification_token = null;
+    user.email_verification_expires = null;
+    user.password_hash = null as any;
+    user.password_reset_token = null as any;
+    user.two_factor_enabled = false;
+    user.two_factor_secret = null;
+    user.two_factor_recovery_codes = null;
+    await this.revokeAllForUser(user.id);
   }
 
   /**
@@ -602,26 +616,6 @@ export class AuthService {
     return { message: 'Password has been reset successfully' };
   }
 
-  async acceptInvite(token: string, password: string) {
-    const hashed = this.sha256(token ?? '');
-    const user = await this.usersRepository.findOne({
-      where: { invite_token: hashed },
-    });
-
-    if (!user || !user.invite_expires || user.invite_expires.getTime() < Date.now()) {
-      throw new BadRequestException('Invalid or expired invite token');
-    }
-
-    user.password_hash = await bcrypt.hash(password, 12);
-    user.invite_token = null as any;
-    user.invite_expires = null as any;
-    user.email_verified = true;
-    user.is_active = true;
-    await this.usersRepository.save(user);
-
-    return this.login(user);
-  }
-
   // -- Token/session helpers --------------------------------------------------
 
   private async issueTokens(user: { id: string; email: string; role: string }): Promise<Tokens> {
@@ -699,15 +693,15 @@ export class AuthService {
     try {
       const result = await this.emailProvider.send({ to, subject, html });
       if (!result.success) {
-        this.logger.warn(`Auth email to ${to} not sent: ${result.error}`);
+        this.logger.warn(`Auth email to ${maskEmail(to)} not sent: ${result.error}`);
       }
     } catch (err: any) {
-      this.logger.error(`Auth email to ${to} failed: ${err.message}`);
+      this.logger.error(`Auth email to ${maskEmail(to)} failed: ${err.message}`);
     }
   }
 
   private resetPasswordEmail(firstName: string, link: string): string {
-    const name = firstName ? firstName : 'there';
+    const name = escapeHtml(firstName || 'there');
     return `
       <div style="font-family: Arial, sans-serif; color: #0f172a;">
         <h2 style="margin:0 0 16px;">Reset your password</h2>
@@ -722,7 +716,7 @@ export class AuthService {
   }
 
   private verifyEmailTemplate(firstName: string, link: string): string {
-    const name = firstName ? firstName : 'there';
+    const name = escapeHtml(firstName || 'there');
     return `
       <div style="font-family: Arial, sans-serif; color: #0f172a;">
         <h2 style="margin:0 0 16px;">Verify your email</h2>

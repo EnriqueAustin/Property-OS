@@ -1,5 +1,10 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { PopiaService } from './popia.service';
 import { ConfigService } from '@nestjs/config';
@@ -54,6 +59,8 @@ describe('PopiaService', () => {
   let erasureRepo: ReturnType<typeof mockRepo>;
   let emailProvider: { send: jest.Mock };
   let txQuery: jest.Mock;
+  let managerFind: jest.Mock;
+  let managerQuery: jest.Mock;
   let auditLog: jest.Mock;
 
   beforeEach(async () => {
@@ -61,8 +68,12 @@ describe('PopiaService', () => {
     retentionRepo = mockRepo();
     guestsRepo = mockRepo();
     txQuery = jest.fn().mockResolvedValue([]);
+    managerFind = jest.fn().mockResolvedValue([]);
+    managerQuery = jest.fn().mockResolvedValue([]);
     (guestsRepo as any).manager = {
       transaction: jest.fn((cb: any) => cb({ query: txQuery })),
+      find: managerFind,
+      query: managerQuery,
     };
     (guestsRepo as any).query = jest.fn().mockResolvedValue([]);
     auditLog = jest.fn().mockResolvedValue({});
@@ -215,6 +226,24 @@ describe('PopiaService', () => {
       expect(guestsRepo.save).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['refused', () => Promise.resolve({ success: false, error: 'not configured' })],
+      ['broken', () => Promise.reject(new Error('offline'))],
+    ])('says so and drops the request when the email is %s', async (_, send) => {
+      bookingsRepo.findOne.mockResolvedValue(mockBooking);
+      bookingsRepo.count.mockResolvedValue(0);
+      emailProvider.send.mockImplementation(send);
+
+      await expect(
+        service.requestErasure('POS-2026-0001', 'sarah@example.com'),
+      ).rejects.toThrow(ServiceUnavailableException);
+      expect(erasureRepo.update).toHaveBeenCalledTimes(1);
+      expect(erasureRepo.update).toHaveBeenCalledWith(
+        { id: expect.anything() },
+        expect.objectContaining({ status: ErasureRequestStatus.CANCELLED }),
+      );
+    });
+
     it('should throw when active bookings exist', async () => {
       bookingsRepo.findOne.mockResolvedValue({ ...mockBooking, guest: { ...mockGuest, email: 'sarah@example.com' } });
       bookingsRepo.count.mockResolvedValue(1);
@@ -284,8 +313,9 @@ describe('PopiaService', () => {
   describe('exportGuestData', () => {
     it('should return all guest data in structured format', async () => {
       bookingsRepo.findOne.mockResolvedValue({ ...mockBooking, guest: { ...mockGuest, email: 'sarah@example.com' } });
-      bookingsRepo.find.mockResolvedValue([
+      managerFind.mockResolvedValueOnce([
         {
+          id: 'b1',
           reference_number: 'POS-001',
           check_in: '2026-06-01',
           check_out: '2026-06-03',
@@ -294,7 +324,7 @@ describe('PopiaService', () => {
           currency: 'ZAR',
         },
       ]);
-      consentRepo.find.mockResolvedValue([
+      managerFind.mockResolvedValueOnce([
         {
           consent_type: ConsentType.DATA_PROCESSING,
           status: ConsentStatus.GRANTED,
@@ -497,10 +527,9 @@ describe('getGuestConsents scoping (UAT T07-F2)', () => {
         ...mockBooking,
         guest: { ...mockGuest, email: 'sarah@example.com', id_number: '9001015009087' },
       });
-      bookingsRepo.find.mockResolvedValue([
+      managerFind.mockResolvedValueOnce([
         { id: 'b1', reference_number: 'POS-001', special_requests: 'nuts', dietary_requirements: 'vegan', vehicle_registration: 'CA 123', total_price: 10 },
       ]);
-      consentRepo.find.mockResolvedValue([]);
 
       const res: any = await service.exportGuestData('POS-2026-0001', 'sarah@example.com');
 
@@ -510,6 +539,67 @@ describe('getGuestConsents scoping (UAT T07-F2)', () => {
       expect(res).toHaveProperty('payments');
       expect(res).toHaveProperty('notifications');
       expect(res).toHaveProperty('reviews');
+    });
+
+    it('fails when any part of the record cannot be read', async () => {
+      bookingsRepo.findOne.mockResolvedValue(mockBooking);
+      managerQuery.mockRejectedValueOnce(new Error('relation is locked'));
+
+      await expect(
+        service.exportGuestData('POS-2026-0001', 'sarah@example.com'),
+      ).rejects.toThrow('relation is locked');
+    });
+  });
+
+  describe('requests handled by the property', () => {
+    const actor = { userId: 'u1', ipAddress: '1.2.3.4' };
+    const erase = (confirm: string) =>
+      service.eraseForProperty('prop-1', 'guest-1', { confirm, reason: 'guest_request' }, actor);
+
+    it('exports the guest with staff notes and records who did it', async () => {
+      guestsRepo.findOne.mockResolvedValue({ ...mockGuest });
+      const res = await service.exportForProperty('prop-1', 'guest-1', actor);
+      expect(res.personalData.firstName).toBe('Sarah');
+      expect(res.staffNotes).toHaveProperty('housekeeping');
+      const entry = auditLog.mock.calls[0][0];
+      expect(entry).toMatchObject({ action: 'guest.data_exported', userId: 'u1', entityId: 'guest-1' });
+      expect(JSON.stringify(entry)).not.toMatch(/sarah|jones/i);
+    });
+
+    it('erases once the surname is typed, whatever its case', async () => {
+      guestsRepo.findOne.mockResolvedValue({ ...mockGuest });
+      expect(await erase(' jones ')).toEqual({ guestId: 'guest-1', erased: true });
+      const audit = txQuery.mock.calls.find((c: any[]) => /INSERT INTO audit_log/.test(c[0]));
+      expect(audit![1]).toEqual(['prop-1', 'u1', 'guest-1', 'guest_request', '1.2.3.4', null]);
+    });
+
+    it('refuses the wrong surname', async () => {
+      guestsRepo.findOne.mockResolvedValue({ ...mockGuest });
+      await expect(erase('Smith')).rejects.toThrow(BadRequestException);
+      expect(txQuery).not.toHaveBeenCalled();
+    });
+
+    it('refuses while a booking is still open', async () => {
+      guestsRepo.findOne.mockResolvedValue({ ...mockGuest });
+      bookingsRepo.count.mockResolvedValue(1);
+      await expect(erase('Jones')).rejects.toThrow(ConflictException);
+      expect(txQuery).not.toHaveBeenCalled();
+    });
+
+    it('refuses when a booking arrives while the erasure is starting', async () => {
+      guestsRepo.findOne.mockResolvedValue({ ...mockGuest });
+      txQuery.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'b1', status: 'confirmed' }]);
+      await expect(erase('Jones')).rejects.toThrow(ConflictException);
+      expect(txQuery).toHaveBeenCalledTimes(2);
+    });
+
+    it('refuses a guest who is already anonymised', async () => {
+      guestsRepo.findOne.mockResolvedValue({
+        ...mockGuest,
+        last_name: 'Guest',
+        email: 'erased-guest-1@anonymised.local',
+      });
+      await expect(erase('Guest')).rejects.toThrow(ConflictException);
     });
   });
 });

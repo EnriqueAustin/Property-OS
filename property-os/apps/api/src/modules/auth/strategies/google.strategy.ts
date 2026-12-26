@@ -1,5 +1,6 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { apiPublicBaseUrl } from '../../payments/utils/urls';
 import { PassportStrategy } from '@nestjs/passport';
 import { Strategy, VerifyCallback } from 'passport-google-oauth20';
 
@@ -8,7 +9,7 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
   constructor(config: ConfigService) {
     const clientID = config.get<string>('GOOGLE_CLIENT_ID');
     const clientSecret = config.get<string>('GOOGLE_CLIENT_SECRET');
-    const callbackURL = config.get<string>('GOOGLE_CALLBACK_URL') || 'http://localhost:3001/api/auth/google/callback';
+    const callbackURL = config.get<string>('GOOGLE_CALLBACK_URL') || `${apiPublicBaseUrl(config)}/auth/google/callback`;
 
     super({
       clientID: clientID || 'not-configured',
@@ -25,6 +26,10 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
     done: VerifyCallback,
   ): Promise<void> {
     const { id, name, emails, photos } = profile;
+    if (!emails?.[0]?.value || profile._json?.email_verified === false) {
+      done(new UnauthorizedException('Google has not verified this email address'), false);
+      return;
+    }
     const user = {
       googleId: id,
       email: emails?.[0]?.value,

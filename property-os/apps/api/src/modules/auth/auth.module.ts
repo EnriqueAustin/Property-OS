@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
+import { InvitationService } from './invitation.service';
+import { PropertyUser } from '../properties/entities/property-user.entity';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { User } from '../users/entities/user.entity';
 import { RefreshToken } from '../users/entities/refresh-token.entity';
@@ -14,7 +16,7 @@ import { CsrfGuard } from './guards/csrf.guard';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([User, RefreshToken]),
+    TypeOrmModule.forFeature([User, RefreshToken, PropertyUser]),
     PassportModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
@@ -37,7 +39,7 @@ import { CsrfGuard } from './guards/csrf.guard';
       inject: [ConfigService],
     }),
   ],
-  providers: [AuthService, JwtStrategy, GoogleStrategy, EmailProvider, CsrfGuard],
+  providers: [AuthService, InvitationService, JwtStrategy, GoogleStrategy, EmailProvider, CsrfGuard],
   controllers: [AuthController],
   exports: [AuthService, CsrfGuard],
 })

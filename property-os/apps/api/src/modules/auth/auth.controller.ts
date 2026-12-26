@@ -9,6 +9,7 @@ import {
   UseGuards,
   Req,
   Res,
+  HttpCode,
 } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { Throttle } from '@nestjs/throttler';
@@ -16,6 +17,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import type { Request as ExpressRequest, Response } from 'express';
 import { AuthService, Tokens } from './auth.service';
+import { InvitationService } from './invitation.service';
 import { Public } from '../../common/decorators/public.decorator';
 import { RegisterDto } from './dto/register.dto';
 import { ACCESS_COOKIE } from './strategies/jwt.strategy';
@@ -27,6 +29,7 @@ import {
   ResetPasswordDto,
   GoogleExchangeDto,
   AcceptInviteDto,
+  InvitationTokenDto,
   VerifyEmailDto,
   TwoFactorVerifyDto,
   TwoFactorCodeDto,
@@ -46,6 +49,7 @@ const REFRESH_MAX_AGE = 7 * 24 * 60 * 60 * 1000; // 7 days
 export class AuthController {
   constructor(
     private authService: AuthService,
+    private invitations: InvitationService,
     private config: ConfigService,
     private jwtService: JwtService,
   ) {}
@@ -139,12 +143,34 @@ export class AuthController {
     return this.authService.resetPassword(dto.token, dto.newPassword);
   }
 
+  /** Accept a staff invitation by choosing a password (no sign-in yet). */
   @Public()
   @Post('accept-invite')
   async acceptInvite(@Body() dto: AcceptInviteDto, @Res({ passthrough: true }) res: Response) {
-    const result = await this.authService.acceptInvite(dto.token, dto.password);
+    const result = await this.invitations.acceptWithPassword(dto.token, dto.password);
     this.setAuthCookies(res, result.tokens);
     return result;
+  }
+
+  // POST keeps the token out of URLs and access logs.
+  @Public()
+  @Post('invitation')
+  @HttpCode(200)
+  @Throttle({ default: { ttl: 60000, limit: 20 } })
+  describeInvitation(@Body() dto: InvitationTokenDto) {
+    return this.invitations.describe(dto.token);
+  }
+
+  /** Accept a staff invitation with the account that is signed in. */
+  @Post('invitation/accept')
+  acceptInvitation(@Request() req, @Body() dto: InvitationTokenDto) {
+    return this.invitations.acceptAsUser(dto.token, req.user.sub ?? req.user.userId);
+  }
+
+  @Public()
+  @Post('invitation/decline')
+  declineInvitation(@Body() dto: InvitationTokenDto) {
+    return this.invitations.decline(dto.token);
   }
 
   @Public()

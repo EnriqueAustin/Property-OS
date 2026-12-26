@@ -10,6 +10,7 @@ import {
   UseGuards,
   ParseUUIDPipe,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
@@ -43,6 +44,17 @@ export class StaffController {
     @Body() dto: InviteStaffDto,
   ) {
     return this.staffService.inviteStaff(propertyId, dto, req.propertyUser);
+  }
+
+  @Post(':membershipId/resend-invite')
+  @RequirePermission(Permission.STAFF_MANAGE)
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
+  resendInvite(
+    @Request() req,
+    @Param('propertyId', ParseUUIDPipe) propertyId: string,
+    @Param('membershipId', ParseUUIDPipe) membershipId: string,
+  ) {
+    return this.staffService.resendInvite(propertyId, membershipId, req.propertyUser);
   }
 
   @Patch(':membershipId/role')

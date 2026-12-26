@@ -1,4 +1,5 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
+import { API_URL } from './api-url';
+
 
 // Custom header required by the API's CSRF guard on cookie-authenticated,
 // state-changing requests. Simple cross-site forms cannot set custom headers.

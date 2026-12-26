@@ -56,5 +56,5 @@ export function csvSafe(value: unknown): string {
 
 /** Escape LIKE/ILIKE wildcards so user search text is matched literally. */
 export function escapeLike(value: string): string {
-  return value.replace(/[\%_]/g, (c) => `\${c}`);
+  return value.replace(/[\\%_]/g, '\\$&');
 }
