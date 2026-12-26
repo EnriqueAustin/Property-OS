@@ -40,7 +40,7 @@ describe('ChannelsService iCal import (B19, B32)', () => {
       where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(),
       getMany: jest.fn().mockResolvedValue([]),
     };
-    bookingsRepo = { findOne: jest.fn().mockResolvedValue(null), createQueryBuilder: jest.fn(() => missingQb) };
+    bookingsRepo = { findOne: jest.fn().mockResolvedValue(null), update: jest.fn(), createQueryBuilder: jest.fn(() => missingQb) };
     roomsRepo = {
       find: jest.fn(({ where }: any) => Promise.resolve([{ id: `room-${where.room_type_id}`, room_type_id: where.room_type_id }])),
       findOne: jest.fn().mockResolvedValue({ id: 'room-rt-1', room_type_id: 'rt-1' }),
@@ -100,6 +100,20 @@ describe('ChannelsService iCal import (B19, B32)', () => {
     expect(manager.query.mock.calls[0][1]).toEqual(['bk-gone']);
     const cancelled = emitter.emit.mock.calls.find((c: any[]) => c[0] === BOOKING_EVENTS.CANCELLED);
     expect(cancelled[1]).toBeInstanceOf(BookingCancelledEvent);
+  });
+
+  it('links a booking brought in from a file instead of booking the stay again', async () => {
+    ical.parseICalFeed.mockReturnValue([event()]);
+    bookingsRepo.findOne.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'bk-file', source_ref: 'import:abc' });
+    await service.syncICalImport('ch-1', 'prop-1');
+    expect(bookingsRepo.update).toHaveBeenCalledWith('bk-file', { source_ref: 'uid-1@airbnb' });
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('never releases a file-imported booking because it is missing from the feed', async () => {
+    ical.parseICalFeed.mockReturnValue([event()]);
+    await service.syncICalImport('ch-1', 'prop-1');
+    expect(missingQb.andWhere).toHaveBeenCalledWith("b.source_ref NOT LIKE 'import:%'");
   });
 
   it('rate parity compares against the priced rate, not base_price', async () => {
