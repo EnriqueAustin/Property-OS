@@ -45,6 +45,12 @@ import { TourismLevyService } from '../tourism-levy/tourism-levy.service';
 import { PaymentsService } from '../payments/payments.service';
 import { PaymentType } from '../payments/entities/payment.entity';
 import { RatePlan } from '../inventory/entities/rate-plan.entity';
+import {
+  ConsentStatus,
+  ConsentType,
+  GuestConsent,
+  consentPurpose,
+} from '../guests/entities/guest-consent.entity';
 import { Package, PackagePricingType } from '../packages/entities/package.entity';
 import { BookingPackage } from '../packages/entities/booking-package.entity';
 import { holdExpiryOf } from './booking-holds';
@@ -592,9 +598,28 @@ export class BookingsService {
     }
   }
 
+  private async saveConsent(manager: EntityManager, booking: Booking, client: { ip?: string; userAgent?: string }) {
+    const consent = {
+      guest_id: booking.guest_id,
+      property_id: booking.property_id,
+      consent_type: ConsentType.DATA_PROCESSING,
+      status: ConsentStatus.GRANTED,
+    };
+    if (await manager.existsBy(GuestConsent, consent)) return;
+    await manager.save(GuestConsent, {
+      ...consent,
+      purpose: consentPurpose(consent.consent_type),
+      ip_address: client.ip,
+      user_agent: client.userAgent,
+    });
+  }
+
   // -- Public booking (widget) — supports multi-room --------------------------
 
-  async createPublicBooking(dto: PublicBookingDto): Promise<any> {
+  async createPublicBooking(
+    dto: PublicBookingDto,
+    client: { ip?: string; userAgent?: string } = {},
+  ): Promise<any> {
     const property = await this.propertiesRepo.findOne({
       where: { slug: dto.propertySlug, is_active: true, is_published: true },
     });
@@ -665,6 +690,9 @@ export class BookingsService {
         packages: dto.packages,
         promoCode: dto.promoCode?.trim() || undefined,
         status: needsDeposit ? BookingStatus.PENDING : BookingStatus.CONFIRMED,
+        afterCreate: async (manager, booking) => {
+          if (dto.consent) await this.saveConsent(manager, booking, client);
+        },
         beforeNotify: (created) => this.holdIfUnpayable(created),
       },
     );

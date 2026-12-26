@@ -200,6 +200,7 @@ export default function BookingPage() {
           promoCode: promo.valid ? promo.code.trim() : undefined,
           ratePlanId: choice.plan?.id,
           packages: pickedExtras.size > 0 ? Array.from(pickedExtras).map((packageId) => ({ packageId, quantity: 1 })) : undefined,
+          consent,
         },
       });
       if (booking.guestSession?.token) saveGuestToken(booking.guestSession.token);

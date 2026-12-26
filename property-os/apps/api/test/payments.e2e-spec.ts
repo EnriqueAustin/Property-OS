@@ -58,6 +58,7 @@ async function bookOnline(house: House, roomCount = 1) {
       : { roomTypeId: house.typeId }),
     checkIn: day(from), checkOut: day(from + 1), guestCount: 1,
     guest: { firstName: "Siya's", lastName: 'Guest (é)', email },
+    consent: true,
   });
   expect([res.status, res.body.error]).toEqual([201, undefined]);
   const reference = (roomCount > 1 ? res.body.data.bookings[0] : res.body.data).reference_number;
@@ -219,6 +220,14 @@ describeWithDb('Payments', () => {
     const registered = await summary();
     expect(registered.vatRate).toBe(15);
     expect(registered.vatAmount).toBeGreaterThan(0);
+  });
+
+  it('stores the consent a guest gives when booking online', async () => {
+    const booking = await bookOnline(house);
+    const [consent, ...more] = await rows('GuestConsent', { guest_id: booking.guest_id });
+    expect(more).toEqual([]);
+    expect(consent).toMatchObject({ property_id: house.id, consent_type: 'data_processing', status: 'granted' });
+    expect(consent.ip_address).toBeTruthy();
   });
 
   it('refuses to switch on a payment method that is not filled in', async () => {

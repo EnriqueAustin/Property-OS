@@ -22,6 +22,19 @@ export enum ConsentStatus {
   WITHDRAWN = 'withdrawn',
 }
 
+export function consentPurpose(type: ConsentType): string {
+  switch (type) {
+    case ConsentType.DATA_PROCESSING:
+      return 'Processing of personal data for booking management and guest services as required under POPIA.';
+    case ConsentType.MARKETING_EMAIL:
+      return 'Receiving marketing communications via email about promotions and offers.';
+    case ConsentType.MARKETING_WHATSAPP:
+      return 'Receiving marketing communications via WhatsApp about promotions and offers.';
+    case ConsentType.THIRD_PARTY_SHARING:
+      return 'Sharing of personal data with third-party service providers for booking fulfillment.';
+  }
+}
+
 @Entity('guest_consents')
 @Index('idx_consent_guest', ['guest_id'])
 @Index('idx_consent_property', ['property_id'])

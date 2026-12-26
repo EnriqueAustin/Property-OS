@@ -194,8 +194,10 @@ export class BookingsController {
   @Public()
   @Throttle({ default: { ttl: 60000, limit: 30 } })
   @Post('public/bookings')
-  async publicBooking(@Body() dto: PublicBookingDto) {
-    const result = await masked(this.bookings.createPublicBooking(dto));
+  async publicBooking(@Body() dto: PublicBookingDto, @Req() req: any) {
+    const result = await masked(
+      this.bookings.createPublicBooking(dto, { ip: req.ip, userAgent: req.headers['user-agent'] }),
+    );
     const bookingId = result.bookings?.[0]?.id ?? result.id;
     return { ...result, guestSession: await this.guestAccess.issueFirstSession(bookingId) };
   }

@@ -1,5 +1,6 @@
 import {
   IsArray,
+  IsBoolean,
   IsDateString,
   IsInt,
   IsOptional,
@@ -71,6 +72,11 @@ export class PublicBookingDto {
   @ValidateNested({ each: true })
   @Type(() => BookingPackageSelectionDto)
   packages?: BookingPackageSelectionDto[];
+
+  /** The guest ticked the POPIA consent and terms box. */
+  @IsOptional()
+  @IsBoolean()
+  consent?: boolean;
 }
 
 /**

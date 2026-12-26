@@ -16,6 +16,7 @@ import {
   GuestConsent,
   ConsentStatus,
   ConsentType,
+  consentPurpose,
 } from './entities/guest-consent.entity';
 import { DataRetentionSettings } from './entities/data-retention-settings.entity';
 import {
@@ -115,7 +116,7 @@ export class PopiaService {
         property_id: booking.property_id,
         consent_type: type,
         status: ConsentStatus.GRANTED,
-        purpose: this.getPurposeText(type),
+        purpose: consentPurpose(type),
         ip_address: ip ?? (null as any),
         user_agent: userAgent ?? (null as any),
       });
@@ -560,18 +561,5 @@ export class PopiaService {
       throw new NotFoundException('Booking not found');
     }
     return { guest: booking.guest, booking };
-  }
-
-  private getPurposeText(type: ConsentType): string {
-    switch (type) {
-      case ConsentType.DATA_PROCESSING:
-        return 'Processing of personal data for booking management and guest services as required under POPIA.';
-      case ConsentType.MARKETING_EMAIL:
-        return 'Receiving marketing communications via email about promotions and offers.';
-      case ConsentType.MARKETING_WHATSAPP:
-        return 'Receiving marketing communications via WhatsApp about promotions and offers.';
-      case ConsentType.THIRD_PARTY_SHARING:
-        return 'Sharing of personal data with third-party service providers for booking fulfillment.';
-    }
   }
 }
