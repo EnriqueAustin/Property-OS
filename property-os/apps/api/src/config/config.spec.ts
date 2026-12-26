@@ -29,6 +29,11 @@ describe('production settings', () => {
     expect(problem({ [name]: value })).toContain(name);
   });
 
+  it('accepts the example values outside production', () => {
+    const dev = { NODE_ENV: 'development', JWT_SECRET: 'change_me_in_production', JWT_REFRESH_SECRET: '' };
+    expect(problem(dev)).toBeUndefined();
+  });
+
   it('needs a bucket and public address for S3 storage', () => {
     expect(problem({ STORAGE_DRIVER: 's3' })).toContain('S3_BUCKET');
   });

@@ -445,7 +445,7 @@ export class InvoicesService {
         property?.name ?? invoice.property_details?.name ?? '',
       ),
     );
-    this.logger.log(`Invoice ${invoice.invoice_number} email requested for ${guestEmail}`);
+    this.logger.log(`Invoice ${invoice.invoice_number} email requested for booking ${booking.reference_number}`);
     return {
       success: true,
       message: `Invoice ${invoice.invoice_number} email queued for ${guestEmail}`,

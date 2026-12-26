@@ -408,7 +408,7 @@ export class NotificationsService {
       );
     }
 
-    if (booking.guest?.phone) {
+    if (booking.guest?.phone && toggles.whatsapp_booking_confirmation) {
       await this.sendWhatsapp(
         property.id,
         booking.id,

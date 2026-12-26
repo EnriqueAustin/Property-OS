@@ -229,6 +229,28 @@ describe('BillingService', () => {
       expect(mockCancel).toHaveBeenCalledWith('tok-old', expect.anything(), true);
     });
 
+    it('keeps the new plan when a subscription it replaced is charged again', async () => {
+      mockCancel.mockReset().mockResolvedValue(true);
+      subsRepo.findOne.mockResolvedValue({ ...baseSub(), status: 'active', payfast_token: 'tok-new' });
+      eventsRepo.createQueryBuilder
+        .mockReturnValueOnce(makeQb(null))
+        .mockReturnValueOnce(makeQb({ id: 'evt-old' }));
+      await service.handleItn(completeBody(), '127.0.0.1');
+      expect(subsRepo.save).not.toHaveBeenCalled();
+      expect(mockCancel).toHaveBeenCalledTimes(1);
+      expect(mockCancel).toHaveBeenCalledWith('tok-abc', expect.anything(), true);
+    });
+
+    it('ignores a failed charge on a subscription that is not the current one', async () => {
+      subsRepo.findOne.mockResolvedValue({ ...baseSub(), status: 'active', payfast_token: 'tok-new' });
+      const body: Record<string, string> = { ...completeBody(), payment_status: 'FAILED' };
+      delete body.signature;
+      body.signature = signItn(body);
+      await service.handleItn(body, '127.0.0.1');
+      expect(subsRepo.save).not.toHaveBeenCalled();
+      expect(email.send).not.toHaveBeenCalled();
+    });
+
     it('does not end the new plan when PayFast reports the old one cancelled', async () => {
       subsRepo.findOne.mockResolvedValue({ ...baseSub(), status: 'active', payfast_token: 'tok-new' });
       const body: Record<string, string> = {

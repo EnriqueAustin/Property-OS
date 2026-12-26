@@ -8,14 +8,14 @@ import { BillingService } from './billing.service';
 import { GRACE_DAYS } from './plans';
 import { runExclusive } from '../../common/locks/lock.service';
 
+const RENEWAL_LATE_DAYS = 5;
+
 /**
  * Daily billing housekeeping:
  *  - trials ending within 3 days get a reminder email (once)
  *  - expired trials and unpaid renewals become past_due
  *  - past_due beyond the grace period, and cancelled plans whose paid time is over, are suspended
  */
-const RENEWAL_LATE_DAYS = 5;
-
 @Injectable()
 export class BillingLifecycleService {
   private readonly logger = new Logger(BillingLifecycleService.name);

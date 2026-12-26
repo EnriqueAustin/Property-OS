@@ -59,6 +59,7 @@ async function openHouse(rooms: number) {
     eft_bank_name: 'FNB',
     eft_account_holder: 'Example Lodge',
     eft_account_number: '62000000000',
+    eft_branch_code: '250655',
   });
   const id = property.id as string;
   return {

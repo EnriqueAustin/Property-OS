@@ -108,9 +108,8 @@ export class WhatsappProvider {
     if (!phoneNumberId || !accessToken) {
       // Keep the historic stub behaviour when the integration isn't configured.
       this.logger.warn(
-        `[STUB] WhatsApp not sent (WHATSAPP_PHONE_NUMBER_ID / WHATSAPP_ACCESS_TOKEN not set). To: ${payload.to}, Template: ${payload.templateName}`,
+        `[STUB] WhatsApp not sent (WHATSAPP_PHONE_NUMBER_ID / WHATSAPP_ACCESS_TOKEN not set). Template: ${payload.templateName}`,
       );
-      this.logger.debug(`[STUB] Template params: ${JSON.stringify(payload.templateParams)}`);
       return { success: false, error: 'WhatsApp provider not configured' };
     }
 
@@ -154,12 +153,12 @@ export class WhatsappProvider {
         timeout: 15000,
       });
       const providerRef = res.data?.messages?.[0]?.id as string | undefined;
-      this.logger.log(`WhatsApp template '${templateName}' sent to ${to} — id: ${providerRef}`);
+      this.logger.log(`WhatsApp template '${templateName}' sent, id: ${providerRef}`);
       return { success: true, providerRef };
     } catch (err: any) {
       const apiError =
         err?.response?.data?.error?.message || err?.message || 'WhatsApp send failed';
-      this.logger.error(`WhatsApp send failed (${templateName} -> ${to}): ${apiError}`);
+      this.logger.error(`WhatsApp send failed (${templateName}): ${apiError}`);
       return { success: false, error: apiError };
     }
   }

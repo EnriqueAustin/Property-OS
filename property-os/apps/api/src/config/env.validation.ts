@@ -21,9 +21,13 @@ const requiredInProd = (schema: Joi.Schema) =>
 
 const flag = () => Joi.boolean().truthy('true').falsy('false', '');
 
-/** Refuses the example values from .env.example, which are public. */
+/** In production, refuses short secrets and the example values from .env.example, which are public. */
 const secret = () =>
-  requiredInProd(Joi.string().min(32).pattern(/change[_-]/i, { invert: true, name: 'example value' }));
+  Joi.when('NODE_ENV', {
+    is: 'production',
+    then: Joi.string().min(32).pattern(/change[_-]/i, { invert: true, name: 'example value' }).required(),
+    otherwise: Joi.string().empty('').optional(),
+  });
 
 const requiredWith = (key: string, value: string) =>
   Joi.string().empty('').when(key, { is: value, then: Joi.required(), otherwise: Joi.optional() });

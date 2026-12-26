@@ -27,7 +27,12 @@ $fingerprint;
 \o
 COMMIT;
 SQL
-    [ ! -e /backup/failed ] && pg_restore --list /backup/database.dump > /dev/null && [ -s /backup/tables.txt ]
+    if [ -e /backup/failed ]; then
+      echo "pg_dump failed. No backup was made." >&2
+      exit 1
+    fi
+    pg_restore --list /backup/database.dump > /dev/null
+    test -s /backup/tables.txt
     echo "Database saved: $(wc -l < /backup/tables.txt) tables"
     ;;
   restore)

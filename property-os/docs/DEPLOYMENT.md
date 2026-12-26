@@ -105,6 +105,10 @@ days (`BACKUP_KEEP_DAYS`).
 0 1 * * * cd /opt/propertyos/property-os && ./deploy/backup.sh .env.prod /var/backups/propertyos >> /var/log/propertyos-backup.log 2>&1
 ```
 
+The scripts use Postgres 16 tools. For a newer server, set the matching image, for
+example `PG_IMAGE=postgres:17-alpine`. Older tools refuse a newer server, and the
+backup then stops with an error. Have cron email you when the command fails.
+
 With S3 storage there is no photo volume: set `UPLOADS_VOLUME=` (empty) and turn
 on versioning for the bucket.
 

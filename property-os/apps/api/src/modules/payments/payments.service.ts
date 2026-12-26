@@ -257,7 +257,7 @@ export class PaymentsService {
    * One card payment covers the deposit of every room in a group booking. Splits
    * it into one payment per room, so each room's balance is right.
    */
-  private async shareGroupDeposit(manager: EntityManager, payment: Payment, providerRef: string) {
+  private async shareGroupDeposit(manager: EntityManager, payment: Payment, providerRef?: string) {
     if (payment.payment_type !== PaymentType.DEPOSIT) return;
     const rooms: { id: string; owed_cents: string }[] = await manager.query(
       `SELECT b.id, GREATEST(ROUND(COALESCE(b.deposit_amount, 0) * 100) - COALESCE(
@@ -289,7 +289,7 @@ export class PaymentsService {
           currency: payment.currency,
           payment_type: PaymentType.DEPOSIT,
           status: PaymentStatus.COMPLETED,
-          provider: PaymentProvider.PAYFAST,
+          provider: payment.provider,
           provider_ref: providerRef,
           provider_data: { shared_from: payment.id },
           paid_at: new Date(),
@@ -391,7 +391,7 @@ export class PaymentsService {
     if (dto.eftReference) payment.eft_reference = dto.eftReference;
     if (dto.notes) payment.notes = dto.notes;
 
-    const saved = await this.saveReceivedPayment(payment);
+    const saved = await this.saveReceivedPayment(payment, true);
     this.eventEmitter.emit(
       PAYMENT_EVENTS.COMPLETED,
       new PaymentCompletedEvent(saved.booking_id, Number(saved.amount), 'EFT'),
@@ -446,15 +446,22 @@ export class PaymentsService {
    * Stores money staff say has arrived. If the booking's hold ran out in the
    * meantime, the room is taken back in the same transaction, or a 409 says it has gone.
    */
-  private async saveReceivedPayment(payment: Payment): Promise<Payment> {
+  private async saveReceivedPayment(payment: Payment, coversGroup = false): Promise<Payment> {
     const booking = await this.bookingsRepo.findOne({
       where: { id: payment.booking_id, property_id: payment.property_id },
     });
-    if (!isAutoCancelled(booking)) return this.paymentsRepo.save(payment);
+    const save = async (manager: EntityManager) => {
+      const row = await manager.save(Payment, payment);
+      if (coversGroup) await this.shareGroupDeposit(manager, row);
+      return row;
+    };
+    if (!isAutoCancelled(booking)) {
+      return coversGroup && booking?.group_id ? this.dataSource.transaction(save) : this.paymentsRepo.save(payment);
+    }
 
     const { saved, reinstated } = await this.dataSource.transaction(async (manager) => ({
       reinstated: await reinstateAutoCancelled(manager, payment.booking_id),
-      saved: await manager.save(Payment, payment),
+      saved: await save(manager),
     }));
     for (const id of reinstated) {
       this.eventEmitter.emit(BOOKING_EVENTS.MODIFIED, reinstatedEvent(id, payment.property_id));

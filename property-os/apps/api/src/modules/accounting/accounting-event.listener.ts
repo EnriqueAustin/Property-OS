@@ -59,18 +59,31 @@ export class AccountingEventListener {
       });
       const payment = payments[0];
       if (!payment) return;
+      // One card payment can be split over the rooms of a group.
+      const parts = payment.provider_ref
+        ? await this.paymentsRepo.find({
+            where: {
+              property_id: payment.property_id,
+              provider_ref: payment.provider_ref,
+              payment_type: payment.payment_type,
+              status: PaymentStatus.COMPLETED,
+            },
+          })
+        : [payment];
 
       const connections = await this.accountingService.getActiveConnections(payment.property_id);
       for (const conn of connections) {
         if (!conn.settings?.sync_payments) continue;
         if (!conn.settings?.auto_sync_enabled) continue;
 
-        try {
-          await this.accountingService.syncPayment(conn.id, payment.id);
-        } catch (err: any) {
-          this.logger.error(
-            `Auto-sync payment for booking ${event.bookingId} to ${conn.provider_type} failed: ${err.message}`,
-          );
+        for (const part of parts) {
+          try {
+            await this.accountingService.syncPayment(conn.id, part.id);
+          } catch (err: any) {
+            this.logger.error(
+              `Auto-sync payment for booking ${part.booking_id} to ${conn.provider_type} failed: ${err.message}`,
+            );
+          }
         }
       }
     } catch (err: any) {

@@ -310,6 +310,15 @@ export class BillingService {
     const status = body.payment_status;
     const token = body.token || null;
 
+    if (status === 'COMPLETE' && token && (await this.wasReplaced(sub, token))) {
+      await this.recordEvent(sub.id, 'payfast_itn', { pf_payment_id: pfPaymentId, payment_status: status, token });
+      const stopped = await this.stopAtPayfast(token);
+      this.logger.error(
+        `Subscription ${subId} was charged on a plan the customer had left. Refund it in the PayFast dashboard${stopped ? '' : ', and cancel it there'}.`,
+      );
+      return;
+    }
+
     if (status === 'COMPLETE') {
       const periodEnd = new Date();
       periodEnd.setMonth(periodEnd.getMonth() + 1);
@@ -351,13 +360,16 @@ export class BillingService {
     }
 
     if (status === 'FAILED') {
-      sub.status = 'past_due';
-      await this.subsRepo.save(sub);
+      const current = !token || !sub.payfast_token || token === sub.payfast_token;
+      if (current) {
+        sub.status = 'past_due';
+        await this.subsRepo.save(sub);
+      }
       await this.recordEvent(sub.id, 'payfast_itn', {
         pf_payment_id: pfPaymentId,
         payment_status: status,
       });
-      await this.sendPaymentFailedEmail(sub.user_id);
+      if (current) await this.sendPaymentFailedEmail(sub.user_id);
       return;
     }
 
@@ -366,6 +378,18 @@ export class BillingService {
       pf_payment_id: pfPaymentId,
       payment_status: status,
     });
+  }
+
+  /** True for a renewal of a subscription that an earlier plan change could not cancel. */
+  private async wasReplaced(sub: Subscription, token: string): Promise<boolean> {
+    if (!sub.payfast_token || token === sub.payfast_token) return false;
+    const event = await this.eventsRepo
+      .createQueryBuilder('e')
+      .where('e.subscription_id = :subId', { subId: sub.id })
+      .andWhere('e.type = :type', { type: 'old_subscription_still_active' })
+      .andWhere("e.payload ->> 'token' = :token", { token })
+      .getOne();
+    return !!event;
   }
 
   // -- Emails -----------------------------------------------------------------

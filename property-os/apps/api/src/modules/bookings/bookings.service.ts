@@ -68,6 +68,8 @@ export interface CreateBookingOpts {
   /** Run inside the booking transaction, before anything else and just before commit. */
   beforeCreate?: (manager: EntityManager) => Promise<void>;
   afterCreate?: (manager: EntityManager, booking: Booking) => Promise<void>;
+  /** Runs after commit, before anyone is told about the booking. */
+  beforeNotify?: (bookings: Booking[]) => Promise<void>;
   /** Unauthenticated widget booking: no backdating, never mutates existing guests. */
   isPublic?: boolean;
   property?: Property;
@@ -439,6 +441,8 @@ export class BookingsService {
       await this.applyTourismLevy(property.id, created.bookings);
     }
 
+    await opts.beforeNotify?.(created.bookings);
+
     // Emit only after commit so listeners can load the booking.
     for (const b of created.bookings) {
       this.eventEmitter.emit(
@@ -560,9 +564,9 @@ export class BookingsService {
         quote,
         ratePlanId: stay.ratePlanId ?? undefined,
         status: quote.deposit > 0 ? BookingStatus.PENDING : BookingStatus.CONFIRMED,
+        beforeNotify: (bookings) => this.holdIfUnpayable(bookings),
       },
     )) as Booking;
-    await this.holdIfUnpayable([booking]);
     return booking;
   }
 
@@ -661,6 +665,7 @@ export class BookingsService {
         packages: dto.packages,
         promoCode: dto.promoCode?.trim() || undefined,
         status: needsDeposit ? BookingStatus.PENDING : BookingStatus.CONFIRMED,
+        beforeNotify: (created) => this.holdIfUnpayable(created),
       },
     );
 
@@ -700,8 +705,6 @@ export class BookingsService {
       }
       depositAmount = depositAmount / 100;
     }
-
-    await this.holdIfUnpayable(bookings);
 
     if (isMultiRoom) {
       return {

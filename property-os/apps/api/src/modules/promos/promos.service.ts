@@ -166,7 +166,7 @@ export class PromosService {
     nights?: number,
     totalAmount?: number,
   ) {
-    const property = await this.propertiesRepo.findOne({ where: { slug } });
+    const property = await this.propertiesRepo.findOne({ where: { slug, is_active: true, is_published: true } });
     if (!property) throw new NotFoundException('Property not found');
     return this.validate(property.id, code, nights, totalAmount);
   }

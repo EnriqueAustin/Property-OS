@@ -139,7 +139,7 @@ export class ReviewsService {
   async getPublicReviews(propertySlug: string) {
     const manager: any = (this.reviewsRepo as any).manager;
     if (manager?.query) {
-      const found = await manager.query('SELECT 1 FROM properties WHERE slug = $1 LIMIT 1', [propertySlug]);
+      const found = await manager.query('SELECT 1 FROM properties WHERE slug = $1 AND is_active AND is_published LIMIT 1', [propertySlug]);
       if (!found?.length) throw new NotFoundException('Property not found');
     }
     const reviews = await this.reviewsRepo

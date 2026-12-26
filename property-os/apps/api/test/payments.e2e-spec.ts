@@ -189,6 +189,36 @@ describeWithDb('Payments', () => {
     expect(methods.body.data).toEqual({ payfast: false, snapscan: false, eft: false, testMode: false });
     await settle();
     expect(await rows('SmartAlert', { property_id: bare.id, alert_type: 'payment_problem' })).toHaveLength(1);
+    const emails = await rows('Notification', { booking_id: booking.id, recipient_type: 'guest', channel: 'email' });
+    expect(emails.filter((n) => /30 minutes/.test(n.body))).toEqual([]);
+  });
+
+  it('splits a confirmed EFT over the rooms of a group', async () => {
+    const eft = await openHouse({
+      eft_enabled: true, eft_bank_name: 'FNB', eft_account_holder: 'Example', eft_account_number: '62000000000',
+    });
+    const booking = await bookOnline(eft, 2);
+    const started = await http(app).post(`/api/properties/${eft.id}/payments/eft`).set(eft.auth).send({ bookingId: booking.id, paymentType: 'deposit' });
+    expect([started.status, started.body.error]).toEqual([201, undefined]);
+    const [pending] = await rows('Payment', { booking_id: booking.id });
+    const confirmed = await http(app).patch(`/api/properties/${eft.id}/payments/${pending.id}/confirm-eft`).set(eft.auth).send({});
+    expect([confirmed.status, confirmed.body.error]).toEqual([200, undefined]);
+    for (const room of await rows('Booking', { group_id: booking.group_id })) {
+      const paid = await rows('Payment', { booking_id: room.id, status: 'completed' });
+      expect(paid.map((p) => [Number(p.amount), p.provider])).toEqual([[500, 'eft']]);
+    }
+  });
+
+  it('counts VAT only for a VAT-registered property', async () => {
+    const summary = async () =>
+      (await http(app).get(`/api/properties/${house.id}/reports/financial-summary`).set(house.auth).query({ startDate: day(-1), endDate: day(1) })).body.data;
+    expect(await summary()).toMatchObject({ vatRate: 0, vatAmount: 0 });
+    const set = (vat_number: string) => http(app).patch(`/api/properties/${house.id}`).set(house.auth).send({ vat_number });
+    expect((await set('123')).status).toBe(400);
+    expect((await set('4123456789')).status).toBe(200);
+    const registered = await summary();
+    expect(registered.vatRate).toBe(15);
+    expect(registered.vatAmount).toBeGreaterThan(0);
   });
 
   it('refuses to switch on a payment method that is not filled in', async () => {

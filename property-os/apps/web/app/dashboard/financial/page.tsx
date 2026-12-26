@@ -110,6 +110,7 @@ export default function FinancialPage() {
   useEffect(() => { void load(); }, [load]);
 
   const label = periodLabel(period);
+  const vatRegistered = !!data && data.summary.vatRate > 0;
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -139,12 +140,16 @@ export default function FinancialPage() {
               <Line label="Kept after refunds" strong>
                 <Money amount={data.summary.netRevenue} />
               </Line>
-              <Line label={`VAT included (${data.summary.vatRate}%)`} note="Worked out from what you kept. Only relevant if you are VAT registered.">
-                <Money amount={data.summary.vatAmount} />
-              </Line>
-              <Line label="Kept before VAT">
-                <Money amount={data.summary.revenueExVat} />
-              </Line>
+              {vatRegistered && (
+                <>
+                  <Line label={`VAT included (${data.summary.vatRate}%)`} note="Worked out from what you kept.">
+                    <Money amount={data.summary.vatAmount} />
+                  </Line>
+                  <Line label="Kept before VAT">
+                    <Money amount={data.summary.revenueExVat} />
+                  </Line>
+                </>
+              )}
             </dl>
             <p className="mt-4 text-sm text-muted">
               Of the payments received: <Money amount={data.summary.depositsCollected} /> deposits, <Money amount={data.summary.balancesCollected} /> balances and{' '}
@@ -184,7 +189,7 @@ export default function FinancialPage() {
             )}
           </Panel>
 
-          <Panel flush title="By month" description={`Payments received and VAT, ${label}.`}>
+          <Panel flush title="By month" description={`Payments received${vatRegistered ? ' and VAT' : ''}, ${label}.`}>
             <DataList
               label="Money in by month"
               rows={data.tax}
@@ -193,13 +198,23 @@ export default function FinancialPage() {
                 { key: 'p', header: 'Month', cell: (p) => periodName(p.period) },
                 { key: 'g', header: 'Received', align: 'right', cell: (p) => <Money amount={p.grossRevenue} /> },
                 { key: 'r', header: 'Refunded', align: 'right', cell: (p) => <Money amount={-p.refunds} /> },
-                { key: 'v', header: 'VAT included', align: 'right', cell: (p) => <Money amount={p.vatAmount} /> },
-                { key: 'n', header: 'Before VAT', align: 'right', cell: (p) => <Money amount={p.revenueExVat} /> },
+                ...(vatRegistered
+                  ? [
+                      { key: 'v', header: 'VAT included', align: 'right' as const, cell: (p: TaxPeriod) => <Money amount={p.vatAmount} /> },
+                      { key: 'n', header: 'Before VAT', align: 'right' as const, cell: (p: TaxPeriod) => <Money amount={p.revenueExVat} /> },
+                    ]
+                  : []),
               ]}
               phone={(p) => ({
                 title: periodName(p.period),
                 aside: <Money amount={p.grossRevenue - p.refunds} className="font-medium" />,
-                detail: <>VAT included <Money amount={p.vatAmount} />{p.refunds > 0 && <>, refunded <Money amount={p.refunds} /></>}</>,
+                detail: (
+                  <>
+                    {vatRegistered && <>VAT included <Money amount={p.vatAmount} /></>}
+                    {vatRegistered && p.refunds > 0 && ', '}
+                    {p.refunds > 0 && <>refunded <Money amount={p.refunds} /></>}
+                  </>
+                ),
               })}
               empty={{ title: 'No payments in this period', body: 'Pick a wider period to see more.' }}
             />

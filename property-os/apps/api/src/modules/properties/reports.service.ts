@@ -5,6 +5,8 @@ import { computeLedgers } from '../payments/utils/ledger';
 import { fromCents } from '../payments/utils/money';
 import { daysBetween, todayIn, toYmd } from '../../common/dates';
 
+const VAT_REGISTERED = `EXISTS (SELECT 1 FROM properties WHERE id = $1 AND vat_number IS NOT NULL) AS vat_registered`;
+
 @Injectable()
 export class ReportsService {
   constructor(
@@ -230,7 +232,8 @@ export class ReportsService {
         COALESCE(SUM(CASE WHEN payment_type = 'full' AND status = 'completed' AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day') THEN amount ELSE 0 END), 0) AS full_payments,
         COUNT(CASE WHEN status = 'completed' AND payment_type != 'refund' AND paid_at >= $2 AND paid_at < ($3::date + INTERVAL '1 day') THEN 1 END) AS completed_count,
         COUNT(CASE WHEN status = 'failed' AND created_at >= $2 AND created_at < ($3::date + INTERVAL '1 day') THEN 1 END) AS failed_count,
-        COUNT(CASE WHEN status = 'pending' AND created_at >= $2 AND created_at < ($3::date + INTERVAL '1 day') THEN 1 END) AS pending_count
+        COUNT(CASE WHEN status = 'pending' AND created_at >= $2 AND created_at < ($3::date + INTERVAL '1 day') THEN 1 END) AS pending_count,
+        ${VAT_REGISTERED}
        FROM payments
        WHERE property_id = $1`,
       [propertyId, startDate, endDate],
@@ -241,7 +244,7 @@ export class ReportsService {
     const totalRefunds = parseFloat(r.total_refunds);
 
     const netRevenue = grossRevenue - totalRefunds;
-    const vatRate = 15;
+    const vatRate = r.vat_registered ? 15 : 0;
     const vatAmount = Math.round(netRevenue * (vatRate / (100 + vatRate)) * 100) / 100;
     const revenueExVat = Math.round((netRevenue - vatAmount) * 100) / 100;
 
@@ -272,7 +275,8 @@ export class ReportsService {
       `SELECT
         ${group} AS period,
         COALESCE(SUM(CASE WHEN payment_type != 'refund' THEN amount ELSE 0 END), 0) AS gross_revenue,
-        COALESCE(SUM(CASE WHEN payment_type = 'refund' THEN amount ELSE 0 END), 0) AS refunds
+        COALESCE(SUM(CASE WHEN payment_type = 'refund' THEN amount ELSE 0 END), 0) AS refunds,
+        ${VAT_REGISTERED}
        FROM payments p
        WHERE p.property_id = $1
          AND p.status = 'completed'
@@ -282,9 +286,8 @@ export class ReportsService {
       [propertyId, startDate, endDate],
     );
 
-    const vatRate = 15;
-
     return periods.map((p: any) => {
+      const vatRate = p.vat_registered ? 15 : 0;
       const gross = parseFloat(p.gross_revenue);
       const refunds = parseFloat(p.refunds);
       const net = gross - refunds;
