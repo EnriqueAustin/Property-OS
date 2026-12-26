@@ -4,5 +4,5 @@ export * from './data-list';
 export * from './dialog';
 export * from './feedback';
 export * from './field';
-export * from './layout';
+export * from './page-parts';
 export * from './status';
