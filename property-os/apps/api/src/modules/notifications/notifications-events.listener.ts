@@ -7,6 +7,8 @@ import { NotificationsService } from './notifications.service';
 import { NotificationTemplate, RecipientType } from './entities/notification.entity';
 import { escapeHtml } from './templates/html-escape.util';
 import { Property } from '../properties/entities/property.entity';
+import { WEBSITE_ENQUIRY_EVENT } from '../enquiries/enquiries.service';
+import type { Enquiry } from '../enquiries/entities/enquiry.entity';
 import { AlertsService, ALERT_CREATED_EVENT } from '../alerts/alerts.service';
 import {
   ABANDONED_BOOKING_RECOVERY_EVENT,
@@ -90,6 +92,33 @@ export class NotificationsEventsListener {
       );
     } catch (err: any) {
       this.logger.error(`Unplaced-payment email failed: ${err?.message ?? err}`);
+    }
+  }
+
+  @OnEvent(WEBSITE_ENQUIRY_EVENT)
+  async onWebsiteEnquiry(e: Enquiry) {
+    try {
+      const property = await this.propertiesRepo.findOne({ where: { id: e.property_id } });
+      if (!property?.email) return;
+      const base = this.config.get<string>('FRONTEND_URL', 'http://localhost:3000').replace(/\/+$/, '');
+      const contact = [e.phone, e.email].filter(Boolean).join(', ');
+      const stay = e.check_in && e.check_out ? `<p>${escapeHtml(e.check_in)} to ${escapeHtml(e.check_out)}</p>` : '';
+      const html =
+        `<p><strong>${escapeHtml(e.guest_name)}</strong> sent an enquiry from your website.</p>` +
+        `<p>${escapeHtml(contact)}</p>` +
+        stay +
+        (e.message ? `<p style="white-space: pre-line;">${escapeHtml(e.message)}</p>` : '') +
+        `<p><a href="${base}/dashboard/enquiries/${e.id}">Open the enquiry</a></p>`;
+      await this.notifications.sendStandaloneEmail(
+        property.id,
+        NotificationTemplate.SMART_ALERT,
+        RecipientType.OWNER,
+        property.email,
+        `New enquiry from ${e.guest_name}`,
+        html,
+      );
+    } catch (err: any) {
+      this.logger.warn(`Enquiry email for ${e?.id} failed: ${err?.message ?? err}`);
     }
   }
 

@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { Enquiry } from '../enquiries/entities/enquiry.entity';
+import { EnquiryQuote } from '../enquiries/entities/enquiry-quote.entity';
 import { Repository, ObjectLiteral } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { Guest } from '../bookings/entities/guest.entity';
@@ -37,6 +39,10 @@ export class DataExportService {
     private readonly invoicesRepo: Repository<Invoice>,
     @InjectRepository(Payment)
     private readonly paymentsRepo: Repository<Payment>,
+    @InjectRepository(Enquiry)
+    private readonly enquiriesRepo: Repository<Enquiry>,
+    @InjectRepository(EnquiryQuote)
+    private readonly quotesRepo: Repository<EnquiryQuote>,
     @InjectRepository(Room)
     private readonly roomsRepo: Repository<Room>,
     private readonly audit: AuditService,
@@ -345,6 +351,8 @@ export class DataExportService {
       ['invoices', () => this.jsonSection(this.invoicesRepo, propertyId, write)],
       ['payments', () => this.jsonSection(this.paymentsRepo, propertyId, write)],
       ['rooms', () => this.jsonSection(this.roomsRepo, propertyId, write)],
+      ['enquiries', () => this.jsonSection(this.enquiriesRepo, propertyId, write)],
+      ['quotes', () => this.jsonSection(this.quotesRepo, propertyId, write)],
     ];
 
     for (let s = 0; s < sections.length; s++) {

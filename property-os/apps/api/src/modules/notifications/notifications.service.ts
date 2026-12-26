@@ -11,7 +11,9 @@ import {
 } from './entities/notification.entity';
 import { NotificationSettings } from './entities/notification-settings.entity';
 import { UpdateNotificationSettingsDto } from './dto/notification-settings.dto';
-import { Booking } from '../bookings/entities/booking.entity';
+import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
+import { holdExpiryOf } from '../bookings/booking-holds';
+import { DEFAULT_TIMEZONE } from '../../common/dates';
 import { Property } from '../properties/entities/property.entity';
 import {
   GuestConsent,
@@ -25,6 +27,7 @@ import { EmailTemplatesService } from './email-templates.service';
 import {
   BookingTemplateData,
   bookingConfirmationEmail,
+  depositDueEmail,
   bookingCancellationEmail,
   bookingModifiedEmail,
   newBookingAlertEmail,
@@ -47,6 +50,8 @@ import {
 
 /** Delay between re-reads while waiting for the emitter's transaction to commit. */
 const BOOKING_VISIBILITY_RETRY_MS = 500;
+
+type EventToggles = Awaited<ReturnType<NotificationsService['getEventToggles']>>;
 
 @Injectable()
 export class NotificationsService {
@@ -269,42 +274,10 @@ export class NotificationsService {
     const templateData = this.buildTemplateData(booking, property);
     const toggles = await this.getEventToggles(property.id);
 
-    // Email to guest
-    if (booking.guest?.email && toggles.email_booking_confirmation) {
-      const { subject, html } = await this.renderEmail(
-        property.id,
-        NotificationTemplate.BOOKING_CONFIRMATION,
-        templateData,
-        bookingConfirmationEmail(templateData),
-      );
-      await this.sendEmail(
-        property.id,
-        booking.id,
-        NotificationTemplate.BOOKING_CONFIRMATION,
-        RecipientType.GUEST,
-        booking.guest.email,
-        subject,
-        html,
-      );
-    }
-
-    // WhatsApp to guest
-    if (booking.guest?.phone && toggles.whatsapp_booking_confirmation) {
-      await this.sendWhatsapp(
-        property.id,
-        booking.id,
-        NotificationTemplate.BOOKING_CONFIRMATION,
-        RecipientType.GUEST,
-        booking.guest.phone,
-        'booking_confirmation',
-        {
-          guest_name: `${booking.guest.first_name} ${booking.guest.last_name}`,
-          property: property.name,
-          ref: booking.reference_number,
-          check_in: booking.check_in,
-          check_out: booking.check_out,
-        },
-      );
+    if (booking.status === BookingStatus.PENDING) {
+      await this.sendDepositDue(booking, property, templateData, toggles);
+    } else {
+      await this.sendConfirmation(booking, property, templateData, toggles);
     }
 
     // Email alert to owner
@@ -330,6 +303,81 @@ export class NotificationsService {
         html,
       );
     }
+  }
+
+  private async sendConfirmation(
+    booking: Booking,
+    property: Property,
+    templateData: BookingTemplateData,
+    toggles: EventToggles,
+  ) {
+    if (booking.guest?.email && toggles.email_booking_confirmation) {
+      const { subject, html } = await this.renderEmail(
+        property.id,
+        NotificationTemplate.BOOKING_CONFIRMATION,
+        templateData,
+        bookingConfirmationEmail(templateData),
+      );
+      await this.sendEmail(
+        property.id,
+        booking.id,
+        NotificationTemplate.BOOKING_CONFIRMATION,
+        RecipientType.GUEST,
+        booking.guest.email,
+        subject,
+        html,
+      );
+    }
+
+    if (booking.guest?.phone && toggles.whatsapp_booking_confirmation) {
+      await this.sendWhatsapp(
+        property.id,
+        booking.id,
+        NotificationTemplate.BOOKING_CONFIRMATION,
+        RecipientType.GUEST,
+        booking.guest.phone,
+        'booking_confirmation',
+        {
+          guest_name: `${booking.guest.first_name} ${booking.guest.last_name}`,
+          property: property.name,
+          ref: booking.reference_number,
+          check_in: booking.check_in,
+          check_out: booking.check_out,
+        },
+      );
+    }
+  }
+
+  private async sendDepositDue(
+    booking: Booking,
+    property: Property,
+    templateData: BookingTemplateData,
+    toggles: EventToggles,
+  ) {
+    if (!booking.guest?.email || !toggles.email_booking_confirmation) return;
+    const holdEnds = holdExpiryOf(booking);
+    const base = (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '');
+    const { subject, html } = depositDueEmail({
+      ...templateData,
+      amountDue: Number(booking.deposit_amount || booking.total_price).toFixed(2),
+      heldUntil:
+        holdEnds &&
+        new Intl.DateTimeFormat('en-ZA', {
+          dateStyle: 'full',
+          timeStyle: 'short',
+          timeZone: property.timezone || DEFAULT_TIMEZONE,
+        }).format(holdEnds),
+      payUrl: `${base}/pay/${encodeURIComponent(booking.reference_number)}`,
+    });
+    await this.sendEmail(
+      property.id,
+      booking.id,
+      NotificationTemplate.PAYMENT_REMINDER,
+      RecipientType.GUEST,
+      booking.guest.email,
+      subject,
+      html,
+    );
   }
 
   async onBookingCancelled(bookingId: string, reason?: string) {
@@ -382,6 +430,11 @@ export class NotificationsService {
     if (!property) return;
 
     const templateData = this.buildTemplateData(booking, property);
+
+    if (changes.status?.new === BookingStatus.CONFIRMED) {
+      await this.sendConfirmation(booking, property, templateData, await this.getEventToggles(property.id));
+      if (Object.keys(changes).length === 1) return;
+    }
 
     const fieldLabels: Record<string, string> = {
       check_in: 'Check-in date',

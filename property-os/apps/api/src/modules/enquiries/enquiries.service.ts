@@ -5,7 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { OnEvent } from '@nestjs/event-emitter';
+import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
 import { daysBetween, todayIn } from '../../common/dates';
@@ -38,6 +38,7 @@ const FOLLOW_UP_STATUSES = [
   EnquiryStatus.ACCEPTED,
 ];
 const LONGEST_STAY_NIGHTS = 365;
+export const WEBSITE_ENQUIRY_EVENT = 'enquiry.website';
 const RECEIVED = { received: true };
 
 @Injectable()
@@ -53,6 +54,7 @@ export class EnquiriesService {
     @InjectRepository(RoomType)
     private readonly roomTypes: Repository<RoomType>,
     private readonly dataSource: DataSource,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   async list(propertyId: string, query: ListEnquiriesQueryDto) {
@@ -154,13 +156,14 @@ export class EnquiriesService {
       );
     }
     await this.assertDetails(property.id, dto);
-    await this.enquiries.save(
+    const saved = await this.enquiries.save(
       this.enquiries.create({
         ...this.columns(dto),
         property_id: property.id,
         channel: EnquiryChannel.WEBSITE,
       }),
     );
+    this.eventEmitter.emit(WEBSITE_ENQUIRY_EVENT, saved);
     return RECEIVED;
   }
 

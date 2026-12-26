@@ -436,6 +436,25 @@ export class PopiaService {
         [guest.id, originalEmail, guest.property_id],
       );
 
+      // Enquiries: found by the guest's address or through an accepted quote.
+      await tx.query(
+        `WITH mine AS (
+           SELECT e.id FROM enquiries e
+           WHERE e.property_id = $2
+             AND (($3::text IS NOT NULL AND lower(e.email) = lower($3))
+               OR e.id IN (SELECT q.enquiry_id FROM enquiry_quotes q
+                           JOIN bookings b ON b.id = q.booking_id WHERE b.guest_id = $1))
+         ), quotes AS (
+           UPDATE enquiry_quotes SET note = NULL, emailed_to = NULL
+           WHERE enquiry_id IN (SELECT id FROM mine)
+         )
+         UPDATE enquiries
+         SET guest_name = 'Anonymised Guest', email = NULL, phone = NULL,
+             message = NULL, lost_reason = NULL
+         WHERE id IN (SELECT id FROM mine)`,
+        [guest.id, guest.property_id, originalEmail],
+      );
+
       // Invoices (B5): amounts/line items kept for tax records; the guest
       // snapshot is replaced with the anonymised identity.
       await tx.query(
@@ -624,6 +643,16 @@ export class PopiaService {
           [bookingIds],
         )
       : [];
+    const enquiries = await safeQuery(
+      `SELECT e.guest_name, e.email, e.phone, e.message, e.check_in, e.check_out,
+              e.guest_count, e.status, e.created_at
+       FROM enquiries e
+       WHERE e.property_id = $2
+         AND (lower(e.email) = lower($3)
+           OR e.id IN (SELECT q.enquiry_id FROM enquiry_quotes q
+                       JOIN bookings b ON b.id = q.booking_id WHERE b.guest_id = $1))`,
+      [guest.id, guest.property_id, guest.email],
+    );
     const reviews = await safeQuery(
       `SELECT booking_id, overall_rating, comment, status, created_at
        FROM reviews WHERE guest_id = $1`,
@@ -663,6 +692,7 @@ export class PopiaService {
       invoices,
       notifications,
       reviews,
+      enquiries,
       consents: consents.map((c) => ({
         type: c.consent_type,
         status: c.status,

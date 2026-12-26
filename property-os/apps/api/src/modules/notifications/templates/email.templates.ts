@@ -44,6 +44,32 @@ export function bookingConfirmationEmail(data: BookingTemplateData): {
   };
 }
 
+export interface DepositDueData extends BookingTemplateData {
+  amountDue: string;
+  heldUntil: string | null;
+  payUrl: string;
+}
+
+/** Sent for a new booking that is only held: it must never read as a confirmation. */
+export function depositDueEmail(data: DepositDueData): { subject: string; html: string } {
+  const e = escapeHtml;
+  return {
+    subject: `Your room is held. Deposit due for ${data.referenceNumber}`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+        <h2 style="color: #1b5e4b;">We are holding your room</h2>
+        <p>Hi ${e(data.guestName)},</p>
+        <p>Your booking at <strong>${e(data.propertyName)}</strong> is not confirmed yet. Pay ${e(data.currency)} ${e(data.amountDue)} to confirm it.</p>
+        ${data.heldUntil ? `<p>The room is held until <strong>${e(data.heldUntil)}</strong>, unless your payment page shows a later time. After that it can be booked by someone else.</p>` : ''}
+        <p>${e(data.roomName)}, ${e(data.checkIn)} to ${e(data.checkOut)}. Reference: <strong>${e(data.referenceNumber)}</strong>.</p>
+        <p style="margin: 24px 0;">
+          <a href="${safeUrl(data.payUrl)}" style="background: #1b5e4b; color: #fff; padding: 12px 20px; border-radius: 6px; text-decoration: none; display: inline-block;">See how to pay</a>
+        </p>
+      </div>
+    `,
+  };
+}
+
 export function bookingCancellationEmail(
   data: BookingTemplateData & { reason?: string },
 ): { subject: string; html: string } {

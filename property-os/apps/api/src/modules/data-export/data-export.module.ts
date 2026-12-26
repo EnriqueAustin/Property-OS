@@ -5,6 +5,8 @@ import { Guest } from '../bookings/entities/guest.entity';
 import { Invoice } from '../payments/entities/invoice.entity';
 import { Payment } from '../payments/entities/payment.entity';
 import { Room } from '../inventory/entities/room.entity';
+import { Enquiry } from '../enquiries/entities/enquiry.entity';
+import { EnquiryQuote } from '../enquiries/entities/enquiry-quote.entity';
 import { PropertiesModule } from '../properties/properties.module';
 import { AuditModule } from '../audit/audit.module';
 import { DataExportService } from './data-export.service';
@@ -17,7 +19,7 @@ import { DataExportController } from './data-export.controller';
  */
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Booking, Guest, Invoice, Payment, Room]),
+    TypeOrmModule.forFeature([Booking, Guest, Invoice, Payment, Room, Enquiry, EnquiryQuote]),
     PropertiesModule,
     AuditModule,
   ],

@@ -193,6 +193,32 @@ describe('NotificationsService', () => {
     });
   });
 
+  describe('a booking that is only held', () => {
+    const sent = () => mockEmailProvider.send.mock.calls.map((c: unknown[]) => JSON.stringify(c)).join(' ');
+    beforeEach(() => {
+      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+      mockSettingsRepo.findOne.mockResolvedValue({ whatsapp_booking_confirmation: true });
+      mockEmailProvider.send.mockClear();
+      mockWhatsappProvider.send.mockClear();
+    });
+
+    it('asks for the deposit and never says confirmed', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue({ ...mockBooking, status: 'pending', source: 'direct', deposit_amount: 500, booked_at: new Date() });
+      await service.onBookingCreated('book-1');
+      expect(sent()).toContain('Deposit due');
+      expect(sent()).toContain('500.00');
+      expect(sent()).not.toContain('Booking Confirmed');
+      expect(mockWhatsappProvider.send).not.toHaveBeenCalled();
+    });
+
+    it('sends the confirmation once it is confirmed, not a change notice', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue({ ...mockBooking, status: 'confirmed' });
+      await service.onBookingModified('book-1', { status: { old: 'pending', new: 'confirmed' } });
+      expect(sent()).toContain('Booking Confirmed');
+      expect(sent()).not.toContain('Modified');
+    });
+  });
+
   describe('per-event toggles (B22)', () => {
     it('skips guest + owner emails and WhatsApp when the toggles are off', async () => {
       mockBookingsRepo.findOne.mockResolvedValue(mockBooking);

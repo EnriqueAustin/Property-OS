@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { LoggerModule } from 'nestjs-pino';
 import { randomUUID } from 'crypto';
+import { safeUrl } from './safe-url';
 import type { IncomingMessage, ServerResponse } from 'http';
 
 /**
@@ -34,6 +35,12 @@ export const AppLoggerModule = LoggerModule.forRoot({
         req.url === '/health' ||
         req.url === '/health/live' ||
         req.url === '/health/ready',
+    },
+    serializers: {
+      req: (req: { url?: string; query?: unknown; params?: unknown }) => {
+        const { query: _query, params: _params, ...rest } = req;
+        return { ...rest, url: safeUrl(req.url) };
+      },
     },
     redact: {
       paths: [
