@@ -83,6 +83,7 @@ import { QueueModule } from './modules/queue/queue.module';
 import { BillingModule } from './modules/billing/billing.module';
 import { CsrfGuard } from './modules/auth/guards/csrf.guard';
 import { GuestAccessModule } from './modules/bookings/guest-access/guest-access.module';
+import { EnquiriesModule } from './modules/enquiries/enquiries.module';
 import { DataExportModule } from './modules/data-export/data-export.module';
 import { envValidationSchema } from './config/env.validation';
 
@@ -224,6 +225,7 @@ import { envValidationSchema } from './config/env.validation';
     AdminModule,
     BillingModule,
     GuestAccessModule,
+    EnquiriesModule,
     DataExportModule,
   ],
   controllers: [AppController],

@@ -1,13 +1,24 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { runExclusive } from '../../common/locks/lock.service';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, IsNull, LessThan, Not, Repository } from 'typeorm';
+import { IsNull, LessThan, LessThanOrEqual, Repository } from 'typeorm';
 import { Booking, BookingStatus, BookingSource } from './entities/booking.entity';
-import { RoomAvailability } from '../inventory/entities/room-availability.entity';
-import { PAYMENT_EVENTS, PaymentCompletedEvent } from '../payments/events/payment.events';
-import { BOOKING_EVENTS, BookingModifiedEvent } from './events/booking.events';
+import { Property } from '../properties/entities/property.entity';
+import {
+  PAYMENT_EVENTS,
+  PaymentCompletedEvent,
+  PaymentUnplacedEvent,
+} from '../payments/events/payment.events';
+import { BOOKING_EVENTS, BookingCancelledEvent, BookingModifiedEvent } from './events/booking.events';
+import {
+  DEFAULT_HOLD_MINUTES,
+  autoCancelReason,
+  isAutoCancelled,
+  reinstateAutoCancelled,
+  reinstatedEvent,
+} from './booking-holds';
 
 @Injectable()
 export class BookingsCleanupService {
@@ -16,8 +27,6 @@ export class BookingsCleanupService {
   constructor(
     @InjectRepository(Booking)
     private bookingsRepo: Repository<Booking>,
-    @InjectRepository(RoomAvailability)
-    private availabilityRepo: Repository<RoomAvailability>,
     private eventEmitter: EventEmitter2,
   ) {}
 
@@ -30,67 +39,76 @@ export class BookingsCleanupService {
   }
 
   private async cancelExpiredPendingBookingsImpl() {
-    const cutoff = new Date(Date.now() - 30 * 60 * 1000);
-
+    const now = new Date();
+    const defaultCutoff = new Date(now.getTime() - DEFAULT_HOLD_MINUTES * 60_000);
+    const unpaid = { status: BookingStatus.PENDING, source: BookingSource.DIRECT };
     const expired = await this.bookingsRepo.find({
-      where: {
-        status: BookingStatus.PENDING,
-        source: BookingSource.DIRECT,
-        booked_at: LessThan(cutoff),
-      },
+      where: [
+        { ...unpaid, hold_expires_at: LessThanOrEqual(now) },
+        { ...unpaid, hold_expires_at: IsNull(), booked_at: LessThan(defaultCutoff) },
+      ],
     });
 
-    if (!expired.length) return;
+    const units = new Map<string, Booking>();
+    for (const booking of expired) units.set(booking.group_id ?? booking.id, booking);
 
-    // Collect group IDs so we cancel all siblings in a multi-room group
-    const groupIds = new Set<string>();
-    for (const booking of expired) {
-      if (booking.group_id) groupIds.add(booking.group_id);
+    for (const booking of units.values()) {
+      try {
+        await this.releaseLapsedHold(booking);
+      } catch (err) {
+        this.logger.error(`Failed to release lapsed hold on booking ${booking.id}`, err as Error);
+      }
     }
+  }
 
-    // Fetch any pending group siblings not already in the expired list
-    let groupSiblings: Booking[] = [];
-    if (groupIds.size > 0) {
-      groupSiblings = await this.bookingsRepo.find({
-        where: {
-          group_id: In([...groupIds]),
-          status: BookingStatus.PENDING,
-        },
+  /**
+   * Cancels one unpaid booking, or its whole multi-room group. The rows are locked
+   * and checked again first: the guest may have chosen EFT or paid since the scan.
+   */
+  private async releaseLapsedHold(found: Booking): Promise<void> {
+    const released = await this.bookingsRepo.manager.transaction(async (manager) => {
+      const rows: Booking[] = await manager.find(Booking, {
+        where: found.group_id ? { group_id: found.group_id } : { id: found.id },
+        order: { id: 'ASC' },
+        lock: { mode: 'pessimistic_write' },
       });
-    }
+      const now = new Date();
+      const pending = rows.filter((b) => b.status === BookingStatus.PENDING);
+      if (!pending.length || pending.some((b) => b.hold_expires_at && b.hold_expires_at > now)) return null;
 
-    // Merge into a deduplicated set
-    const allToCancel = new Map<string, Booking>();
-    for (const b of [...expired, ...groupSiblings]) {
-      allToCancel.set(b.id, b);
-    }
-
-    // Never cancel a booking that has money against it. The payment listener
-    // below normally confirms it first, but if it is still pending (a partial
-    // deposit, or a missed event) a human has to decide, not the cron.
-    const paidIds = await this.bookingIdsWithCompletedPayments([...allToCancel.keys()]);
-    for (const id of paidIds) allToCancel.delete(id);
-    if (paidIds.size > 0) {
-      this.logger.warn(
-        `Skipped auto-cancel for ${paidIds.size} pending booking(s) that have completed payments`,
+      // Money against any room of the group means a person has to decide, not the timer.
+      const paid: unknown[] = await manager.query(
+        `SELECT 1 FROM payments WHERE booking_id = ANY($1) AND status = 'completed' LIMIT 1`,
+        [rows.map((b) => b.id)],
       );
-    }
-    if (allToCancel.size === 0) return;
+      if (paid.length) {
+        this.logger.warn(`Booking ${found.id} is past its hold but has a payment; left pending`);
+        return null;
+      }
 
-    this.logger.log(`Auto-cancelling ${allToCancel.size} expired pending booking(s)`);
+      const property = await manager.findOne(Property, { where: { id: found.property_id } });
+      const text = autoCancelReason(pending[0].hold_expires_at, property?.timezone);
+      const ids = pending.map((b) => b.id);
+      await manager.update(Booking, ids, {
+        status: BookingStatus.CANCELLED,
+        cancelled_at: now,
+        cancellation_reason: text,
+      });
+      await manager.query(
+        `UPDATE room_availability SET status = 'available', booking_id = NULL, updated_at = NOW()
+          WHERE booking_id = ANY($1)`,
+        [ids],
+      );
+      return { text, ids };
+    });
+    if (!released) return;
 
-    for (const booking of allToCancel.values()) {
-      booking.status = BookingStatus.CANCELLED;
-      booking.cancelled_at = new Date();
-      booking.cancellation_reason = 'Auto-cancelled: no payment received within 30 minutes';
-      await this.bookingsRepo.save(booking);
-
-      await this.availabilityRepo
-        .createQueryBuilder()
-        .update()
-        .set({ status: 'available' as any, booking_id: null as any })
-        .where('booking_id = :id', { id: booking.id })
-        .execute();
+    this.logger.log(`Released ${released.ids.length} unpaid booking(s) after the hold ran out`);
+    for (const id of released.ids) {
+      this.eventEmitter.emit(
+        BOOKING_EVENTS.CANCELLED,
+        new BookingCancelledEvent(id, released.text, found.property_id),
+      );
     }
   }
 
@@ -99,12 +117,13 @@ export class BookingsCleanupService {
    * completes (PayFast ITN, manual, or the folio), confirm it once completed
    * payments cover the deposit. For a multi-room group, the payments and
    * deposits of the whole group are summed. Without this, a paid booking stayed
-   * PENDING and the cron above cancelled it after 30 minutes.
+   * PENDING and the cron above would cancel it.
    */
   @OnEvent(PAYMENT_EVENTS.COMPLETED)
   async confirmOnPayment(event: PaymentCompletedEvent): Promise<void> {
     try {
-      const booking = await this.bookingsRepo.findOne({ where: { id: event.bookingId } });
+      let booking = await this.bookingsRepo.findOne({ where: { id: event.bookingId } });
+      if (booking && isAutoCancelled(booking)) booking = await this.reinstateForPayment(booking, event);
       if (!booking || booking.status !== BookingStatus.PENDING) return;
 
       const group = booking.group_id
@@ -153,12 +172,26 @@ export class BookingsCleanupService {
     }
   }
 
-  private async bookingIdsWithCompletedPayments(ids: string[]): Promise<Set<string>> {
-    if (ids.length === 0) return new Set();
-    const rows: { booking_id: string }[] = await this.bookingsRepo.manager.query(
-      `SELECT DISTINCT booking_id FROM payments WHERE booking_id = ANY($1) AND status = 'completed'`,
-      [ids],
-    );
-    return new Set(rows.map((r) => r.booking_id));
+  /** Card and front-desk payments are already recorded when they reach us, so a lost room is reported, not refused. */
+  private async reinstateForPayment(
+    booking: Booking,
+    event: PaymentCompletedEvent,
+  ): Promise<Booking | null> {
+    try {
+      const ids = await this.bookingsRepo.manager.transaction((manager) =>
+        reinstateAutoCancelled(manager, booking.id),
+      );
+      this.logger.log(`Reinstated ${ids.length} booking(s) after a late payment`);
+      for (const id of ids) this.eventEmitter.emit(BOOKING_EVENTS.MODIFIED, reinstatedEvent(id, booking.property_id));
+      return this.bookingsRepo.findOne({ where: { id: booking.id } });
+    } catch (err) {
+      if (!(err instanceof ConflictException)) throw err;
+      this.logger.warn(`Late payment for booking ${booking.id}, but the room has gone`);
+      this.eventEmitter.emit(
+        PAYMENT_EVENTS.UNPLACED,
+        new PaymentUnplacedEvent(booking.property_id, booking.id, booking.reference_number, event.amount, event.method),
+      );
+      return null;
+    }
   }
 }

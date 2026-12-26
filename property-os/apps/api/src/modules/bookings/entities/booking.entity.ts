@@ -156,6 +156,10 @@ export class Booking {
   })
   booked_at: Date;
 
+  /** When an unpaid booking lets go of the room. Null means the short default hold. */
+  @Column({ type: 'timestamp with time zone', nullable: true })
+  hold_expires_at: Date | null;
+
   @CreateDateColumn({ type: 'timestamp with time zone' })
   created_at: Date;
 

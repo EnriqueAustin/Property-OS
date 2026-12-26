@@ -12,6 +12,7 @@ import {
   ABANDONED_BOOKING_RECOVERY_EVENT,
   isValidRecoveryEmail,
 } from '../bookings/abandoned-booking.service';
+import { PAYMENT_EVENTS, PaymentUnplacedEvent } from '../payments/events/payment.events';
 
 export interface AbandonedRecoveryPayload {
   propertyId: string;
@@ -67,6 +68,28 @@ export class NotificationsEventsListener {
       );
     } catch (err: any) {
       this.logger.error(`Abandoned-booking recovery email failed: ${err?.message ?? err}`);
+    }
+  }
+
+  @OnEvent(PAYMENT_EVENTS.UNPLACED)
+  async onPaymentUnplaced(e: PaymentUnplacedEvent) {
+    try {
+      const property = await this.propertiesRepo.findOne({ where: { id: e.propertyId } });
+      if (!property?.email) return;
+      const html =
+        `<p>A ${escapeHtml(e.method)} payment of R ${escapeHtml(Number(e.amount).toFixed(2))} arrived for booking ` +
+        `<strong>${escapeHtml(e.referenceNumber)}</strong> after its hold ran out, and the room is no longer free.</p>` +
+        '<p>The booking is still cancelled. Refund the guest, or make a new booking and move the payment to it.</p>';
+      await this.notifications.sendStandaloneEmail(
+        property.id,
+        NotificationTemplate.SMART_ALERT,
+        RecipientType.OWNER,
+        property.email,
+        `Payment needs attention: booking ${e.referenceNumber}`,
+        html,
+      );
+    } catch (err: any) {
+      this.logger.error(`Unplaced-payment email failed: ${err?.message ?? err}`);
     }
   }
 

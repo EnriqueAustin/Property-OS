@@ -2,6 +2,7 @@ export const PAYMENT_EVENTS = {
   COMPLETED: 'payment.completed',
   FAILED: 'payment.failed',
   REFUNDED: 'payment.refunded',
+  UNPLACED: 'payment.unplaced',
   BALANCE_DUE: 'payment.balance_due',
   INVOICE_GENERATED: 'payment.invoice_generated',
   INVOICE_SEND_REQUESTED: 'invoice.send_requested',
@@ -29,6 +30,17 @@ export class PaymentRefundedEvent {
     public readonly bookingId: string,
     public readonly amount: number,
     public readonly reason: string,
+  ) {}
+}
+
+/** Money arrived for a booking whose hold ran out and whose room has since been sold. */
+export class PaymentUnplacedEvent {
+  constructor(
+    public readonly propertyId: string,
+    public readonly bookingId: string,
+    public readonly referenceNumber: string,
+    public readonly amount: number,
+    public readonly method: string,
   ) {}
 }
 

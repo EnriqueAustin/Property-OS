@@ -56,4 +56,14 @@ describe('NotificationsEventsListener (B20, B22)', () => {
     await listener.onAlertCreated(e);
     expect(notifications.sendStandaloneEmail).not.toHaveBeenCalled();
   });
+
+  it('tells the owner when a late payment has no room to go to', async () => {
+    await listener.onPaymentUnplaced({
+      propertyId: 'prop-1', bookingId: 'b1', referenceNumber: 'AB12-CD34', amount: 500, method: 'PayFast',
+    });
+    const [, , rtype, to, subject, html] = notifications.sendStandaloneEmail.mock.calls[0];
+    expect([rtype, to]).toEqual([RecipientType.OWNER, 'owner@example.com']);
+    expect(subject).toContain('AB12-CD34');
+    expect(html).toContain('R 500.00');
+  });
 });

@@ -2,7 +2,6 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { BookingsCleanupService } from './bookings-cleanup.service';
 import { Booking, BookingStatus, BookingSource } from './entities/booking.entity';
-import { RoomAvailability } from '../inventory/entities/room-availability.entity';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 
 const bookingUpdateQb = {
@@ -12,25 +11,24 @@ const bookingUpdateQb = {
   execute: jest.fn().mockResolvedValue({ affected: 1 }),
 };
 
+const manager = {
+  // payments lookups: default = no completed payments
+  query: jest.fn().mockResolvedValue([]),
+  find: jest.fn(),
+  findOne: jest.fn(),
+  update: jest.fn(),
+  transaction: jest.fn((work: (m: any) => unknown) => work(manager)),
+};
+
 const mockBookingsRepo = {
   find: jest.fn(),
   findOne: jest.fn(),
   save: jest.fn(),
   createQueryBuilder: jest.fn(() => bookingUpdateQb),
-  // payments lookups: default = no completed payments
-  manager: { query: jest.fn().mockResolvedValue([]) },
+  manager,
 };
 
 const mockEmitter = { emit: jest.fn() };
-
-const mockAvailabilityRepo = {
-  createQueryBuilder: jest.fn(() => ({
-    update: jest.fn().mockReturnThis(),
-    set: jest.fn().mockReturnThis(),
-    where: jest.fn().mockReturnThis(),
-    execute: jest.fn().mockResolvedValue({ affected: 2 }),
-  })),
-};
 
 const expiredBooking = (overrides: any = {}) => ({
   id: 'booking-1',
@@ -39,6 +37,7 @@ const expiredBooking = (overrides: any = {}) => ({
   status: BookingStatus.PENDING,
   source: BookingSource.DIRECT,
   booked_at: new Date(Date.now() - 60 * 60 * 1000), // 1 hour ago
+  hold_expires_at: null,
   group_id: null,
   ...overrides,
 });
@@ -51,92 +50,102 @@ describe('BookingsCleanupService', () => {
       providers: [
         BookingsCleanupService,
         { provide: getRepositoryToken(Booking), useValue: mockBookingsRepo },
-        { provide: getRepositoryToken(RoomAvailability), useValue: mockAvailabilityRepo },
         { provide: EventEmitter2, useValue: mockEmitter },
       ],
     }).compile();
 
     service = module.get<BookingsCleanupService>(BookingsCleanupService);
     jest.clearAllMocks();
-    mockBookingsRepo.manager.query.mockResolvedValue([]);
+    manager.query.mockReset().mockResolvedValue([]);
+    manager.find.mockReset();
+    manager.findOne.mockReset().mockResolvedValue({ timezone: 'Africa/Johannesburg' });
   });
 
   describe('cancelExpiredPendingBookings', () => {
-    it('should do nothing when no expired bookings exist', async () => {
+    const releasesRooms = () =>
+      manager.query.mock.calls.some(([sql]) => String(sql).includes('UPDATE room_availability'));
+
+    it('does nothing when no hold has run out', async () => {
       mockBookingsRepo.find.mockResolvedValue([]);
-
       await service.cancelExpiredPendingBookings();
-
-      expect(mockBookingsRepo.save).not.toHaveBeenCalled();
+      expect(manager.transaction).not.toHaveBeenCalled();
     });
 
-    it('should cancel expired pending bookings and release availability', async () => {
+    it('cancels an unpaid booking, frees its room and announces it', async () => {
       const booking = expiredBooking();
       mockBookingsRepo.find.mockResolvedValueOnce([booking]);
-      mockBookingsRepo.save.mockImplementation((data) => Promise.resolve(data));
+      manager.find.mockResolvedValueOnce([booking]);
 
       await service.cancelExpiredPendingBookings();
 
-      expect(mockBookingsRepo.save).toHaveBeenCalledWith(
+      expect(manager.update).toHaveBeenCalledWith(
+        Booking,
+        ['booking-1'],
         expect.objectContaining({
-          id: 'booking-1',
           status: BookingStatus.CANCELLED,
-          cancelled_at: expect.any(Date),
-          cancellation_reason: expect.stringContaining('Auto-cancelled'),
+          cancellation_reason: 'Auto-cancelled: no payment received within 30 minutes',
         }),
       );
-      expect(mockAvailabilityRepo.createQueryBuilder).toHaveBeenCalled();
+      expect(releasesRooms()).toBe(true);
+      expect(mockEmitter.emit).toHaveBeenCalledWith(
+        'booking.cancelled',
+        expect.objectContaining({ bookingId: 'booking-1', propertyId: 'prop-1' }),
+      );
     });
 
-    it('should cancel all siblings in a multi-room group', async () => {
-      const booking1 = expiredBooking({ id: 'b-1', group_id: 'grp-1' });
-      const booking2 = expiredBooking({ id: 'b-2', group_id: 'grp-1' });
-      const sibling = expiredBooking({ id: 'b-3', group_id: 'grp-1' });
-
-      // First call: expired bookings, second call: group siblings
-      mockBookingsRepo.find
-        .mockResolvedValueOnce([booking1])
-        .mockResolvedValueOnce([booking1, booking2, sibling]);
-      mockBookingsRepo.save.mockImplementation((data) => Promise.resolve(data));
-
-      await service.cancelExpiredPendingBookings();
-
-      // Should cancel all 3 (deduplicated)
-      expect(mockBookingsRepo.save).toHaveBeenCalledTimes(3);
-    });
-
-    it('should deduplicate bookings that appear in both expired and sibling lists', async () => {
-      const booking = expiredBooking({ id: 'b-1', group_id: 'grp-1' });
-
-      mockBookingsRepo.find
-        .mockResolvedValueOnce([booking])
-        .mockResolvedValueOnce([booking]); // same booking as sibling
-      mockBookingsRepo.save.mockImplementation((data) => Promise.resolve(data));
-
-      await service.cancelExpiredPendingBookings();
-
-      expect(mockBookingsRepo.save).toHaveBeenCalledTimes(1);
-    });
-
-    it('should not fetch group siblings when no group_ids exist', async () => {
-      const booking = expiredBooking({ group_id: null });
+    it('gives the real deadline as the reason when the hold was longer', async () => {
+      const booking = expiredBooking({ hold_expires_at: new Date('2026-06-03T12:00:00Z') });
       mockBookingsRepo.find.mockResolvedValueOnce([booking]);
-      mockBookingsRepo.save.mockImplementation((data) => Promise.resolve(data));
+      manager.find.mockResolvedValueOnce([booking]);
 
       await service.cancelExpiredPendingBookings();
 
-      // Only one find call (initial expired query)
-      expect(mockBookingsRepo.find).toHaveBeenCalledTimes(1);
-      expect(mockBookingsRepo.save).toHaveBeenCalledTimes(1);
+      const reason = manager.update.mock.calls[0][2].cancellation_reason as string;
+      expect(reason).toMatch(/^Auto-cancelled: no payment received by .*2026.*14:00/);
     });
 
-    it('never auto-cancels a pending booking that has a completed payment', async () => {
-      mockBookingsRepo.find.mockResolvedValueOnce([expiredBooking()]);
-      mockBookingsRepo.manager.query.mockResolvedValueOnce([{ booking_id: 'booking-1' }]);
+    it('cancels a multi-room group once, as a whole', async () => {
+      const group = ['b-1', 'b-2', 'b-3'].map((id) => expiredBooking({ id, group_id: 'grp-1' }));
+      mockBookingsRepo.find.mockResolvedValueOnce(group.slice(0, 2));
+      manager.find.mockResolvedValueOnce(group);
 
       await service.cancelExpiredPendingBookings();
 
-      expect(mockBookingsRepo.save).not.toHaveBeenCalled();
+      expect(manager.update).toHaveBeenCalledTimes(1);
+      expect(manager.update.mock.calls[0][1]).toEqual(['b-1', 'b-2', 'b-3']);
+    });
+
+    it.each([
+      ['paid and confirmed', { status: BookingStatus.CONFIRMED }],
+      ['given a longer hold', { hold_expires_at: new Date(Date.now() + 60_000) }],
+    ])('leaves a booking that was %s after the scan', async (_, change) => {
+      mockBookingsRepo.find.mockResolvedValueOnce([expiredBooking()]);
+      manager.find.mockResolvedValueOnce([expiredBooking(change)]);
+      await service.cancelExpiredPendingBookings();
+      expect(manager.update).not.toHaveBeenCalled();
+    });
+
+    it('never cancels a booking that has a completed payment', async () => {
+      mockBookingsRepo.find.mockResolvedValueOnce([expiredBooking()]);
+      manager.find.mockResolvedValueOnce([expiredBooking()]);
+      manager.query.mockResolvedValueOnce([{ '?column?': 1 }]);
+
+      await service.cancelExpiredPendingBookings();
+
+      expect(manager.update).not.toHaveBeenCalled();
+      expect(mockEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('carries on with the next booking when one fails', async () => {
+      mockBookingsRepo.find.mockResolvedValueOnce([
+        expiredBooking({ id: 'bad' }),
+        expiredBooking({ id: 'good' }),
+      ]);
+      manager.find
+        .mockRejectedValueOnce(new Error('deadlock'))
+        .mockResolvedValueOnce([expiredBooking({ id: 'good' })]);
+      await service.cancelExpiredPendingBookings();
+      expect(manager.update.mock.calls[0][1]).toEqual(['good']);
     });
   });
 
@@ -177,6 +186,29 @@ describe('BookingsCleanupService', () => {
 
       expect(bookingUpdateQb.execute).toHaveBeenCalledTimes(2);
       expect(mockEmitter.emit).toHaveBeenCalledTimes(2);
+    });
+
+    it('reports a payment whose room was sold after the hold ran out', async () => {
+      const lapsed = {
+        status: BookingStatus.CANCELLED,
+        cancellation_reason: 'Auto-cancelled: no payment received within 30 minutes',
+      };
+      mockBookingsRepo.findOne.mockResolvedValue(expiredBooking({ ...lapsed, reference_number: 'R1' }));
+      manager.query
+        .mockResolvedValueOnce([
+          { id: 'booking-1', room_id: 'room-1', room_name: 'One', check_in: '2099-01-01', check_out: '2099-01-02', ...lapsed },
+        ])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ status: 'booked' }]);
+
+      await service.confirmOnPayment(event);
+
+      expect(bookingUpdateQb.set).not.toHaveBeenCalled();
+      expect(mockEmitter.emit).toHaveBeenCalledTimes(1);
+      expect(mockEmitter.emit).toHaveBeenCalledWith(
+        'payment.unplaced',
+        expect.objectContaining({ bookingId: 'booking-1', referenceNumber: 'R1', amount: 500 }),
+      );
     });
 
     it('ignores bookings that are not pending', async () => {

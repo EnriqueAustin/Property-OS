@@ -260,3 +260,58 @@ export function invoiceEmail(data: InvoiceEmailData): { subject: string; html: s
     `,
   };
 }
+
+export interface QuoteEmailData {
+  guestName: string;
+  propertyName: string;
+  roomName: string;
+  guestCount: number;
+  checkIn: string;
+  checkOut: string;
+  nights: number;
+  total: string;
+  tourismLevy: string | null;
+  deposit: string | null;
+  note: string | null;
+  expires: string;
+  link: string;
+}
+
+export function quoteEmail(data: QuoteEmailData): { subject: string; html: string } {
+  const e = escapeHtml;
+  const cell = 'padding: 8px; border-bottom: 1px solid #e5e7eb;';
+  const rows: [string, string | null][] = [
+    ['Room', data.roomName],
+    ['Guests', String(data.guestCount)],
+    ['Check-in', data.checkIn],
+    ['Check-out', data.checkOut],
+    ['Nights', String(data.nights)],
+    ['Total', data.total],
+    ['Tourism levy (extra)', data.tourismLevy],
+    ['Deposit to confirm', data.deposit],
+  ];
+  return {
+    subject: `Your quote from ${data.propertyName}`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+        <h2 style="color: #0f172a;">Your quote from ${e(data.propertyName)}</h2>
+        <p>Hi ${e(data.guestName)},</p>
+        <p>Thank you for your enquiry. Here is what we can offer.</p>
+        ${data.note ? `<p style="white-space: pre-line;">${e(data.note)}</p>` : ''}
+        <table style="width: 100%; border-collapse: collapse; margin: 20px 0;">
+          ${rows
+            .filter(([, value]) => value !== null)
+            .map(
+              ([label, value]) =>
+                `<tr><td style="${cell} color: #6b7280;">${e(label)}</td><td style="${cell}">${e(value)}</td></tr>`,
+            )
+            .join('')}
+        </table>
+        <p style="margin: 24px 0;">
+          <a href="${safeUrl(data.link)}" style="background: #0f172a; color: #fff; padding: 12px 20px; border-radius: 8px; text-decoration: none; display: inline-block;">See the quote and book</a>
+        </p>
+        <p style="color: #6b7280; font-size: 14px;">This quote is open until ${e(data.expires)}. The room is not held until you book.</p>
+      </div>
+    `,
+  };
+}

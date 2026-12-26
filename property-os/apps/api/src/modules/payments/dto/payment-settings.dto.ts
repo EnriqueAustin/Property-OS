@@ -1,4 +1,4 @@
-import { IsBoolean, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
 
 export class UpdatePaymentSettingsDto {
   @IsOptional()
@@ -48,4 +48,10 @@ export class UpdatePaymentSettingsDto {
   @IsOptional()
   @IsString()
   eftAccountType?: string;
+
+  @IsOptional()
+  @IsInt({ message: 'EFT hold must be a whole number of hours' })
+  @Min(1, { message: 'EFT hold must be at least 1 hour' })
+  @Max(168, { message: 'EFT hold can be at most 168 hours (7 days)' })
+  eftHoldHours?: number;
 }

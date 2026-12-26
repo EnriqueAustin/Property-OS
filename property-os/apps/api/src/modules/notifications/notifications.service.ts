@@ -499,6 +499,8 @@ export class NotificationsService {
   }
 
   async listForBooking(bookingId: string, propertyId: string) {
+    const owned = await this.bookingsRepo.existsBy({ id: bookingId, property_id: propertyId });
+    if (!owned) throw new NotFoundException('Booking not found');
     return this.notificationsRepo.find({
       where: { booking_id: bookingId, property_id: propertyId },
       order: { created_at: 'DESC' },

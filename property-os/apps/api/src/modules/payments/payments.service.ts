@@ -11,7 +11,15 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, Repository } from 'typeorm';
 import { Payment, PaymentProvider, PaymentStatus, PaymentType } from './entities/payment.entity';
 import { PaymentSettings } from './entities/payment-settings.entity';
-import { Booking } from '../bookings/entities/booking.entity';
+import { Booking, BookingSource, BookingStatus } from '../bookings/entities/booking.entity';
+import {
+  holdExpiryOf,
+  isAutoCancelled,
+  reinstateAutoCancelled,
+  reinstatedEvent,
+} from '../bookings/booking-holds';
+import { BOOKING_EVENTS } from '../bookings/events/booking.events';
+import { DEFAULT_TIMEZONE } from '../../common/dates';
 import { Property } from '../properties/entities/property.entity';
 import {
   ConfirmEftPaymentDto,
@@ -316,10 +324,14 @@ export class PaymentsService {
       eft_reference: booking.reference_number,
     });
     const saved = await this.paymentsRepo.save(payment);
+    const holdExpiresAt = await this.holdForEft(booking, settings);
 
     return {
       paymentId: saved.id,
       amount,
+      status: booking.status,
+      holdExpiresAt,
+      depositAmount: Number(booking.deposit_amount) || 0,
       bankDetails: {
         bankName: settings.eft_bank_name,
         accountHolder: settings.eft_account_holder,
@@ -329,6 +341,31 @@ export class PaymentsService {
         reference: booking.reference_number,
       },
     };
+  }
+
+  /**
+   * Gives an unpaid booking (and its group) time for an EFT to arrive, once only:
+   * a hold that is already set is left alone, however often this is called. The
+   * hold never runs past the end of the arrival day. Returns the hold in force.
+   */
+  async holdForEft(booking: Booking, settings: PaymentSettings): Promise<Date | null> {
+    if (booking.status !== BookingStatus.PENDING || booking.source !== BookingSource.DIRECT) {
+      return holdExpiryOf(booking);
+    }
+    await this.dataSource.query(
+      `UPDATE bookings b
+          SET hold_expires_at = LEAST(
+                NOW() + make_interval(hours => $2::int),
+                (b.check_in + 1)::timestamp AT TIME ZONE COALESCE(
+                  (SELECT z.name FROM properties p JOIN pg_timezone_names z ON z.name = p.timezone
+                    WHERE p.id = b.property_id), $3)),
+              updated_at = NOW()
+        WHERE (b.id = $1 OR b.group_id = (SELECT group_id FROM bookings WHERE id = $1))
+          AND b.status = 'pending' AND b.source = 'direct' AND b.hold_expires_at IS NULL`,
+      [booking.id, settings.eft_hold_hours, DEFAULT_TIMEZONE],
+    );
+    const fresh = await this.bookingsRepo.findOne({ where: { id: booking.id } });
+    return fresh ? holdExpiryOf(fresh) : null;
   }
 
   // -- EFT: owner confirms receipt --------------------------------------------
@@ -353,7 +390,7 @@ export class PaymentsService {
     if (dto.eftReference) payment.eft_reference = dto.eftReference;
     if (dto.notes) payment.notes = dto.notes;
 
-    const saved = await this.paymentsRepo.save(payment);
+    const saved = await this.saveReceivedPayment(payment);
     this.eventEmitter.emit(
       PAYMENT_EVENTS.COMPLETED,
       new PaymentCompletedEvent(saved.booking_id, Number(saved.amount), 'EFT'),
@@ -396,7 +433,7 @@ export class PaymentsService {
       notes: dto.notes,
     });
 
-    const saved = await this.paymentsRepo.save(payment);
+    const saved = await this.saveReceivedPayment(payment);
     this.eventEmitter.emit(
       PAYMENT_EVENTS.COMPLETED,
       new PaymentCompletedEvent(saved.booking_id, Number(saved.amount), dto.provider),
@@ -404,9 +441,31 @@ export class PaymentsService {
     return saved;
   }
 
+  /**
+   * Stores money staff say has arrived. If the booking's hold ran out in the
+   * meantime, the room is taken back in the same transaction, or a 409 says it has gone.
+   */
+  private async saveReceivedPayment(payment: Payment): Promise<Payment> {
+    const booking = await this.bookingsRepo.findOne({
+      where: { id: payment.booking_id, property_id: payment.property_id },
+    });
+    if (!isAutoCancelled(booking)) return this.paymentsRepo.save(payment);
+
+    const { saved, reinstated } = await this.dataSource.transaction(async (manager) => ({
+      reinstated: await reinstateAutoCancelled(manager, payment.booking_id),
+      saved: await manager.save(Payment, payment),
+    }));
+    for (const id of reinstated) {
+      this.eventEmitter.emit(BOOKING_EVENTS.MODIFIED, reinstatedEvent(id, payment.property_id));
+    }
+    return saved;
+  }
+
   // -- List payments for a booking --------------------------------------------
 
   async listPaymentsForBooking(bookingId: string, propertyId: string) {
+    const owned = await this.bookingsRepo.existsBy({ id: bookingId, property_id: propertyId });
+    if (!owned) throw new NotFoundException('Booking not found');
     return this.paymentsRepo.find({
       where: { booking_id: bookingId, property_id: propertyId },
       order: { created_at: 'DESC' },
@@ -503,6 +562,7 @@ export class PaymentsService {
     if (dto.eftAccountNumber !== undefined) settings.eft_account_number = dto.eftAccountNumber;
     if (dto.eftBranchCode !== undefined) settings.eft_branch_code = dto.eftBranchCode;
     if (dto.eftAccountType !== undefined) settings.eft_account_type = dto.eftAccountType;
+    if (dto.eftHoldHours !== undefined) settings.eft_hold_hours = dto.eftHoldHours;
 
     await this.settingsRepo.save(settings);
     // B3: never echo decrypted secrets back to the client.

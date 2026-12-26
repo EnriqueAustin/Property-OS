@@ -64,6 +64,10 @@ export class PaymentSettings {
   @Column({ type: 'varchar', length: 20, nullable: true })
   eft_account_type: string;
 
+  /** Hours an unpaid booking keeps its room once the guest chooses EFT. */
+  @Column({ type: 'int', default: 48 })
+  eft_hold_hours: number;
+
   @CreateDateColumn({ type: 'timestamp with time zone' })
   created_at: Date;
 

@@ -9,6 +9,7 @@ import { JwtService } from '@nestjs/jwt';
 import { Repository, MoreThan, IsNull } from 'typeorm';
 import { createHash, randomBytes } from 'crypto';
 import { Booking } from '../entities/booking.entity';
+import { holdExpiryOf } from '../booking-holds';
 import { GuestAccessToken } from './entities/guest-access-token.entity';
 import { EmailProvider } from '../../notifications/providers/email.provider';
 import { escapeHtml, safeUrl } from '../../notifications/templates/html-escape.util';
@@ -171,12 +172,20 @@ export class GuestAccessService {
       throw new UnauthorizedException('This link is invalid or has expired.');
     }
 
+    return this.issueSession(booking, booking.guest?.email ?? row.email);
+  }
+
+  /** Mints a guest session. Callers must already have proof the caller is this booking's guest. */
+  async issueSession(
+    booking: Pick<Booking, 'id' | 'property_id' | 'reference_number'>,
+    email: string,
+  ): Promise<{ token: string; bookingId: string; referenceNumber: string; expiresIn: string }> {
     const payload: GuestSessionPayload = {
       scope: 'guest',
       bookingId: booking.id,
       propertyId: booking.property_id,
       referenceNumber: booking.reference_number,
-      email: booking.guest?.email ?? row.email,
+      email,
     };
 
     const token = await this.jwt.signAsync(payload, {
@@ -219,6 +228,7 @@ export class GuestAccessService {
       found: true,
       referenceNumber: booking.reference_number,
       status: booking.status,
+      holdExpiresAt: holdExpiryOf(booking),
       checkIn: booking.check_in,
       checkOut: booking.check_out,
       propertyName: booking.property?.name,
