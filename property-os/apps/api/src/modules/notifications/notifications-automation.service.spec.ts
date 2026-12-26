@@ -10,7 +10,7 @@ import {
   NotificationTemplate,
 } from './entities/notification.entity';
 import { NotificationSettings } from './entities/notification-settings.entity';
-import { EmailProvider } from './providers/email.provider';
+import { NotificationsService } from './notifications.service';
 import { WhatsappProvider } from './providers/whatsapp.provider';
 import { EmailTemplatesService } from './email-templates.service';
 
@@ -23,9 +23,8 @@ const mockNotificationsRepo = {
 };
 const mockSettingsRepo = { findOne: jest.fn() };
 
-const mockEmailProvider = {
-  send: jest.fn().mockResolvedValue({ success: true, providerRef: 'email-ref-1' }),
-};
+const mockNotifications = { sendEmail: jest.fn() };
+const sentTo = () => mockNotifications.sendEmail.mock.calls.map((call) => call[4]);
 const mockWhatsappProvider = {
   send: jest.fn().mockResolvedValue({ success: true, providerRef: 'wa-ref-1' }),
 };
@@ -100,7 +99,7 @@ describe('NotificationsAutomationService', () => {
         { provide: getRepositoryToken(Property), useValue: mockPropertiesRepo },
         { provide: getRepositoryToken(Notification), useValue: mockNotificationsRepo },
         { provide: getRepositoryToken(NotificationSettings), useValue: mockSettingsRepo },
-        { provide: EmailProvider, useValue: mockEmailProvider },
+        { provide: NotificationsService, useValue: mockNotifications },
         { provide: WhatsappProvider, useValue: mockWhatsappProvider },
         {
           provide: EmailTemplatesService,
@@ -126,14 +125,7 @@ describe('NotificationsAutomationService', () => {
 
       await service.processAutomatedNotifications();
 
-      expect(mockEmailProvider.send).toHaveBeenCalledWith(
-        expect.objectContaining({
-          to: 'sarah@example.com',
-          subject: expect.any(String),
-          html: expect.any(String),
-        }),
-      );
-      expect(mockNotificationsRepo.save).toHaveBeenCalled();
+      expect(sentTo()).toEqual(['sarah@example.com']);
     });
 
     it('should NOT send pre-arrival email when already sent', async () => {
@@ -146,7 +138,7 @@ describe('NotificationsAutomationService', () => {
 
       await service.processAutomatedNotifications();
 
-      expect(mockEmailProvider.send).not.toHaveBeenCalled();
+      expect(mockNotifications.sendEmail).not.toHaveBeenCalled();
     });
 
     it('should skip property when settings disable pre-arrival', async () => {
@@ -157,7 +149,7 @@ describe('NotificationsAutomationService', () => {
 
       await service.processAutomatedNotifications();
 
-      expect(mockEmailProvider.send).not.toHaveBeenCalled();
+      expect(mockNotifications.sendEmail).not.toHaveBeenCalled();
     });
 
     it('should skip property when no settings exist', async () => {
@@ -166,7 +158,7 @@ describe('NotificationsAutomationService', () => {
 
       await service.processAutomatedNotifications();
 
-      expect(mockEmailProvider.send).not.toHaveBeenCalled();
+      expect(mockNotifications.sendEmail).not.toHaveBeenCalled();
       expect(mockWhatsappProvider.send).not.toHaveBeenCalled();
     });
 
@@ -185,28 +177,7 @@ describe('NotificationsAutomationService', () => {
 
       await service.processAutomatedNotifications();
 
-      expect(mockEmailProvider.send).toHaveBeenCalledWith(
-        expect.objectContaining({ to: 'sarah@example.com' }),
-      );
-    });
-
-    it('should handle email send failure gracefully', async () => {
-      mockPropertiesRepo.find.mockResolvedValue([mockProperty]);
-      mockSettingsRepo.findOne.mockResolvedValue(mockSettings());
-      mockBookingsRepo.find
-        .mockResolvedValueOnce([mockConfirmedBooking()])
-        .mockResolvedValueOnce([]);
-      mockNotificationsRepo.findOne.mockResolvedValue(null);
-      mockEmailProvider.send.mockRejectedValue(new Error('SMTP down'));
-
-      await service.processAutomatedNotifications();
-
-      expect(mockNotificationsRepo.save).toHaveBeenCalledWith(
-        expect.objectContaining({
-          status: NotificationStatus.FAILED,
-          error_message: 'SMTP down',
-        }),
-      );
+      expect(sentTo()).toEqual(['sarah@example.com']);
     });
 
     it('should send WhatsApp when enabled and guest has phone', async () => {
@@ -239,7 +210,7 @@ describe('NotificationsAutomationService', () => {
 
       await service.processAutomatedNotifications();
 
-      expect(mockEmailProvider.send).not.toHaveBeenCalled();
+      expect(mockNotifications.sendEmail).not.toHaveBeenCalled();
     });
   });
 });

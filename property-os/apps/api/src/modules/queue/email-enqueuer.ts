@@ -13,6 +13,7 @@ export interface EmailJobData {
   subject: string;
   html: string;
   from?: string;
+  notificationId?: string;
 }
 
 export interface EmailEnqueuer {

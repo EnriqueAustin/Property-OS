@@ -8,6 +8,7 @@ import {
   isQueueDisabled,
 } from './queue.constants';
 import { EmailEnqueuer, EmailJobData } from './email-enqueuer';
+import { maskEmail } from '../notifications/providers/mask-email';
 
 export type { EmailJobData } from './email-enqueuer';
 
@@ -36,7 +37,7 @@ export class EmailQueueService implements EmailEnqueuer {
       await this.queue.add(EMAIL_SEND_JOB, data, DEFAULT_JOB_OPTIONS);
       return true;
     } catch (err: any) {
-      this.logger.warn(`Failed to enqueue email to ${data.to}: ${err?.message ?? err}`);
+      this.logger.warn(`Failed to enqueue email to ${maskEmail(data.to)}: ${err?.message ?? err}`);
       return false;
     }
   }

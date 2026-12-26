@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { runExclusive } from '../../common/locks/lock.service';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
 import { Property } from '../properties/entities/property.entity';
 import { addDays, todayIn } from '../../common/dates';
@@ -14,7 +14,7 @@ import {
   RecipientType,
 } from './entities/notification.entity';
 import { NotificationSettings } from './entities/notification-settings.entity';
-import { EmailProvider } from './providers/email.provider';
+import { NotificationsService } from './notifications.service';
 import { WhatsappProvider } from './providers/whatsapp.provider';
 import { EmailTemplatesService } from './email-templates.service';
 import {
@@ -37,7 +37,7 @@ export class NotificationsAutomationService {
     private notificationsRepo: Repository<Notification>,
     @InjectRepository(NotificationSettings)
     private settingsRepo: Repository<NotificationSettings>,
-    private emailProvider: EmailProvider,
+    private notifications: NotificationsService,
     private whatsappProvider: WhatsappProvider,
     private emailTemplates: EmailTemplatesService,
   ) {}
@@ -84,7 +84,7 @@ export class NotificationsAutomationService {
           where: {
             booking_id: booking.id,
             template: NotificationTemplate.PRE_ARRIVAL,
-            status: NotificationStatus.SENT,
+            status: In([NotificationStatus.SENT, NotificationStatus.PENDING, NotificationStatus.DELIVERED]),
           },
         });
         if (alreadySent) continue;
@@ -109,7 +109,7 @@ export class NotificationsAutomationService {
             preArrivalData,
             preArrivalEmail(preArrivalData),
           );
-          await this.sendEmail(
+          await this.notifications.sendEmail(
             property.id,
             booking.id,
             NotificationTemplate.PRE_ARRIVAL,
@@ -171,7 +171,7 @@ export class NotificationsAutomationService {
           where: {
             booking_id: booking.id,
             template: NotificationTemplate.POST_STAY_REVIEW,
-            status: NotificationStatus.SENT,
+            status: In([NotificationStatus.SENT, NotificationStatus.PENDING, NotificationStatus.DELIVERED]),
           },
         });
         if (alreadySent) continue;
@@ -187,7 +187,7 @@ export class NotificationsAutomationService {
           postStayReviewEmail(templateData),
         );
 
-        await this.sendEmail(
+        await this.notifications.sendEmail(
           property.id,
           booking.id,
           NotificationTemplate.POST_STAY_REVIEW,
@@ -243,44 +243,6 @@ export class NotificationsAutomationService {
       checkInTime: property.check_in_time,
       checkOutTime: property.check_out_time,
     };
-  }
-
-  private async sendEmail(
-    propertyId: string,
-    bookingId: string,
-    template: NotificationTemplate,
-    recipientType: RecipientType,
-    to: string,
-    subject: string,
-    html: string,
-  ) {
-    const notification = this.notificationsRepo.create({
-      property_id: propertyId,
-      booking_id: bookingId,
-      channel: NotificationChannel.EMAIL,
-      template,
-      recipient_type: recipientType,
-      recipient_email: to,
-      subject,
-      body: html,
-      status: NotificationStatus.PENDING,
-    });
-    const saved = await this.notificationsRepo.save(notification);
-
-    try {
-      const result = await this.emailProvider.send({ to, subject, html });
-      saved.status = result.success ? NotificationStatus.SENT : NotificationStatus.FAILED;
-      if (result.success) saved.sent_at = new Date();
-      saved.provider = 'email';
-      if (result.providerRef) saved.provider_ref = result.providerRef;
-      if (result.error) saved.error_message = result.error;
-    } catch (err: any) {
-      saved.status = NotificationStatus.FAILED;
-      saved.error_message = err.message;
-      this.logger.error(`Automated email failed: ${err.message}`);
-    }
-
-    await this.notificationsRepo.save(saved);
   }
 
   private async sendWhatsapp(

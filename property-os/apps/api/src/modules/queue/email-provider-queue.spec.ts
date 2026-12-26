@@ -58,13 +58,19 @@ describe('EmailProvider queue integration', () => {
       enqueue: jest.fn().mockResolvedValue(false),
     } as unknown as EmailQueueService;
 
-    const provider = new EmailProvider(makeConfig(), queue);
-    const sendNowSpy = jest.spyOn(provider, 'sendNow');
+    const provider = new EmailProvider(makeConfig({ RESEND_API_KEY: 'test' }), queue);
+    const sendNowSpy = jest.spyOn(provider, 'sendNow').mockResolvedValue({ success: true });
 
     await provider.send(payload);
 
     expect(queue.enqueue).toHaveBeenCalled();
     expect(sendNowSpy).toHaveBeenCalledWith(payload);
+  });
+
+  it('says so at once when email is not set up, instead of queueing it', async () => {
+    const queue = { enabled: true, enqueue: jest.fn() } as unknown as EmailQueueService;
+    expect((await new EmailProvider(makeConfig(), queue).send(payload)).success).toBe(false);
+    expect(queue.enqueue).not.toHaveBeenCalled();
   });
 
   it('works with no queue service injected (optional dependency)', async () => {
