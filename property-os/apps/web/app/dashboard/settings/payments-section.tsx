@@ -147,7 +147,7 @@ export function PaymentsSection({
                   autoComplete="off"
                 />
               </Field>
-              <Field label="Passphrase" optional>
+              <Field label="Passphrase" optional hint="Must match the one in your PayFast account. Needed for refunds.">
                 <Input
                   type="password"
                   placeholder={hasPassphrase ? "Saved. Type a new one to replace it." : undefined}

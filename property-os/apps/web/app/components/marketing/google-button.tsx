@@ -1,11 +1,25 @@
 'use client';
 
+import type { ReactNode } from 'react';
 import { Button } from '../ui';
+import { useFeatures } from '../../lib/features';
+import { API_URL } from '../../lib/api-url';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
 
-export default function GoogleButton({ label, onBeforeRedirect }: { label: string; onBeforeRedirect?: () => void }) {
+interface GoogleButtonProps {
+  label: string;
+  onBeforeRedirect?: () => void;
+  children?: ReactNode;
+}
+
+/** Shows nothing until the server says Google sign-in is connected. */
+export default function GoogleButton({ label, onBeforeRedirect, children }: GoogleButtonProps) {
+  if (!useFeatures()?.google) return null;
   return (
+    <>
+    <div className="flex items-center gap-3 text-xs text-muted" aria-hidden>
+      <span className="h-px flex-1 bg-border" />or<span className="h-px flex-1 bg-border" />
+    </div>
     <Button
       variant="secondary"
       className="w-full"
@@ -24,5 +38,7 @@ export default function GoogleButton({ label, onBeforeRedirect }: { label: strin
     >
       {label}
     </Button>
+    {children}
+    </>
   );
 }

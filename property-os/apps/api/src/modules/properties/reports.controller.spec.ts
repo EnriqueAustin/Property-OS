@@ -1,6 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { validateExportParams } from './reports.controller';
-import { CSV_REPORT_TYPES, PDF_REPORT_TYPES, PdfReportService } from './pdf-report.service';
+import { PDF_REPORT_TYPES, PdfReportService } from './pdf-report.service';
 
 describe('validateExportParams', () => {
   it('rejects a missing type (the C1 crash)', () => {
@@ -15,10 +15,7 @@ describe('validateExportParams', () => {
     );
   });
 
-  it('rejects refunds for CSV (unsupported there) but allows it for PDF', () => {
-    expect(() => validateExportParams('refunds', '2026-01-01', '2026-01-31', CSV_REPORT_TYPES)).toThrow(
-      BadRequestException,
-    );
+  it('allows every report type in both formats', () => {
     expect(validateExportParams('refunds', '2026-01-01', '2026-01-31', PDF_REPORT_TYPES)).toEqual({
       start: '2026-01-01',
       end: '2026-01-31',

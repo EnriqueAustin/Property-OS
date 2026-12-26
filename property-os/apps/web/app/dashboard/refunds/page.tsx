@@ -15,6 +15,7 @@ interface Refund {
   reason: string;
   reason_details: string | null;
   created_at: string;
+  updated_at?: string;
   requested_by?: string | null;
   booking: { reference_number: string } | null;
   original_payment: { amount: number; provider: string } | null;
@@ -26,12 +27,18 @@ interface Meta {
   total: number;
 }
 
-type Action = 'approve' | 'reject' | 'process';
+interface Capability {
+  payfastApiEnabled: boolean;
+  canApproveOwn: boolean;
+  message: string;
+}
+
+type Action = 'approve' | 'reject' | 'process' | 'settle';
 
 const STATUS: Record<string, [string, Tone]> = {
   requested: ['Needs approval', 'attention'],
   approved: ['Approved, not paid out', 'info'],
-  processing: ['Paying out', 'info'],
+  processing: ['Check with PayFast', 'attention'],
   completed: ['Paid back', 'positive'],
   rejected: ['Rejected', 'neutral'],
   failed: ['Failed', 'critical'],
@@ -53,10 +60,10 @@ export default function RefundsPage() {
   const [status, setStatus] = useState('');
   const [page, setPage] = useState(1);
   const [error, setError] = useState('');
-  const [capability, setCapability] = useState<{ payfastApiEnabled: boolean; message: string } | null>(null);
+  const [capability, setCapability] = useState<Capability | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState('');
-  const [pending, setPending] = useState<{ action: 'reject' | 'process'; refund: Refund } | null>(null);
+  const [pending, setPending] = useState<{ action: 'reject' | 'process' | 'settle'; refund: Refund; paid?: boolean } | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [dialogError, setDialogError] = useState('');
 
@@ -80,7 +87,7 @@ export default function RefundsPage() {
   useEffect(() => {
     if (!propertyId) return;
     api
-      .get<{ payfastApiEnabled: boolean; message: string }>(`/properties/${propertyId}/refunds/capability`)
+      .get<Capability>(`/properties/${propertyId}/refunds/capability`)
       .then(setCapability)
       .catch(() => setCapability(null));
   }, [propertyId]);
@@ -115,11 +122,13 @@ export default function RefundsPage() {
       setDialogError('Say why, so the guest can be told.');
       return;
     }
-    const done = await run(pending.action, pending.refund, pending.action === 'reject' ? { reason: rejectReason.trim() } : {});
+    const body = pending.action === 'reject' ? { reason: rejectReason.trim() } : pending.action === 'settle' ? { paid: pending.paid } : {};
+    const done = await run(pending.action, pending.refund, body);
     if (done) closeDialog();
   };
 
-  const own = (r: Refund) => !!user && r.requested_by === user.id;
+  const own = (r: Refund) => !!user && r.requested_by === user.id && !capability?.canApproveOwn;
+  const automatic = (r: Refund) => !!capability?.payfastApiEnabled && r.original_payment?.provider === 'payfast';
 
   const actions = (r: Refund) => {
     if (!canManage) return null;
@@ -140,16 +149,26 @@ export default function RefundsPage() {
       );
     }
     if (r.status === 'approved') {
-      return <Button size="sm" onClick={() => setPending({ action: 'process', refund: r })}>Pay out</Button>;
+      return <Button size="sm" onClick={() => setPending({ action: 'process', refund: r })}>{automatic(r) ? 'Pay out' : 'Record as paid'}</Button>;
+    }
+    if (r.status === 'processing') {
+      return (
+        <span className="flex flex-wrap gap-2">
+          <Button size="sm" onClick={() => setPending({ action: 'settle', refund: r, paid: true })}>It was paid</Button>
+          <Button size="sm" variant="secondary" onClick={() => setPending({ action: 'settle', refund: r, paid: false })}>It was not paid</Button>
+        </span>
+      );
     }
     return null;
   };
+
+  const dialog = pending && dialogText(pending.action, pending.paid, automatic(pending.refund));
 
   const who = (r: Refund) => r.booking?.reference_number ?? 'this booking';
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
-      <PageHeader title="Refunds" description="Money going back to guests. The person who asks for a refund cannot approve it." />
+      <PageHeader title="Refunds" description={capability?.canApproveOwn ? 'Money going back to guests. You are the only person who can approve refunds here.' : 'Money going back to guests. The person who asks for a refund cannot approve it.'} />
 
       {capability && (
         <Notice tone={capability.payfastApiEnabled ? 'positive' : 'attention'}>
@@ -169,7 +188,7 @@ export default function RefundsPage() {
               <option value="">All refunds</option>
               <option value="requested">Needs approval</option>
               <option value="approved">Approved, not paid out</option>
-              <option value="processing">Paying out</option>
+              <option value="processing">Check with PayFast</option>
               <option value="completed">Paid back</option>
               <option value="rejected">Rejected</option>
             </Select>
@@ -216,12 +235,12 @@ export default function RefundsPage() {
       <Dialog
         open={!!pending}
         onClose={closeDialog}
-        title={pending?.action === 'reject' ? 'Reject this refund?' : 'Pay this refund out?'}
+        title={dialog?.title ?? ''}
         footer={
           <>
             <Button variant="secondary" onClick={closeDialog}>Cancel</Button>
             <Button variant={pending?.action === 'reject' ? 'danger' : 'primary'} loading={!!pending && busyId === pending.refund.id} onClick={confirm}>
-              {pending?.action === 'reject' ? 'Reject refund' : 'Pay out refund'}
+              {dialog?.button}
             </Button>
           </>
         }
@@ -230,7 +249,7 @@ export default function RefundsPage() {
           <div className="space-y-4">
             <p className="text-sm">
               <Money amount={pending.refund.amount} currency={pending.refund.currency} /> for booking {who(pending.refund)}.
-              {pending.action === 'process' && ' This sends the money back to the guest and cannot be undone.'}
+              {dialog?.body && ` ${dialog.body}`}
             </p>
             {pending.action === 'reject' && (
               <Field label="Reason">
@@ -243,6 +262,18 @@ export default function RefundsPage() {
       </Dialog>
     </div>
   );
+}
+
+function dialogText(action: 'reject' | 'process' | 'settle', paid: boolean | undefined, automatic: boolean) {
+  if (action === 'reject') return { title: 'Reject this refund?', button: 'Reject refund', body: '' };
+  if (action === 'settle') {
+    return paid
+      ? { title: 'Mark this refund as paid?', button: 'Mark as paid', body: 'Only do this if your PayFast dashboard shows the refund.' }
+      : { title: 'Mark this refund as not paid?', button: 'Mark as not paid', body: 'Only do this if your PayFast dashboard shows no refund, or the guest could be paid twice. You can then ask for it again.' };
+  }
+  return automatic
+    ? { title: 'Pay this refund out?', button: 'Pay out refund', body: 'PayFast sends the money back to the guest. This cannot be undone.' }
+    : { title: 'Have you paid the guest?', button: 'Yes, record it', body: 'Pay the guest from your bank first. This only records the refund, it does not move any money.' };
 }
 
 function RefundStatus({ value }: { value: string }) {

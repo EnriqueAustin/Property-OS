@@ -12,19 +12,10 @@ import {
   Textarea,
 } from "../../components/ui";
 import { api } from "../../lib/api";
+import { API_URL, photoUrl } from "../../lib/api-url";
 import { errorText } from "../_catalog/use-load";
 import { ConfirmDialog } from "../_catalog/confirm-dialog";
 import { SectionPanel, useSection } from "./section";
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api";
-const UPLOADS_URL = API_BASE.replace("/api", "/uploads");
-const APP_URL = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
-const WIDGET_URL =
-  process.env.NEXT_PUBLIC_WIDGET_URL ||
-  "https://cdn.propertyos.co.za/widget.iife.js";
-
-const photoUrl = (photo: string) =>
-  photo.startsWith("http") ? photo : `${UPLOADS_URL}/${photo}`;
 
 function CopyButton({ text, label }: { text: string; label: string }) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
@@ -70,10 +61,8 @@ export function BookingPageSection({
       google_analytics_id: v.analyticsId.trim(),
     });
   });
-  const url = slug ? `${APP_URL}/book/${slug}` : "";
-  const embed = slug
-    ? `<script src="${WIDGET_URL}"></script>\n<booking-widget property-slug="${slug}" api-url="${API_BASE}"></booking-widget>`
-    : "";
+  const url = slug ? `${window.location.origin}/book/${slug}` : "";
+  const embed = `<iframe src="${url}" title="Book your stay" style="width:100%;height:720px;border:0"></iframe>`;
 
   return (
     <SectionPanel
@@ -156,7 +145,7 @@ export function PhotosSection({
     try {
       const body = new FormData();
       Array.from(files).forEach((f) => body.append("files", f));
-      const res = await fetch(`${API_BASE}/properties/${propertyId}/photos`, {
+      const res = await fetch(`${API_URL}/properties/${propertyId}/photos`, {
         method: "POST",
         credentials: "include",
         headers: { "X-Requested-With": "propertyos" },

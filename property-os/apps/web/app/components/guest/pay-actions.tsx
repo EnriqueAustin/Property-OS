@@ -20,6 +20,7 @@ interface Methods {
   payfast: boolean;
   snapscan: boolean;
   eft: boolean;
+  testMode?: boolean;
 }
 
 interface InitiateResult {
@@ -129,7 +130,10 @@ export function PayActions({ token, amount, paymentType, currency, onHoldChange 
   return (
     <div className="space-y-3">
       {error && <Notice tone="critical">{error}</Notice>}
-      {none && <Notice tone="info">Online payment is not set up for this property yet. Please contact them to arrange payment.</Notice>}
+      {none && <Notice tone="info">You cannot pay online for this property yet. They have been told and will contact you to arrange payment.</Notice>}
+      {methods?.testMode && (
+        <Notice tone="attention">Card payments are in test mode, so no real money is taken. Please contact the property to pay.</Notice>
+      )}
       {(!methods || methods.payfast) && (
         <div>
           <Button

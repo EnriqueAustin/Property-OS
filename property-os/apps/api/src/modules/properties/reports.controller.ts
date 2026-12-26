@@ -11,7 +11,7 @@ import {
 import type { Response } from 'express';
 import { Throttle } from '@nestjs/throttler';
 import { ReportsService } from './reports.service';
-import { CSV_REPORT_TYPES, PDF_REPORT_TYPES, PdfReportService } from './pdf-report.service';
+import { PDF_REPORT_TYPES, PdfReportService } from './pdf-report.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
@@ -173,7 +173,7 @@ export class ReportsController {
     @Query('groupBy') groupBy: string,
     @Res() res: Response,
   ) {
-    const { start, end } = validateExportParams(type, startDate, endDate, CSV_REPORT_TYPES);
+    const { start, end } = validateExportParams(type, startDate, endDate, PDF_REPORT_TYPES);
     const csv = await this.reports.exportCsv(propertyId, type, start, end, groupBy);
     res.setHeader('Content-Type', 'text/csv');
     res.setHeader('Content-Disposition', `attachment; filename="${type}-report-${start}-to-${end}.csv"`);

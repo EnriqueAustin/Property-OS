@@ -1,3 +1,4 @@
+import { photoUrl } from '../../lib/api-url';
 import type { ReactNode } from 'react';
 import { MapPin, Star } from 'lucide-react';
 import { cx } from '../ui';
@@ -23,7 +24,7 @@ export function GuestShell({ property, fallbackTitle = 'Your booking', children 
       <header className="border-b border-border bg-surface">
         {property?.coverImage && (
           // eslint-disable-next-line @next/next/no-img-element -- owner-supplied photo URLs from any host
-          <img src={property.coverImage} alt="" className="h-40 w-full object-cover sm:h-56" />
+          <img src={photoUrl(property.coverImage)} alt="" className="h-40 w-full object-cover sm:h-56" />
         )}
         <div className={cx('mx-auto max-w-2xl px-4 py-4', !property && 'py-5')}>
           <h1 className="text-2xl font-semibold">{property?.name ?? fallbackTitle}</h1>

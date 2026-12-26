@@ -5,8 +5,8 @@ import { Download } from "lucide-react";
 import { Button, Notice, PageHeader, Panel } from "../../components/ui";
 import { useAuth } from "../../lib/auth-context";
 import { errorText } from "../_catalog/use-load";
+import { API_URL } from "../../lib/api-url";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api";
 
 interface ExportTarget {
   key: string;

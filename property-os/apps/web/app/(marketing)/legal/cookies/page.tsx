@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { COMPANY } from '../../../lib/company';
 import Link from 'next/link';
 import LegalShell from '../../../components/marketing/legal-shell';
 
@@ -12,7 +13,7 @@ const h2 = 'text-lg font-semibold text-ink pt-2';
 
 export default function CookiesPage() {
   return (
-    <LegalShell title="Cookie Policy" updated="[Insert date]">
+    <LegalShell title="Cookie Policy" updated={COMPANY.legalPagesUpdated}>
       <p>
         This Cookie Policy explains how Property OS uses cookies and similar browser storage. We keep this simple: we use
         only essential storage needed to run the Service. We do not use advertising, profiling or cross-site tracking
@@ -44,8 +45,7 @@ export default function CookiesPage() {
       <h2 className={h2}>3. Third-party services</h2>
       <p>
         Some integrated providers (for example payment gateways during checkout) may set their own cookies on their own
-        pages, governed by their policies. [List any analytics or monitoring tools here if you add them later, and update
-        this section accordingly.]
+        pages, governed by their policies.
       </p>
 
       <h2 className={h2}>4. Managing storage</h2>
@@ -58,7 +58,7 @@ export default function CookiesPage() {
       <p>
         See our{' '}
         <Link href="/legal/privacy" className="text-primary hover:underline">Privacy Policy</Link> for how we handle
-        personal information, or contact [privacy@yourdomain.co.za].
+        personal information, or contact {COMPANY.privacyEmail}.
       </p>
     </LegalShell>
   );

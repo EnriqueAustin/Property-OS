@@ -14,7 +14,6 @@ export const PDF_REPORT_TYPES = [
 ] as const;
 export type PdfReportType = (typeof PDF_REPORT_TYPES)[number];
 
-/** Types supported by ReportsService.exportCsv (it has no 'refunds'). */
 export const CSV_REPORT_TYPES: readonly string[] = PDF_REPORT_TYPES.filter((t) => t !== 'refunds');
 
 @Injectable()

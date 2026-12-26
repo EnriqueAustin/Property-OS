@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { Field, Select } from "../../components/ui";
+import { Field, Select, Notice } from "../../components/ui";
 import { api } from "../../lib/api";
+import { useFeatures } from "../../lib/features";
 import { CheckRow } from "../_catalog/check-row";
 import { SectionPanel, useSection } from "./section";
 
@@ -88,6 +89,7 @@ export function MessagesSection({
     },
   );
   const v = section.value;
+  const features = useFeatures();
   return (
     <SectionPanel
       id="messages"
@@ -108,6 +110,9 @@ export function MessagesSection({
       state={section}
       canEdit={canEdit}
     >
+      {features && !features.email && (
+        <Notice tone="critical">Email is not connected yet, so none of these messages go out.</Notice>
+      )}
       <div>
         <h3 className="text-base font-semibold">Email to guests</h3>
         <CheckRow
@@ -172,11 +177,8 @@ export function MessagesSection({
           }
         />
       </div>
-      <div className="border-t border-border pt-4">
+      {features?.whatsapp && <div className="border-t border-border pt-4">
         <h3 className="text-base font-semibold">WhatsApp</h3>
-        <p className="text-sm text-muted">
-          These only send once WhatsApp is connected for your account.
-        </p>
         <CheckRow
           label="Booking confirmation to guest"
           checked={v.whatsappBookingConfirmation}
@@ -199,7 +201,7 @@ export function MessagesSection({
             section.set({ whatsappOwnerNewBooking: e.target.checked })
           }
         />
-      </div>
+      </div>}
     </SectionPanel>
   );
 }

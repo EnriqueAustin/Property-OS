@@ -645,6 +645,13 @@ export class ReportsService {
         for (const p of data) rows.push([p.period, String(p.grossRevenue), String(p.refunds), String(p.netRevenue), String(p.vatAmount), String(p.revenueExVat)]);
         return this.toCsv(rows);
       }
+      case 'refunds': {
+        const data = await this.refundReport(propertyId, startDate, endDate);
+        const rows = [['Reason', 'Refunds', 'Amount']];
+        for (const r of data.byReason) rows.push([r.reason, String(r.count), String(r.totalAmount)]);
+        rows.push(['Total', String(data.summary.totalRefunds), String(data.summary.totalAmount)]);
+        return this.toCsv(rows);
+      }
       case 'outstanding-balances': {
         const data = await this.outstandingBalancesReport(propertyId);
         const rows = [['Reference', 'Check-in', 'Total Price', 'Paid', 'Balance', 'Currency']];
