@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '../../lib/auth-context';
 
 /** Loads once the property is known; `reload` refetches without blanking the screen. */
@@ -11,17 +11,26 @@ export function useLoad<T>(fetcher: (propertyId: string) => Promise<T>) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
 
+  const latest = useRef(fetcher);
+  useEffect(() => {
+    latest.current = fetcher;
+  });
+  const request = useRef(0);
+
   const reload = useCallback(async () => {
     if (!propertyId) return;
+    // Only the newest request may write, so a slow earlier answer can't replace it.
+    const id = ++request.current;
     try {
-      setData(await fetcher(propertyId));
+      const result = await latest.current(propertyId);
+      if (id !== request.current) return;
+      setData(result);
       setError('');
     } catch (err) {
+      if (id !== request.current) return;
       setError(err instanceof Error ? err.message : 'Something went wrong.');
-    } finally {
-      setLoading(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setLoading(false);
   }, [propertyId]);
 
   useEffect(() => {
