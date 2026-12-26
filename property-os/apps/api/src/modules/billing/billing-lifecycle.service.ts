@@ -1,0 +1,108 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
+import { InjectRepository } from '@nestjs/typeorm';
+import { LessThan, Repository } from 'typeorm';
+import { Subscription } from './entities/subscription.entity';
+import { BillingEvent } from './entities/billing-event.entity';
+import { BillingService } from './billing.service';
+import { GRACE_DAYS } from './plans';
+import { runExclusive } from '../../common/locks/lock.service';
+
+/**
+ * Daily dunning / trial lifecycle:
+ *  - trials ending within 3 days get a reminder email (once)
+ *  - expired trials move trialing -> past_due
+ *  - past_due older than the grace period move past_due -> suspended
+ *
+ * NOTE: like the other @Cron jobs in this codebase this is not yet guarded by a
+ * distributed lock, so with multiple API instances it can run more than once.
+ * Emails are de-duplicated via billing_events; the status transitions are
+ * idempotent. A Redis lock / BullMQ queue is the P1 follow-up noted in the audit.
+ */
+@Injectable()
+export class BillingLifecycleService {
+  private readonly logger = new Logger(BillingLifecycleService.name);
+
+  constructor(
+    @InjectRepository(Subscription)
+    private readonly subsRepo: Repository<Subscription>,
+    @InjectRepository(BillingEvent)
+    private readonly eventsRepo: Repository<BillingEvent>,
+    private readonly billing: BillingService,
+  ) {}
+
+  @Cron(CronExpression.EVERY_DAY_AT_2AM)
+  async runDaily() {
+    await runExclusive('cron:billing-lifecycle', 30 * 60 * 1000, async () => {
+      await this.notifyEndingTrials();
+      await this.expireTrials();
+      await this.suspendOverdue();
+    });
+  }
+
+  /** Email owners whose trial ends within 3 days (once per trial). */
+  async notifyEndingTrials() {
+    const soon = new Date();
+    soon.setDate(soon.getDate() + 3);
+
+    const trials = await this.subsRepo.find({
+      where: { status: 'trialing', trial_ends_at: LessThan(soon) },
+    });
+
+    for (const sub of trials) {
+      if (!sub.trial_ends_at) continue;
+      const already = await this.eventsRepo
+        .createQueryBuilder('e')
+        .where('e.subscription_id = :id', { id: sub.id })
+        .andWhere('e.type = :type', { type: 'trial_ending_notified' })
+        .getOne();
+      if (already) continue;
+
+      const daysRemaining = Math.max(
+        0,
+        Math.ceil(
+          (new Date(sub.trial_ends_at).getTime() - Date.now()) /
+            (1000 * 60 * 60 * 24),
+        ),
+      );
+      await this.billing.sendTrialEndingEmail(sub.user_id, daysRemaining);
+      await this.billing.recordEvent(sub.id, 'trial_ending_notified', {
+        days_remaining: daysRemaining,
+      });
+      this.logger.log(`Trial-ending email sent for subscription ${sub.id}`);
+    }
+  }
+
+  /** Move trials whose trial_ends_at has passed to past_due. */
+  async expireTrials() {
+    const now = new Date();
+    const expired = await this.subsRepo.find({
+      where: { status: 'trialing', trial_ends_at: LessThan(now) },
+    });
+
+    for (const sub of expired) {
+      sub.status = 'past_due';
+      await this.subsRepo.save(sub);
+      await this.billing.recordEvent(sub.id, 'trial_expired', {});
+      await this.billing.sendPaymentFailedEmail(sub.user_id);
+      this.logger.log(`Trial expired -> past_due for subscription ${sub.id}`);
+    }
+  }
+
+  /** Suspend accounts that have been past_due longer than the grace period. */
+  async suspendOverdue() {
+    const cutoff = new Date(Date.now() - GRACE_DAYS * 24 * 60 * 60 * 1000);
+    // updated_at approximates when the subscription entered past_due.
+    const overdue = await this.subsRepo.find({
+      where: { status: 'past_due', updated_at: LessThan(cutoff) },
+    });
+
+    for (const sub of overdue) {
+      sub.status = 'suspended';
+      await this.subsRepo.save(sub);
+      await this.billing.recordEvent(sub.id, 'suspended', {});
+      await this.billing.sendSuspendedEmail(sub.user_id);
+      this.logger.log(`Suspended subscription ${sub.id} after grace period`);
+    }
+  }
+}

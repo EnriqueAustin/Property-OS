@@ -72,14 +72,19 @@ export default function OnboardingPage() {
     const formData = new FormData();
     Array.from(files).forEach((f) => formData.append('files', f));
     try {
-      const token = localStorage.getItem('pos_token');
       const res = await fetch(`${API_BASE}/properties/${property.id}/photos`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'propertyos' },
         body: formData,
       });
-      const data = await res.json();
-      setPropertyPhotos(data.photos || []);
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error?.message || json?.message || 'Failed to upload photos');
+      }
+      // Responses are enveloped by ResponseInterceptor: { success, data: { photos } }
+      const photos = json?.data?.photos ?? json?.photos;
+      if (Array.isArray(photos)) setPropertyPhotos(photos);
     } catch (err: any) { setError(err.message || 'Failed to upload photos'); }
     setUploadingPhotos(false);
   };
@@ -114,12 +119,15 @@ export default function OnboardingPage() {
       const rts = await api.get<RoomType[] | { data: RoomType[] }>(
         `/properties/${property.id}/room-types`,
       );
-      setRoomTypes(Array.isArray(rts) ? rts : rts.data || []);
+      // Deletes are soft (is_active=false) and lists still return them.
+      const activeOnly = <T,>(list: T[]) =>
+        list.filter((x) => (x as { is_active?: boolean }).is_active !== false);
+      setRoomTypes(activeOnly(Array.isArray(rts) ? rts : rts.data || []));
 
       const rs = await api.get<Room[] | { data: Room[] }>(
         `/properties/${property.id}/rooms`,
       );
-      setRooms(Array.isArray(rs) ? rs : rs.data || []);
+      setRooms(activeOnly(Array.isArray(rs) ? rs : rs.data || []));
     } catch (err: any) { setError(err.message || 'Failed to load existing data'); }
   };
 
@@ -167,10 +175,31 @@ export default function OnboardingPage() {
     setLoading(false);
   };
 
+  // DELETE returns 409 when the room type / room still has future bookings.
+  // The shared api client drops the status code, so call fetch directly and
+  // fall back to api.delete (which handles session refresh) on a 401.
+  const deleteResource = async (path: string, conflictMsg: string) => {
+    const res = await fetch(`${API_BASE}${path}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'propertyos' },
+    });
+    if (res.ok) return;
+    if (res.status === 401) { await api.delete(path); return; }
+    const json = await res.json().catch(() => ({}));
+    const apiMsg = json?.error?.message || json?.message;
+    if (res.status === 409) throw new Error(apiMsg ? `${conflictMsg} (${apiMsg})` : conflictMsg);
+    throw new Error(apiMsg || `Delete failed (${res.status})`);
+  };
+
   const deleteRoomType = async (id: string) => {
     if (!property) return;
+    setError('');
     try {
-      await api.delete(`/properties/${property.id}/room-types/${id}`);
+      await deleteResource(
+        `/properties/${property.id}/room-types/${id}`,
+        'This room type has upcoming bookings and cannot be deleted. Move or cancel those bookings first.',
+      );
       await loadExisting();
     } catch (err: any) {
       setError(err.message || 'Failed to delete');
@@ -198,8 +227,12 @@ export default function OnboardingPage() {
 
   const deleteRoom = async (id: string) => {
     if (!property) return;
+    setError('');
     try {
-      await api.delete(`/properties/${property.id}/rooms/${id}`);
+      await deleteResource(
+        `/properties/${property.id}/rooms/${id}`,
+        'This room has upcoming bookings and cannot be deleted. Move or cancel those bookings first.',
+      );
       await loadExisting();
     } catch (err: any) {
       setError(err.message || 'Failed to delete');

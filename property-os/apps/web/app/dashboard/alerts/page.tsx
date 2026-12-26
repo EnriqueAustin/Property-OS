@@ -17,7 +17,7 @@ interface Alert {
   created_at: string;
 }
 
-interface AlertCounts { active: number; acknowledged: number; dismissed: number }
+interface AlertCounts { active: number; acknowledged: number; dismissed: number; resolved: number }
 
 interface AlertSettingsData {
   enabled: boolean;
@@ -48,7 +48,7 @@ export default function AlertsPage() {
   const [tab, setTab] = useState<'alerts' | 'settings'>('alerts');
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [meta, setMeta] = useState({ page: 1, totalPages: 1, total: 0 });
-  const [counts, setCounts] = useState<AlertCounts>({ active: 0, acknowledged: 0, dismissed: 0 });
+  const [counts, setCounts] = useState<AlertCounts>({ active: 0, acknowledged: 0, dismissed: 0, resolved: 0 });
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState('active');
   const [scanning, setScanning] = useState(false);
@@ -71,7 +71,7 @@ export default function AlertsPage() {
       setAlerts(ar?.data || ar || []);
       setMeta(ar?.meta || { page: 1, totalPages: 1, total: 0 });
       const cr = countsRes as any;
-      setCounts(cr?.data || cr || { active: 0, acknowledged: 0, dismissed: 0 });
+      setCounts(cr?.data || cr || { active: 0, acknowledged: 0, dismissed: 0, resolved: 0 });
     } catch (err: any) { setFetchError(err.message || 'Failed to load alerts'); }
     setLoading(false);
   };
@@ -174,7 +174,7 @@ export default function AlertsPage() {
         <>
           {/* Status filter chips */}
           <div className="flex gap-2">
-            {(['active', 'acknowledged', 'dismissed'] as const).map((s) => (
+            {(['active', 'acknowledged', 'dismissed', 'resolved'] as const).map((s) => (
               <button
                 key={s}
                 onClick={() => setStatusFilter(s)}
@@ -220,13 +220,21 @@ export default function AlertsPage() {
                             Suggestion: {alert.suggested_action}
                           </p>
                         )}
-                        {alert.status === 'active' && (
+                        {(alert.status === 'active' || alert.status === 'acknowledged') && (
                           <div className="flex gap-2 mt-3">
+                            {alert.status === 'active' && (
+                              <button
+                                onClick={() => updateAlert(alert.id, 'acknowledged')}
+                                className="px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-medium hover:bg-slate-50 transition"
+                              >
+                                Acknowledge
+                              </button>
+                            )}
                             <button
-                              onClick={() => updateAlert(alert.id, 'acknowledged')}
-                              className="px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-medium hover:bg-slate-50 transition"
+                              onClick={() => updateAlert(alert.id, 'resolved')}
+                              className="px-3 py-1.5 bg-white border border-green-300 text-green-700 rounded-lg text-xs font-medium hover:bg-green-50 transition"
                             >
-                              Acknowledge
+                              Resolve
                             </button>
                             <button
                               onClick={() => updateAlert(alert.id, 'dismissed')}

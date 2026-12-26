@@ -16,12 +16,14 @@ import { UpdateBookingSettingsDto } from './dto/booking-settings.dto';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
+import { PlanLimit } from '../billing/decorators/plan-limit.decorator';
 
 @Controller('properties')
 export class PropertiesController {
   constructor(private readonly propertiesService: PropertiesService) {}
 
   @Post()
+  @PlanLimit('properties')
   async create(@Request() req, @Body() dto: CreatePropertyDto) {
     const userId = req.user?.userId ?? req.user?.sub;
     return this.propertiesService.create(userId, dto);

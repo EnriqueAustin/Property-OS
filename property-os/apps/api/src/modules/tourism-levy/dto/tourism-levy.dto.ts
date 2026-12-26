@@ -1,4 +1,5 @@
 import {
+  IsDateString,
   IsBoolean,
   IsEnum,
   IsNumber,
@@ -44,6 +45,9 @@ export class UpdateTourismLevySettingsDto {
 }
 
 export class LevyReportQueryDto {
+  @IsDateString()
   startDate: string;
+
+  @IsDateString()
   endDate: string;
 }

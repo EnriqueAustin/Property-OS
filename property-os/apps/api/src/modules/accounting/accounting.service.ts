@@ -8,7 +8,7 @@ import {
 import { randomBytes } from 'crypto';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
-import { Repository } from 'typeorm';
+import { In, Not, Repository } from 'typeorm';
 import {
   AccountingConnection,
   AccountingConnectionStatus,
@@ -34,7 +34,7 @@ import {
 } from './providers/accounting-provider.interface';
 import { UpdateConnectionSettingsDto } from './dto/connect-accounting.dto';
 import { encrypt, decrypt } from './crypto.util';
-import { Invoice } from '../payments/entities/invoice.entity';
+import { Invoice, InvoiceStatus } from '../payments/entities/invoice.entity';
 import { Payment, PaymentStatus, PaymentType } from '../payments/entities/payment.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { Guest } from '../bookings/entities/guest.entity';
@@ -220,8 +220,9 @@ export class AccountingService {
     const provider = this.registry.getOrThrow(conn.provider_type);
     const start = Date.now();
 
+    // Tenant scope (B1): only invoices belonging to the connection's property.
     const invoice = await this.invoicesRepo.findOne({
-      where: { id: invoiceId },
+      where: { id: invoiceId, property_id: conn.property_id },
       relations: ['booking', 'booking.guest'],
     });
     if (!invoice) throw new NotFoundException('Invoice not found');
@@ -282,31 +283,35 @@ export class AccountingService {
     const provider = this.registry.getOrThrow(conn.provider_type);
     const start = Date.now();
 
+    // Tenant scope (B1): only payments belonging to the connection's property.
     const payment = await this.paymentsRepo.findOne({
-      where: { id: paymentId },
+      where: { id: paymentId, property_id: conn.property_id },
       relations: ['booking'],
     });
     if (!payment) throw new NotFoundException('Payment not found');
 
     try {
+      // Latest invoice for the booking, scoped to the connection's property.
+      const invoice = await this.invoicesRepo.findOne({
+        where: { booking_id: payment.booking_id, property_id: conn.property_id },
+        order: { created_at: 'DESC' },
+      });
+      if (!invoice) throw new BadRequestException('No invoice found for this booking');
+
+      // Invoice mappings are keyed by invoice id (not booking id).
       const invoiceMapping = await this.mappingsRepo.findOne({
         where: {
           connection_id: conn.id,
           entity_type: AccountingEntityType.INVOICE,
-          internal_id: payment.booking_id,
+          internal_id: invoice.id,
         },
       });
 
       let invoiceProviderRef: string;
-      if (invoiceMapping) {
+      if (invoiceMapping && invoiceMapping.sync_status === AccountingSyncStatus.SYNCED) {
         invoiceProviderRef = invoiceMapping.provider_ref;
       } else {
-        const invoice = await this.invoicesRepo.findOne({
-          where: { booking_id: payment.booking_id },
-          order: { created_at: 'DESC' },
-        });
-        if (!invoice) throw new BadRequestException('No invoice found for this booking');
-        const synced = await this.syncInvoice(conn.id, invoice.id);
+        const synced = await this.syncInvoice(conn.id, invoice.id, conn.property_id);
         invoiceProviderRef = synced.provider_ref;
       }
 
@@ -352,7 +357,7 @@ export class AccountingService {
     const start = Date.now();
 
     const booking = await this.bookingsRepo.findOne({
-      where: { id: bookingId },
+      where: { id: bookingId, property_id: conn.property_id },
       relations: ['guest'],
     });
     if (!booking) throw new NotFoundException('Booking not found');
@@ -423,6 +428,88 @@ export class AccountingService {
       await this.logSync(conn.id, AccountingEntityType.INVOICE, invoiceId, SyncLogStatus.FAILED, err.message, Date.now() - start);
     }
   }
+
+  /**
+   * Manual sync (B21): push every issued invoice and completed payment of the
+   * connection's property that has no SYNCED mapping on this connection yet.
+   * Honours the connection's sync_invoices / sync_payments settings. Invoices
+   * run first so payments can reference them. Capped per run by `limit`.
+   */
+  async manualSync(
+    connectionId: string,
+    propertyId: string,
+    limit = AccountingService.MANUAL_SYNC_LIMIT,
+  ): Promise<{
+    invoices: { synced: number; failed: number };
+    payments: { synced: number; failed: number };
+  }> {
+    const conn = await this.getConnection(connectionId, propertyId);
+    if (conn.status !== AccountingConnectionStatus.ACTIVE) {
+      throw new BadRequestException('Connection is not active');
+    }
+    const result = {
+      invoices: { synced: 0, failed: 0 },
+      payments: { synced: 0, failed: 0 },
+    };
+
+    const syncedIds = async (entityType: AccountingEntityType): Promise<Set<string>> => {
+      const mappings = await this.mappingsRepo.find({
+        where: {
+          connection_id: conn.id,
+          entity_type: entityType,
+          sync_status: AccountingSyncStatus.SYNCED,
+        },
+      });
+      return new Set(mappings.map((m) => m.internal_id));
+    };
+
+    if (conn.settings?.sync_invoices !== false) {
+      const done = await syncedIds(AccountingEntityType.INVOICE);
+      const invoices = await this.invoicesRepo.find({
+        where: {
+          property_id: conn.property_id,
+          status: Not(In([InvoiceStatus.DRAFT, InvoiceStatus.CANCELLED])),
+        },
+        order: { created_at: 'ASC' },
+      });
+      for (const inv of invoices.filter((i) => !done.has(i.id)).slice(0, limit)) {
+        try {
+          await this.syncInvoice(conn.id, inv.id, conn.property_id);
+          result.invoices.synced++;
+        } catch (err: any) {
+          result.invoices.failed++;
+          this.logger.warn(`Manual sync of invoice ${inv.id} failed: ${err.message}`);
+        }
+      }
+    }
+
+    if (conn.settings?.sync_payments !== false) {
+      const done = await syncedIds(AccountingEntityType.PAYMENT);
+      const payments = await this.paymentsRepo.find({
+        where: {
+          property_id: conn.property_id,
+          status: PaymentStatus.COMPLETED,
+          payment_type: Not(PaymentType.REFUND),
+        },
+        order: { created_at: 'ASC' },
+      });
+      for (const pay of payments.filter((p) => !done.has(p.id)).slice(0, limit)) {
+        try {
+          await this.syncPayment(conn.id, pay.id, conn.property_id);
+          result.payments.synced++;
+        } catch (err: any) {
+          result.payments.failed++;
+          this.logger.warn(`Manual sync of payment ${pay.id} failed: ${err.message}`);
+        }
+      }
+    }
+
+    conn.last_sync_at = new Date();
+    await this.connectionsRepo.save(conn);
+    return result;
+  }
+
+  static readonly MANUAL_SYNC_LIMIT = 100;
 
   // --- Sync Log ---
 

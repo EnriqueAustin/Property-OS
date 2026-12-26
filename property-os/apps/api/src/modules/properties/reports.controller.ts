@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Controller,
   Get,
   Param,
@@ -10,10 +11,46 @@ import {
 import type { Response } from 'express';
 import { Throttle } from '@nestjs/throttler';
 import { ReportsService } from './reports.service';
-import { PdfReportService } from './pdf-report.service';
+import { CSV_REPORT_TYPES, PDF_REPORT_TYPES, PdfReportService } from './pdf-report.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Validates the shared export query params and throws 400 for bad input, so a
+ * missing/invalid `type` can never reach the PDF/CSV generators (UAT finding C1).
+ */
+export function validateExportParams(
+  type: string | undefined,
+  startDate: string | undefined,
+  endDate: string | undefined,
+  allowedTypes: readonly string[],
+): { start: string; end: string } {
+  if (typeof type !== 'string' || !allowedTypes.includes(type)) {
+    throw new BadRequestException(`type must be one of: ${allowedTypes.join(', ')}`);
+  }
+  // outstanding-balances is point-in-time and takes no date range.
+  if (type === 'outstanding-balances' && !startDate && !endDate) {
+    const today = new Date().toISOString().slice(0, 10);
+    return { start: today, end: today };
+  }
+  if (
+    typeof startDate !== 'string' ||
+    typeof endDate !== 'string' ||
+    !DATE_RE.test(startDate) ||
+    !DATE_RE.test(endDate) ||
+    isNaN(Date.parse(startDate)) ||
+    isNaN(Date.parse(endDate))
+  ) {
+    throw new BadRequestException('startDate and endDate are required in YYYY-MM-DD format');
+  }
+  if (endDate < startDate) {
+    throw new BadRequestException('endDate must be >= startDate');
+  }
+  return { start: startDate, end: endDate };
+}
 
 @Controller('properties/:propertyId/reports')
 @UseGuards(PropertyGuard)
@@ -135,9 +172,10 @@ export class ReportsController {
     @Query('groupBy') groupBy: string,
     @Res() res: Response,
   ) {
-    const csv = await this.reports.exportCsv(propertyId, type, startDate, endDate, groupBy);
+    const { start, end } = validateExportParams(type, startDate, endDate, CSV_REPORT_TYPES);
+    const csv = await this.reports.exportCsv(propertyId, type, start, end, groupBy);
     res.setHeader('Content-Type', 'text/csv');
-    res.setHeader('Content-Disposition', `attachment; filename="${type}-report-${startDate}-to-${endDate}.csv"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${type}-report-${start}-to-${end}.csv"`);
     res.send(csv);
   }
 
@@ -151,9 +189,10 @@ export class ReportsController {
     @Query('groupBy') groupBy: string,
     @Res() res: Response,
   ) {
-    const pdf = await this.pdfReports.generatePdf(propertyId, type, startDate, endDate, groupBy);
+    const { start, end } = validateExportParams(type, startDate, endDate, PDF_REPORT_TYPES);
+    const pdf = await this.pdfReports.generatePdf(propertyId, type, start, end, groupBy);
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${type}-report-${startDate}-to-${endDate}.pdf"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${type}-report-${start}-to-${end}.pdf"`);
     res.send(pdf);
   }
 }

@@ -1,14 +1,21 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { runExclusive } from '../../common/locks/lock.service';
 import { DataSource, Repository } from 'typeorm';
 import { SmartAlert, AlertType, AlertSeverity, AlertStatus } from './entities/smart-alert.entity';
 import { AlertSettings } from './entities/alert-settings.entity';
 import { Property } from '../properties/entities/property.entity';
 
+export const ALERT_CREATED_EVENT = 'alert.created';
+
 @Injectable()
 export class AlertsService {
   private readonly logger = new Logger(AlertsService.name);
+
+  /** Alerts created during an in-flight manual scan, keyed by property. */
+  private readonly createdInScan = new Map<string, number>();
 
   constructor(
     @InjectRepository(SmartAlert)
@@ -18,10 +25,18 @@ export class AlertsService {
     @InjectRepository(Property)
     private propertiesRepo: Repository<Property>,
     private dataSource: DataSource,
+    @Optional() private events?: EventEmitter2,
   ) {}
 
   @Cron(CronExpression.EVERY_HOUR)
   async scanAllProperties() {
+    // Distributed lock so only one instance runs this tick (audit P1).
+    await runExclusive('cron:alerts-scan-all', 55 * 60 * 1000, () =>
+      this.scanAllPropertiesImpl(),
+    );
+  }
+
+  private async scanAllPropertiesImpl() {
     const properties = await this.propertiesRepo.find({ where: { is_active: true } });
     for (const prop of properties) {
       try {
@@ -34,14 +49,18 @@ export class AlertsService {
 
   async scanProperty(propertyId: string) {
     const settings = await this.getSettings(propertyId);
-    if (!settings.enabled) return;
+    if (!settings.enabled) return { created: 0 };
 
+    this.createdInScan.set(propertyId, 0);
     await Promise.all([
       this.checkLowOccupancy(propertyId, settings),
       this.checkNoBookings(propertyId, settings),
       this.checkHighCancellation(propertyId, settings),
       this.suggestPricing(propertyId, settings),
     ]);
+    const created = this.createdInScan.get(propertyId) ?? 0;
+    this.createdInScan.delete(propertyId);
+    return { created };
   }
 
   private async checkLowOccupancy(propertyId: string, settings: AlertSettings) {
@@ -170,6 +189,20 @@ export class AlertsService {
     }
   }
 
+  /**
+   * Create an alert from another module. De-duplicated per type per 24h, and
+   * per entity when `dedupeKey` is given (B23: two different failed invoices
+   * both alert; the same one twice does not).
+   */
+  async raiseAlert(
+    propertyId: string,
+    type: AlertType,
+    data: { title: string; message: string; severity: AlertSeverity; metadata: Record<string, any>; suggestedAction: string },
+    dedupeKey?: string | null,
+  ) {
+    return this.createAlertIfNew(propertyId, type, data, dedupeKey ?? undefined);
+  }
+
   private async createAlertIfNew(
     propertyId: string,
     type: AlertType,
@@ -180,16 +213,20 @@ export class AlertsService {
       metadata: Record<string, any>;
       suggestedAction: string;
     },
+    dedupeKey?: string,
   ) {
     const oneDayAgo = new Date();
     oneDayAgo.setHours(oneDayAgo.getHours() - 24);
 
-    const recent = await this.alertsRepo
+    const recentQb = this.alertsRepo
       .createQueryBuilder('a')
       .where('a.property_id = :propertyId', { propertyId })
       .andWhere('a.alert_type = :type', { type })
-      .andWhere('a.created_at > :cutoff', { cutoff: oneDayAgo })
-      .getCount();
+      .andWhere('a.created_at > :cutoff', { cutoff: oneDayAgo });
+    if (dedupeKey) {
+      recentQb.andWhere("a.metadata->>'dedupe_key' = :dedupeKey", { dedupeKey });
+    }
+    const recent = await recentQb.getCount();
 
     if (recent > 0) return;
 
@@ -199,10 +236,21 @@ export class AlertsService {
       severity: data.severity,
       title: data.title,
       message: data.message,
-      metadata: data.metadata,
+      metadata: dedupeKey ? { ...data.metadata, dedupe_key: dedupeKey } : data.metadata,
       suggested_action: data.suggestedAction,
     });
-    await this.alertsRepo.save(alert);
+    const saved = await this.alertsRepo.save(alert);
+    // B22: NotificationsEventsListener emails the owner when email_alerts is on.
+    this.events?.emit(ALERT_CREATED_EVENT, {
+      alertId: saved?.id,
+      propertyId,
+      type,
+      severity: data.severity,
+      title: data.title,
+      message: data.message,
+      suggestedAction: data.suggestedAction,
+    });
+    this.createdInScan.set(propertyId, (this.createdInScan.get(propertyId) ?? 0) + 1);
     this.logger.log(`Alert created: [${type}] ${data.title} for property ${propertyId}`);
   }
 
@@ -228,6 +276,7 @@ export class AlertsService {
     if (!alert) throw new NotFoundException('Alert not found');
     alert.status = status;
     if (status === AlertStatus.ACKNOWLEDGED) alert.acknowledged_at = new Date();
+    // 'resolved' is terminal and, like dismissed, stops the alert re-surfacing.
     return this.alertsRepo.save(alert);
   }
 
@@ -240,7 +289,7 @@ export class AlertsService {
       .groupBy('a.status')
       .getRawMany();
 
-    const counts: Record<string, number> = { active: 0, acknowledged: 0, dismissed: 0 };
+    const counts: Record<string, number> = { active: 0, acknowledged: 0, dismissed: 0, resolved: 0 };
     for (const r of result) counts[r.status] = parseInt(r.count, 10);
     return counts;
   }

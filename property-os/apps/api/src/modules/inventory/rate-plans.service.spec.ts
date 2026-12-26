@@ -1,8 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { RatePlansService } from './rate-plans.service';
 import { RatePlan } from './entities/rate-plan.entity';
+import { RoomType } from './entities/room-type.entity';
 
 const mockRepo = {
   find: jest.fn(),
@@ -11,6 +12,8 @@ const mockRepo = {
   save: jest.fn((data) => ({ id: 'rp-1', ...data })),
   remove: jest.fn(),
 };
+
+const mockRoomTypes = { findOne: jest.fn() };
 
 const mockRatePlan = (overrides: any = {}) => ({
   id: 'rp-1',
@@ -30,6 +33,7 @@ describe('RatePlansService', () => {
       providers: [
         RatePlansService,
         { provide: getRepositoryToken(RatePlan), useValue: mockRepo },
+        { provide: getRepositoryToken(RoomType), useValue: mockRoomTypes },
       ],
     }).compile();
 
@@ -79,7 +83,20 @@ describe('RatePlansService', () => {
   });
 
   describe('create', () => {
+    it('rejects a room type from another property', async () => {
+      mockRoomTypes.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.create('prop-1', { name: 'X', room_type_id: 'foreign-rt' } as any),
+      ).rejects.toThrow(BadRequestException);
+      expect(mockRoomTypes.findOne).toHaveBeenCalledWith({
+        where: { id: 'foreign-rt', property_id: 'prop-1' },
+      });
+      expect(mockRepo.save).not.toHaveBeenCalled();
+    });
+
     it('should create a new rate plan', async () => {
+      mockRoomTypes.findOne.mockResolvedValue({ id: 'rt-1', property_id: 'prop-1' });
       const result = await service.create('prop-1', {
         name: 'Early Bird',
         room_type_id: 'rt-1',

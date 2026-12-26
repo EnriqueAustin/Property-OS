@@ -110,8 +110,9 @@ function BookingsPageInner() {
     try {
       const r = await api.get<RoomOption[]>(`/properties/${property.id}/rooms`);
       setRooms(Array.isArray(r) ? r : []);
-    } catch {
+    } catch (err: any) {
       setRooms([]);
+      setCreateError(err?.message || 'Failed to load rooms');
     }
     setShowCreateForm(true);
   };
@@ -236,7 +237,26 @@ function BookingsPageInner() {
     if (!property || !selected) return;
     setActionError('');
     try {
-      await api.post(`/properties/${property.id}/bookings/${selected.id}/payment-link`, {});
+      const res = await api.post<{ paymentUrl: string; emailed?: boolean; emailedTo?: string | null }>(
+        `/properties/${property.id}/bookings/${selected.id}/payment-link`,
+        {},
+      );
+      const link = (res as any)?.data?.paymentUrl ?? res?.paymentUrl;
+      const emailed = (res as any)?.data?.emailed ?? res?.emailed;
+      let copied = false;
+      try {
+        if (link) { await navigator.clipboard.writeText(link); copied = true; }
+      } catch { /* clipboard may be blocked */ }
+      // Lightweight self-dismissing toast (C10): confirms the email and shows the link.
+      const toast = document.createElement('div');
+      toast.setAttribute('role', 'status');
+      toast.className =
+        'fixed bottom-6 right-6 z-[100] max-w-sm p-4 rounded-lg shadow-lg bg-white border border-border text-sm break-all';
+      toast.textContent =
+        `${emailed ? 'Payment link emailed to the guest.' : 'Payment link created (not emailed).'}` +
+        `${copied ? ' Link copied to clipboard:' : ' Link:'} ${link ?? ''}`;
+      document.body.appendChild(toast);
+      setTimeout(() => toast.remove(), 8000);
     } catch (err: any) {
       setActionError(err.message || 'Failed to send payment link');
     }

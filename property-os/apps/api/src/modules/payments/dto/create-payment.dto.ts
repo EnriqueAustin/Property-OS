@@ -1,4 +1,4 @@
-import { IsEnum, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator';
+import { IsBoolean, IsEnum, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator';
 import { PaymentProvider, PaymentType } from '../entities/payment.entity';
 
 export class InitiatePayfastPaymentDto {
@@ -41,7 +41,7 @@ export class RecordManualPaymentDto {
   @IsUUID()
   bookingId: string;
 
-  @IsNumber()
+  @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0.01)
   amount: number;
 
@@ -50,6 +50,11 @@ export class RecordManualPaymentDto {
 
   @IsEnum(PaymentProvider)
   provider: PaymentProvider;
+
+  /** Explicitly allow a payment above the outstanding balance (e.g. a tip or advance). */
+  @IsOptional()
+  @IsBoolean()
+  allowOverpayment?: boolean;
 
   @IsOptional()
   @IsString()

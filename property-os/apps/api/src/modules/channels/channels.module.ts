@@ -8,20 +8,27 @@ import { ChannelsController } from './channels.controller';
 import { Channel } from './entities/channel.entity';
 import { ChannelMapping } from './entities/channel-mapping.entity';
 import { SyncLog } from './entities/sync-log.entity';
+import { ChannexRevision } from './entities/channex-revision.entity';
 import { PropertiesModule } from '../properties/properties.module';
 import { BookingsModule } from '../bookings/bookings.module';
 import { InventoryModule } from '../inventory/inventory.module';
+import { PricingModule } from '../pricing/pricing.module';
 import { ICalChannelProvider } from './providers/ical.provider';
 import { BookingComProvider } from './providers/booking-com.provider';
 import { AirbnbProvider } from './providers/airbnb.provider';
 import { ChannelProviderRegistry } from './providers/channel-provider.registry';
+import { ChannexClient } from './channex/channex.client';
+import { ChannexService } from './channex/channex.service';
+import { ChannexController } from './channex/channex.controller';
+import { ChannexEventListener } from './channex/channex-event.listener';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Channel, ChannelMapping, SyncLog]),
+    TypeOrmModule.forFeature([Channel, ChannelMapping, SyncLog, ChannexRevision]),
     PropertiesModule,
     BookingsModule,
     InventoryModule,
+    PricingModule,
   ],
   providers: [
     ChannelsService,
@@ -32,8 +39,11 @@ import { ChannelProviderRegistry } from './providers/channel-provider.registry';
     BookingComProvider,
     AirbnbProvider,
     ChannelProviderRegistry,
+    ChannexClient,
+    ChannexService,
+    ChannexEventListener,
   ],
-  controllers: [ChannelsController],
-  exports: [ChannelsService, ICalService, ChannelProviderRegistry],
+  controllers: [ChannelsController, ChannexController],
+  exports: [ChannelsService, ICalService, ChannelProviderRegistry, ChannexService],
 })
 export class ChannelsModule {}

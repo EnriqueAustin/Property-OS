@@ -6,13 +6,12 @@ import {
   UseInterceptors,
   UploadedFiles,
   BadRequestException,
+  NotFoundException,
   ParseUUIDPipe,
   UseGuards,
 } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
-import { join } from 'path';
-import { existsSync, unlinkSync, mkdirSync } from 'fs';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Property } from './entities/property.entity';
@@ -21,17 +20,15 @@ import { Room } from '../inventory/entities/room.entity';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
-import { persistUploadedImages } from './upload-image.util';
+import { validateUploadedImages } from './upload-image.util';
+import { StorageService } from '../storage/storage.service';
 
-const UPLOADS_DIR = join(process.cwd(), 'uploads');
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
 
-if (!existsSync(UPLOADS_DIR)) mkdirSync(UPLOADS_DIR, { recursive: true });
-
 // Files are buffered in memory so their real type can be verified from magic
-// bytes before anything is written to disk (audit S8). The client MIME type is
-// not trusted; the stored extension and random filename are derived server-side
-// by `persistUploadedImages`.
+// bytes before anything is persisted (audit S8). The client MIME type is not
+// trusted; the stored key/extension are derived server-side, and the file is
+// written through StorageService (local disk or S3/R2).
 const storage = memoryStorage();
 
 @Controller('properties/:propertyId')
@@ -44,7 +41,28 @@ export class UploadController {
     private roomTypesRepo: Repository<RoomType>,
     @InjectRepository(Room)
     private roomsRepo: Repository<Room>,
+    private readonly storageService: StorageService,
   ) {}
+
+  /**
+   * Validates the filename and returns `photos` without it. Throws 404 when the
+   * file is not one of this record's photos, so a caller can never delete a
+   * storage object belonging to another property/tenant (audit N1).
+   */
+  private removePhoto(photos: string[] | null | undefined, filename: string): string[] {
+    if (filename.includes('/') || filename.includes('\\') || filename.includes('..')) {
+      throw new BadRequestException('Invalid filename');
+    }
+    const current = photos || [];
+    if (!current.includes(filename)) throw new NotFoundException('Photo not found');
+    return current.filter((p) => p !== filename);
+  }
+
+  private async storeImages(files: Express.Multer.File[]): Promise<string[]> {
+    const validated = validateUploadedImages(files);
+    const stored = await this.storageService.saveMany(validated);
+    return stored.map((s) => s.key);
+  }
 
   @Post('photos')
   @RequirePermission(Permission.SETTINGS_MANAGE)
@@ -56,8 +74,8 @@ export class UploadController {
     if (!files?.length) throw new BadRequestException('No files uploaded');
 
     const property = await this.propertiesRepo.findOneByOrFail({ id: propertyId });
-    const filenames = persistUploadedImages(files, UPLOADS_DIR);
-    property.photos = [...(property.photos || []), ...filenames];
+    const keys = await this.storeImages(files);
+    property.photos = [...(property.photos || []), ...keys];
     await this.propertiesRepo.save(property);
 
     return { photos: property.photos };
@@ -69,21 +87,11 @@ export class UploadController {
     @Param('propertyId', ParseUUIDPipe) propertyId: string,
     @Param('filename') filename: string,
   ) {
-    if (filename.includes('/') || filename.includes('\\') || filename.includes('..')) {
-      throw new BadRequestException('Invalid filename');
-    }
-
     const property = await this.propertiesRepo.findOneByOrFail({ id: propertyId });
-    property.photos = (property.photos || []).filter((p) => p !== filename);
+    property.photos = this.removePhoto(property.photos, filename);
     await this.propertiesRepo.save(property);
 
-    const filePath = join(UPLOADS_DIR, filename);
-    const resolvedPath = require('path').resolve(filePath);
-    const resolvedUploads = require('path').resolve(UPLOADS_DIR);
-    if (!resolvedPath.startsWith(resolvedUploads)) {
-      throw new BadRequestException('Invalid filename');
-    }
-    if (existsSync(filePath)) unlinkSync(filePath);
+    await this.storageService.delete(filename);
 
     return { photos: property.photos };
   }
@@ -99,8 +107,8 @@ export class UploadController {
     if (!files?.length) throw new BadRequestException('No files uploaded');
 
     const roomType = await this.roomTypesRepo.findOneByOrFail({ id: rtId, property_id: propertyId });
-    const filenames = persistUploadedImages(files, UPLOADS_DIR);
-    roomType.photos = [...(roomType.photos || []), ...filenames];
+    const keys = await this.storeImages(files);
+    roomType.photos = [...(roomType.photos || []), ...keys];
     await this.roomTypesRepo.save(roomType);
 
     return { photos: roomType.photos };
@@ -114,11 +122,10 @@ export class UploadController {
     @Param('filename') filename: string,
   ) {
     const roomType = await this.roomTypesRepo.findOneByOrFail({ id: rtId, property_id: propertyId });
-    roomType.photos = (roomType.photos || []).filter((p) => p !== filename);
+    roomType.photos = this.removePhoto(roomType.photos, filename);
     await this.roomTypesRepo.save(roomType);
 
-    const filePath = join(UPLOADS_DIR, filename);
-    if (existsSync(filePath)) unlinkSync(filePath);
+    await this.storageService.delete(filename);
 
     return { photos: roomType.photos };
   }
@@ -134,8 +141,8 @@ export class UploadController {
     if (!files?.length) throw new BadRequestException('No files uploaded');
 
     const room = await this.roomsRepo.findOneByOrFail({ id: roomId, property_id: propertyId });
-    const filenames = persistUploadedImages(files, UPLOADS_DIR);
-    room.photos = [...(room.photos || []), ...filenames];
+    const keys = await this.storeImages(files);
+    room.photos = [...(room.photos || []), ...keys];
     await this.roomsRepo.save(room);
 
     return { photos: room.photos };
@@ -148,21 +155,11 @@ export class UploadController {
     @Param('roomId', ParseUUIDPipe) roomId: string,
     @Param('filename') filename: string,
   ) {
-    if (filename.includes('/') || filename.includes('\\') || filename.includes('..')) {
-      throw new BadRequestException('Invalid filename');
-    }
-
     const room = await this.roomsRepo.findOneByOrFail({ id: roomId, property_id: propertyId });
-    room.photos = (room.photos || []).filter((p) => p !== filename);
+    room.photos = this.removePhoto(room.photos, filename);
     await this.roomsRepo.save(room);
 
-    const filePath = join(UPLOADS_DIR, filename);
-    const resolvedPath = require('path').resolve(filePath);
-    const resolvedUploads = require('path').resolve(UPLOADS_DIR);
-    if (!resolvedPath.startsWith(resolvedUploads)) {
-      throw new BadRequestException('Invalid filename');
-    }
-    if (existsSync(filePath)) unlinkSync(filePath);
+    await this.storageService.delete(filename);
 
     return { photos: room.photos };
   }

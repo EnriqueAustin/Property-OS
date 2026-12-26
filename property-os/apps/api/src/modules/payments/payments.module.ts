@@ -13,6 +13,7 @@ import { PropertiesModule } from '../properties/properties.module';
 import { InvoicesService } from './invoices.service';
 import { InvoicesController } from './invoices.controller';
 import { CurrencyService } from './currency.service';
+import { EmailProvider } from '../notifications/providers/email.provider';
 
 @Module({
   imports: [
@@ -20,7 +21,7 @@ import { CurrencyService } from './currency.service';
     forwardRef(() => BookingsModule),
     PropertiesModule,
   ],
-  providers: [PaymentsService, RefundsService, InvoicesService, CurrencyService],
+  providers: [PaymentsService, RefundsService, InvoicesService, CurrencyService, EmailProvider],
   controllers: [PaymentsController, RefundsController, InvoicesController],
   exports: [PaymentsService, RefundsService, InvoicesService, CurrencyService, TypeOrmModule],
 })

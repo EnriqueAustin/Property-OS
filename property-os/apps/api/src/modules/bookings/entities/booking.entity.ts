@@ -144,6 +144,9 @@ export class Booking {
   @Column({ type: 'varchar', length: 50, nullable: true })
   promo_code: string;
 
+  @Column({ type: 'uuid', nullable: true })
+  rate_plan_id: string | null;
+
   @Column({ type: 'decimal', precision: 10, scale: 2, default: 0 })
   discount_amount: number;
 

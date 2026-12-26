@@ -14,6 +14,7 @@ import { SkipThrottle, Throttle } from '@nestjs/throttler';
 import { PaymentsService } from './payments.service';
 import { CurrencyService } from './currency.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
+import { GuestSessionGuard, guestSessionOf } from '../bookings/guest-access/guest-session.guard';
 import { Public } from '../../common/decorators/public.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
@@ -65,6 +66,17 @@ export class PaymentsController {
     const ip = req.ip || req.connection?.remoteAddress || '';
     await this.payments.handlePayfastItn(body, ip);
     return 'OK';
+  }
+
+  // -- Guest pay page: which online methods are enabled (C11) ----------------
+
+  @Public()
+  @UseGuards(GuestSessionGuard)
+  @Throttle({ default: { ttl: 60000, limit: 30 } })
+  @Get('public/payments/methods')
+  publicPaymentMethods(@Req() req: any) {
+    const session = guestSessionOf(req);
+    return this.payments.getPublicPaymentMethods(session.propertyId);
   }
 
   // -- EFT initiate -----------------------------------------------------------

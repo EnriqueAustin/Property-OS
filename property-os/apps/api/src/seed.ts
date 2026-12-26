@@ -287,10 +287,11 @@ async function seed() {
   }));
 
   await puRepo.save([
-    puRepo.create({ property_id: property.id, user_id: owner.id, role: PropertyUserRole.OWNER, is_active: true }),
-    puRepo.create({ property_id: property.id, user_id: manager.id, role: PropertyUserRole.MANAGER, is_active: true }),
-    puRepo.create({ property_id: property.id, user_id: staff1.id, role: PropertyUserRole.STAFF, is_active: true }),
-    puRepo.create({ property_id: property.id, user_id: staff2.id, role: PropertyUserRole.STAFF, is_active: true }),
+    // Empty permissions = role defaults (see DEFAULT_PERMISSIONS); owner always has all.
+    puRepo.create({ property_id: property.id, user_id: owner.id, role: PropertyUserRole.OWNER, permissions: [], is_active: true }),
+    puRepo.create({ property_id: property.id, user_id: manager.id, role: PropertyUserRole.MANAGER, permissions: [], is_active: true }),
+    puRepo.create({ property_id: property.id, user_id: staff1.id, role: PropertyUserRole.STAFF, permissions: [], is_active: true }),
+    puRepo.create({ property_id: property.id, user_id: staff2.id, role: PropertyUserRole.HOUSEKEEPING, permissions: [], is_active: true }),
   ]);
   console.log('Created property with 4 linked users + Pexels photos');
 
@@ -452,15 +453,17 @@ async function seed() {
   console.log(`Created ${rooms.length} rooms`);
 
   // ─── 6. RATE PERIODS ───
+  // price_modifier is a PERCENT adjustment on the base rate (40 = +40%, -20 = -20%),
+  // matching InventoryService price resolution: base * (1 + modifier / 100).
   const currentYear = new Date().getFullYear();
 
   const ratePeriods = [
-    { name: 'Peak Season (Dec-Jan)', start: `${currentYear}-12-01`, end: `${currentYear + 1}-01-31`, modifier: 1.40, minStay: 3 },
-    { name: 'High Season (Feb-Mar)', start: `${currentYear + 1}-02-01`, end: `${currentYear + 1}-03-31`, modifier: 1.20, minStay: 2 },
-    { name: 'Mid Season (Apr-Jun)', start: `${currentYear + 1}-04-01`, end: `${currentYear + 1}-06-30`, modifier: 1.00, minStay: 1 },
-    { name: 'Low Season (Jul-Sep)', start: `${currentYear}-07-01`, end: `${currentYear}-09-30`, modifier: 0.80, minStay: 1 },
-    { name: 'Shoulder Season (Oct-Nov)', start: `${currentYear}-10-01`, end: `${currentYear}-11-30`, modifier: 1.10, minStay: 1 },
-    { name: 'Easter Special', start: `${currentYear + 1}-04-18`, end: `${currentYear + 1}-04-21`, modifier: 1.30, minStay: 2 },
+    { name: 'Peak Season (Dec-Jan)', start: `${currentYear}-12-01`, end: `${currentYear + 1}-01-31`, modifier: 40, minStay: 3 },
+    { name: 'High Season (Feb-Mar)', start: `${currentYear + 1}-02-01`, end: `${currentYear + 1}-03-31`, modifier: 20, minStay: 2 },
+    { name: 'Mid Season (Apr-Jun)', start: `${currentYear + 1}-04-01`, end: `${currentYear + 1}-06-30`, modifier: 0, minStay: 1 },
+    { name: 'Low Season (Jul-Sep)', start: `${currentYear}-07-01`, end: `${currentYear}-09-30`, modifier: -20, minStay: 1 },
+    { name: 'Shoulder Season (Oct-Nov)', start: `${currentYear}-10-01`, end: `${currentYear}-11-30`, modifier: 10, minStay: 1 },
+    { name: 'Easter Special', start: `${currentYear + 1}-04-18`, end: `${currentYear + 1}-04-21`, modifier: 30, minStay: 2 },
   ];
 
   for (const rp of ratePeriods) {
@@ -489,10 +492,13 @@ async function seed() {
   console.log('Created 7 rate periods');
 
   // ─── 7. AVAILABILITY ───
+  // Rolling horizon relative to the seed run date (no fixed end date): ~2 years of rows.
+  // The app should also tolerate missing rows beyond this horizon.
+  const AVAILABILITY_DAYS = 730;
   const today = new Date();
   for (const room of rooms) {
     const records: Partial<RoomAvailability>[] = [];
-    for (let d = 0; d < 90; d++) {
+    for (let d = 0; d < AVAILABILITY_DAYS; d++) {
       const date = new Date(today);
       date.setDate(today.getDate() + d);
       records.push({
@@ -501,7 +507,7 @@ async function seed() {
         status: AvailabilityStatus.AVAILABLE,
       });
     }
-    await availRepo.save(records as RoomAvailability[]);
+    await availRepo.save(records as RoomAvailability[], { chunk: 500 });
   }
 
   const maintenanceRoom = rooms[rooms.length - 1]; // Compact 2
@@ -526,7 +532,7 @@ async function seed() {
     }
   }
 
-  console.log('Generated 90 days of availability with maintenance, blocks, and price overrides');
+  console.log(`Generated ${AVAILABILITY_DAYS} days of availability with maintenance, blocks, and price overrides`);
 
   // ─── 8. GUESTS ───
   const guestData = [
@@ -1683,8 +1689,8 @@ async function seed() {
     { action: 'property.update', entity_type: 'Property', user: owner, daysAgo: 12, oldValues: { cancellation_policy: 'Free cancellation up to 24 hours.' }, newValues: { cancellation_policy: 'Free cancellation up to 48 hours before check-in.' } },
     { action: 'settings.update', entity_type: 'PaymentSettings', user: owner, daysAgo: 20, newValues: { payfast_enabled: true, eft_enabled: true } },
     { action: 'settings.update', entity_type: 'NotificationSettings', user: owner, daysAgo: 18, newValues: { whatsapp_booking_confirmation: true, whatsapp_owner_new_booking: true } },
-    { action: 'rate_period.create', entity_type: 'RatePeriod', user: owner, daysAgo: 15, newValues: { name: 'Peak Season (Dec-Jan)', price_modifier: 1.40 } },
-    { action: 'rate_period.create', entity_type: 'RatePeriod', user: owner, daysAgo: 15, newValues: { name: 'Low Season (Jul-Sep)', price_modifier: 0.80 } },
+    { action: 'rate_period.create', entity_type: 'RatePeriod', user: owner, daysAgo: 15, newValues: { name: 'Peak Season (Dec-Jan)', price_modifier: 40 } },
+    { action: 'rate_period.create', entity_type: 'RatePeriod', user: owner, daysAgo: 15, newValues: { name: 'Low Season (Jul-Sep)', price_modifier: -20 } },
     { action: 'channel.create', entity_type: 'Channel', user: owner, daysAgo: 10, newValues: { type: 'airbnb', name: 'Airbnb - Seaside' } },
     { action: 'channel.create', entity_type: 'Channel', user: owner, daysAgo: 8, newValues: { type: 'booking_com', name: 'Booking.com - Main' } },
     { action: 'channel.sync', entity_type: 'Channel', user: manager, daysAgo: 1, newValues: { channel: 'Airbnb - Seaside', result: 'success', imported: 2 } },

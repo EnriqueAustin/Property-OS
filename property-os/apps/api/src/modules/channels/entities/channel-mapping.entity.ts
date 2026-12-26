@@ -32,6 +32,14 @@ export class ChannelMapping {
   @Column({ type: 'varchar', length: 255, nullable: true })
   external_room_id: string;
 
+  /** Channex room type id this PropertyOS room type is mapped to. */
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  channex_room_type_id: string;
+
+  /** Channex rate plan id that rates/restrictions are pushed to. */
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  channex_rate_plan_id: string;
+
   @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true })
   rate_override: number;
 

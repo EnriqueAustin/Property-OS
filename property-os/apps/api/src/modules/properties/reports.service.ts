@@ -1,6 +1,8 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { CacheService } from '../../common/cache/cache.service';
+import { computeLedgers } from '../payments/utils/ledger';
+import { fromCents } from '../payments/utils/money';
 
 @Injectable()
 export class ReportsService {
@@ -374,32 +376,39 @@ export class ReportsService {
   }
 
   async outstandingBalancesReport(propertyId: string) {
-    const results = await this.dataSource.query(
-      `WITH booking_payments AS (
-        SELECT
-          b.id AS booking_id,
-          b.reference_number,
-          b.check_in,
-          b.total_price,
-          b.currency,
-          COALESCE(SUM(CASE WHEN p.status = 'completed' AND p.payment_type != 'refund' THEN p.amount ELSE 0 END), 0) AS paid,
-          COALESCE(SUM(CASE WHEN p.status = 'completed' AND p.payment_type = 'refund' THEN p.amount ELSE 0 END), 0) AS refunded
-        FROM bookings b
-        LEFT JOIN payments p ON p.booking_id = b.id
+    // B14: same ledger as the booking payment summary (room + folio charges - discounts
+    // - payments + refunds), see payments/utils/ledger.ts.
+    const bookings: Array<{
+      id: string;
+      reference_number: string;
+      check_in: string;
+      total_price: string;
+      currency: string;
+    }> = await this.dataSource.query(
+      `SELECT b.id, b.reference_number, b.check_in, b.total_price, b.currency
+         FROM bookings b
         WHERE b.property_id = $1
           AND b.status IN ('confirmed', 'pending', 'checked_in')
           AND (b.check_in >= CURRENT_DATE OR b.status = 'checked_in')
-        GROUP BY b.id
-      )
-      SELECT *,
-        (total_price - paid + refunded) AS balance
-      FROM booking_payments
-      WHERE (total_price - paid + refunded) > 0
-      ORDER BY check_in ASC`,
+        ORDER BY b.check_in ASC`,
       [propertyId],
     );
+    const ledgers = await computeLedgers(this.dataSource, propertyId, bookings);
+    const results = bookings
+      .map((b) => ({ b, l: ledgers[b.id] }))
+      .filter(({ l }) => l && l.balanceCents > 0)
+      .map(({ b, l }) => ({
+        booking_id: b.id,
+        reference_number: b.reference_number,
+        check_in: b.check_in,
+        currency: b.currency,
+        total_price: fromCents(l.totalCents),
+        paid: fromCents(l.paidCents),
+        refunded: fromCents(l.refundedCents),
+        balance: fromCents(l.balanceCents),
+      }));
 
-    const totalOutstanding = results.reduce((sum: number, r: any) => sum + parseFloat(r.balance), 0);
+    const totalOutstanding = results.reduce((sum: number, r: any) => sum + Number(r.balance), 0);
 
     const aging = {
       within7Days: 0,
@@ -411,7 +420,7 @@ export class ReportsService {
     for (const r of results) {
       const checkIn = new Date(r.check_in);
       const daysUntil = Math.ceil((checkIn.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-      const balance = parseFloat(r.balance);
+      const balance = Number(r.balance);
       if (daysUntil <= 7) aging.within7Days += balance;
       else if (daysUntil <= 30) aging.within30Days += balance;
       else aging.over30Days += balance;
@@ -429,10 +438,10 @@ export class ReportsService {
         bookingId: r.booking_id,
         referenceNumber: r.reference_number,
         checkIn: r.check_in,
-        totalPrice: parseFloat(r.total_price),
-        paid: parseFloat(r.paid),
-        refunded: parseFloat(r.refunded),
-        balance: parseFloat(r.balance),
+        totalPrice: Number(r.total_price),
+        paid: Number(r.paid),
+        refunded: Number(r.refunded),
+        balance: Number(r.balance),
         currency: r.currency,
       })),
     };

@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { NotificationsService } from './notifications.service';
 import { Notification } from './entities/notification.entity';
@@ -8,6 +8,9 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { Property } from '../properties/entities/property.entity';
 import { EmailProvider } from './providers/email.provider';
 import { WhatsappProvider } from './providers/whatsapp.provider';
+import { GuestConsent } from '../guests/entities/guest-consent.entity';
+import { EmailTemplatesService } from './email-templates.service';
+import { AlertsService } from '../alerts/alerts.service';
 
 const mockNotification = {
   id: 'notif-1',
@@ -80,6 +83,17 @@ const mockWhatsappProvider = {
   send: jest.fn().mockResolvedValue({ success: true, providerRef: 'wa-1' }),
 };
 
+const mockConsentRepo = {
+  findOne: jest.fn(),
+};
+
+const mockAlerts = { raiseAlert: jest.fn().mockResolvedValue(undefined) };
+
+// By default no custom template exists, so renderTemplate returns the fallback.
+const mockTemplates = {
+  renderTemplate: jest.fn((_p: string, _t: string, _v: any, fallback: any) => Promise.resolve(fallback)),
+};
+
 describe('NotificationsService', () => {
   let service: NotificationsService;
 
@@ -91,8 +105,11 @@ describe('NotificationsService', () => {
         { provide: getRepositoryToken(NotificationSettings), useValue: mockSettingsRepo },
         { provide: getRepositoryToken(Booking), useValue: mockBookingsRepo },
         { provide: getRepositoryToken(Property), useValue: mockPropertiesRepo },
+        { provide: getRepositoryToken(GuestConsent), useValue: mockConsentRepo },
         { provide: EmailProvider, useValue: mockEmailProvider },
         { provide: WhatsappProvider, useValue: mockWhatsappProvider },
+        { provide: EmailTemplatesService, useValue: mockTemplates },
+        { provide: AlertsService, useValue: mockAlerts },
       ],
     }).compile();
 
@@ -164,6 +181,8 @@ describe('NotificationsService', () => {
     it('should send email and WhatsApp to guest plus alert to owner', async () => {
       mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
       mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+      // WhatsApp confirmation is opt-in (B22).
+      mockSettingsRepo.findOne.mockResolvedValue({ whatsapp_booking_confirmation: true });
 
       await service.onBookingCreated('book-1');
 
@@ -174,11 +193,45 @@ describe('NotificationsService', () => {
     });
   });
 
+  describe('per-event toggles (B22)', () => {
+    it('skips guest + owner emails and WhatsApp when the toggles are off', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
+      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+      mockSettingsRepo.findOne.mockResolvedValue({
+        email_booking_confirmation: false,
+        email_owner_new_booking: false,
+        whatsapp_booking_confirmation: false,
+      });
+      await service.onBookingCreated('book-1');
+      expect(mockEmailProvider.send).not.toHaveBeenCalled();
+      expect(mockWhatsappProvider.send).not.toHaveBeenCalled();
+    });
+
+    it('defaults to email on / WhatsApp off with no settings row', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
+      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+      mockSettingsRepo.findOne.mockResolvedValue(null);
+      await service.onBookingCreated('book-1');
+      expect(mockEmailProvider.send).toHaveBeenCalled();
+      expect(mockWhatsappProvider.send).not.toHaveBeenCalled();
+    });
+
+    it('honours email_cancellation and email_payment_received', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
+      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+      mockSettingsRepo.findOne.mockResolvedValue({ email_cancellation: false, email_payment_received: false });
+      await service.onBookingCancelled('book-1');
+      await service.onPaymentReceived('book-1', 100, 'eft');
+      expect(mockEmailProvider.send).not.toHaveBeenCalled();
+    });
+  });
+
   describe('onBookingCancelled', () => {
     it('should send cancellation notifications', async () => {
       mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
       mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
 
+      mockSettingsRepo.findOne.mockResolvedValue(null);
       await service.onBookingCancelled('book-1', 'Guest request');
 
       expect(mockEmailProvider.send).toHaveBeenCalled();
@@ -202,6 +255,124 @@ describe('NotificationsService', () => {
 
       const result = await service.getSettings('prop-1');
       expect(mockSettingsRepo.save).toHaveBeenCalled();
+    });
+  });
+
+describe('custom templates (UAT T08-F2)', () => {
+    it('sends the custom template output when the property has one', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
+      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+      mockTemplates.renderTemplate.mockImplementation((_p: string, type: string, _v: any, fallback: any) =>
+        Promise.resolve(
+          type === 'booking_confirmation'
+            ? { subject: 'Custom subject', html: '<p>Custom body</p>' }
+            : fallback,
+        ),
+      );
+
+      await service.onBookingCreated('book-1');
+
+      expect(mockTemplates.renderTemplate).toHaveBeenCalledWith(
+        'prop-1',
+        'booking_confirmation',
+        expect.objectContaining({ referenceNumber: 'POS-2026-0001', guestName: 'Sarah Jones' }),
+        expect.objectContaining({ subject: expect.stringContaining('Booking Confirmed') }),
+        [],
+      );
+      expect(mockEmailProvider.send).toHaveBeenCalledWith(
+        expect.objectContaining({ to: 'sarah@example.com', subject: 'Custom subject', html: '<p>Custom body</p>' }),
+      );
+    });
+
+    it('falls back to the built-in template when rendering fails', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
+      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+      mockTemplates.renderTemplate.mockRejectedValue(new Error('boom'));
+
+      await service.onBookingCreated('book-1');
+
+      expect(mockEmailProvider.send).toHaveBeenCalledWith(
+        expect.objectContaining({ to: 'sarah@example.com', subject: expect.stringContaining('Booking Confirmed') }),
+      );
+    });
+  });
+
+  describe('event listeners (UAT T08-F1)', () => {
+    beforeEach(() => {
+      mockTemplates.renderTemplate.mockImplementation((_p: string, _t: string, _v: any, fallback: any) =>
+        Promise.resolve(fallback),
+      );
+    });
+
+    it('loads the booking by id from a class-shaped payload', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
+      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+
+      await service.handleBookingCreated({ bookingId: 'book-1', propertyId: 'prop-1' } as any);
+
+      expect(mockBookingsRepo.findOne).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: 'book-1' } }),
+      );
+      expect(mockEmailProvider.send).toHaveBeenCalled();
+    });
+
+    it('tolerates a legacy { booking } payload', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
+      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+
+      await service.handleBookingCreated({ booking: { id: 'book-1' }, propertyId: 'prop-1' } as any);
+
+      expect(mockBookingsRepo.findOne).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: 'book-1' } }),
+      );
+    });
+
+    it('does not throw when the payload has no booking id', async () => {
+      await expect(service.handleBookingCreated({} as any)).resolves.toBeUndefined();
+      expect(mockEmailProvider.send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('resend (WhatsApp, UAT T08-F11)', () => {
+    it('re-sends a WhatsApp notification from its stored params', async () => {
+      mockNotifRepo.findOne.mockResolvedValue({
+        id: 'n2',
+        property_id: 'prop-1',
+        channel: 'whatsapp',
+        recipient_phone: '+27821111111',
+        subject: 'booking_confirmation',
+        body: JSON.stringify({ ref: 'POS-1' }),
+      });
+      await service.resend('n2', 'prop-1');
+      expect(mockWhatsappProvider.send).toHaveBeenCalledWith({
+        to: '+27821111111',
+        templateName: 'booking_confirmation',
+        templateParams: { ref: 'POS-1' },
+      });
+    });
+
+    it('returns a clear error when there is no recipient', async () => {
+      mockNotifRepo.findOne.mockResolvedValue({ id: 'n3', property_id: 'prop-1', channel: 'whatsapp' });
+      await expect(service.resend('n3', 'prop-1')).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  describe('invoice events', () => {
+    it('sends the invoice email through renderTemplate and logs a notification', async () => {
+      mockTemplates.renderTemplate.mockImplementation((_p: string, _t: string, _v: any, fallback: any) => Promise.resolve(fallback));
+      await service.handleInvoiceSendRequested({
+        propertyId: 'prop-1', bookingId: 'book-1', invoiceId: 'i1', invoiceNumber: 'INV-1',
+        toEmail: 'g@example.com', guestName: 'G', total: 100, currency: 'ZAR', dueDate: '2026-11-01', propertyName: 'Seaside',
+      });
+      expect(mockTemplates.renderTemplate).toHaveBeenCalledWith('prop-1', 'invoice', expect.objectContaining({ invoiceNumber: 'INV-1' }), expect.anything(), []);
+      expect(mockNotifRepo.create).toHaveBeenCalledWith(expect.objectContaining({ template: 'invoice', recipient_email: 'g@example.com' }));
+      expect(mockEmailProvider.send).toHaveBeenCalledWith(expect.objectContaining({ to: 'g@example.com', subject: expect.stringContaining('INV-1') }));
+    });
+
+    it('raises an owner alert when invoice generation fails', async () => {
+      await service.handleInvoiceFailed({ propertyId: 'prop-1', bookingId: 'book-1', reason: 'boom' });
+      // B23: de-duplicated per booking, not per type.
+      expect(mockAlerts.raiseAlert).toHaveBeenCalledWith('prop-1', 'invoice_failed', expect.objectContaining({ message: expect.stringContaining('boom') }), 'book-1');
     });
   });
 });

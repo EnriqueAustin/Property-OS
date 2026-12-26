@@ -356,6 +356,12 @@ export default function BookingPage() {
             guestForm.arrivalTime ? `Estimated arrival: ${guestForm.arrivalTime}` : '',
           ].filter(Boolean).join('\n') || undefined,
           promoCode: promoCode || undefined,
+          // Rate plan and add-on packages chosen on this page; the API prices
+          // and stores them so the guest is billed what the summary showed.
+          ratePlanId: selectedRatePlan?.id || undefined,
+          packages: selectedPackages.size > 0
+            ? Array.from(selectedPackages).map((packageId) => ({ packageId, quantity: 1 }))
+            : undefined,
         }),
       });
       if (!res.ok) {
@@ -381,6 +387,35 @@ export default function BookingPage() {
 
   const emailsMatch = guestForm.email && guestForm.email === guestForm.emailConfirm;
   const canSubmit = guestForm.firstName && guestForm.lastName && emailsMatch && guestForm.phone && consentChecked && !submitting;
+
+  // Abandoned-booking tracking (B20): once the guest has typed a valid email at
+  // the details step, report progress so an unfinished booking can be recovered.
+  // Debounced, fire-and-forget; failures never affect the booking flow.
+  const trackEmail = guestForm.email.trim().toLowerCase();
+  useEffect(() => {
+    if (step !== 'details' || !selectedRoom || !availability) return;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trackEmail)) return;
+    const t = setTimeout(() => {
+      fetch(`${API_URL}/public/bookings/track-progress`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          propertySlug: slug,
+          email: trackEmail,
+          firstName: guestForm.firstName.trim() || undefined,
+          lastName: guestForm.lastName.trim() || undefined,
+          checkIn,
+          checkOut,
+          roomTypeId: selectedRoom.roomTypeId,
+          guestCount: guests,
+          stepReached: 3,
+          estimatedTotal: Math.round(selectedRoom.totalPrice * 100) / 100,
+        }),
+      }).catch(() => { /* best-effort */ });
+    }, 1500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, trackEmail, selectedRoom, availability, slug, checkIn, checkOut, guests]);
 
   const maxGuests = property?.maxOccupancyLimit ?? 10;
   const adultOptions = Array.from({ length: maxGuests }, (_, i) => i + 1);
@@ -1150,12 +1185,14 @@ export default function BookingPage() {
                   className="w-4 h-4 mt-0.5 rounded border-slate-300 text-primary focus:ring-primary/30"
                 />
                 <span className="text-xs text-muted leading-relaxed">
-                  I agree to the processing of my personal information as per the{' '}
-                  <span className="text-primary font-medium">Protection of Personal Information Act (POPIA)</span>.
+                  I agree to the processing of my personal information in line with the{' '}
+                  <span className="text-primary font-medium">Protection of Personal Information Act (POPIA)</span> and the{' '}
+                  <a href="/legal/privacy" target="_blank" rel="noopener noreferrer" className="text-primary font-medium hover:underline">Privacy Policy</a>.
                   {property.cancellationPolicy && (
                     <> I acknowledge the property&apos;s cancellation policy.</>
                   )}
-                  {' '}By confirming this booking, I accept the terms and conditions.
+                  {' '}By confirming this booking, I accept the{' '}
+                  <a href="/legal/terms" target="_blank" rel="noopener noreferrer" className="text-primary font-medium hover:underline">terms and conditions</a>.
                 </span>
               </label>
 

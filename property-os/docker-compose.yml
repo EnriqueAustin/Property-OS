@@ -1,3 +1,10 @@
+# LOCAL DEVELOPMENT ONLY.
+#
+# This stack ships convenience defaults that MUST NOT reach production:
+#   - Postgres with a default/weak password
+#   - pgAdmin with admin/admin
+# Production uses docker-compose.prod.yml, which has NO pgAdmin, NO default
+# passwords, and a managed external Postgres (see docs/DEPLOYMENT.md).
 services:
   postgres:
     image: postgres:16-alpine

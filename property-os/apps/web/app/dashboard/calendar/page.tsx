@@ -179,14 +179,13 @@ export default function CalendarPage() {
     const [startDate, endDate] = drag.startDate <= drag.endDate
       ? [drag.startDate, drag.endDate]
       : [drag.endDate, drag.startDate];
-    const nextDay = new Date(endDate);
-    nextDay.setDate(nextDay.getDate() + 1);
-
     try {
+      // BlockDatesDto: snake_case keys; the API range is inclusive
+      // (date BETWEEN start_date AND end_date), so send the last dragged day.
       await api.post(`/properties/${property.id}/availability/block`, {
-        roomId: drag.roomId,
-        startDate,
-        endDate: nextDay.toISOString().slice(0, 10),
+        room_id: drag.roomId,
+        start_date: startDate,
+        end_date: endDate,
         reason: blockReason,
       });
       setShowBlockModal(false);

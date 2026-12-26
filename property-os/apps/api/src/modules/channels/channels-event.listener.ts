@@ -26,21 +26,47 @@ export class ChannelsEventListener {
   ) {}
 
   @OnEvent('booking.created')
-  async onBookingCreated(payload: { booking: Booking; propertyId: string }) {
-    if (payload.booking.source !== 'direct' && payload.booking.source !== 'walk_in' && payload.booking.source !== 'phone') {
-      return;
+  async onBookingCreated(payload: any) {
+    try {
+      const booking = await this.resolveBooking(payload);
+      if (!booking) return;
+      if (booking.source !== 'direct' && booking.source !== 'walk_in' && booking.source !== 'phone') {
+        return;
+      }
+      await this.pushAvailabilityForBooking(
+        booking,
+        payload?.propertyId ?? booking.property_id,
+      );
+    } catch (err: any) {
+      this.logger.error(`booking.created handler failed: ${err?.message}`);
     }
-    await this.pushAvailabilityForBooking(payload.booking, payload.propertyId);
   }
 
   @OnEvent('booking.cancelled')
-  async onBookingCancelled(payload: { bookingId: string; propertyId: string }) {
-    const booking = await this.bookingsRepo.findOne({
-      where: { id: payload.bookingId },
-    });
-    if (booking) {
-      await this.pushAvailabilityForBooking(booking, payload.propertyId);
+  async onBookingCancelled(payload: any) {
+    try {
+      const booking = await this.resolveBooking(payload);
+      if (!booking) return;
+      await this.pushAvailabilityForBooking(
+        booking,
+        payload?.propertyId ?? booking.property_id,
+      );
+    } catch (err: any) {
+      this.logger.error(`booking.cancelled handler failed: ${err?.message}`);
     }
+  }
+
+  /**
+   * Accepts { bookingId }, { booking } or a bare booking object and always
+   * reloads by id so we act on the committed state.
+   */
+  private async resolveBooking(payload: any): Promise<Booking | null> {
+    const id: unknown = payload?.bookingId ?? payload?.booking?.id ?? payload?.id;
+    if (typeof id !== 'string' || !id) {
+      this.logger.warn('Booking event with unrecognised payload shape, ignoring');
+      return null;
+    }
+    return this.bookingsRepo.findOne({ where: { id } });
   }
 
   private async pushAvailabilityForBooking(booking: Booking, propertyId: string) {

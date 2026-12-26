@@ -95,6 +95,8 @@ export class Api {
     guestCount: number;
     guest: GuestDetails;
     specialRequests?: string;
+    ratePlanId?: string;
+    packages?: { packageId: string; quantity: number }[];
   }): Promise<BookingResult> {
     const res = await fetch(`${this.baseUrl}/public/bookings`, {
       method: 'POST',
@@ -112,6 +114,8 @@ export class Api {
           phone: params.guest.phone,
         },
         specialRequests: params.specialRequests || undefined,
+        ratePlanId: params.ratePlanId || undefined,
+        packages: params.packages && params.packages.length > 0 ? params.packages : undefined,
       }),
     });
     if (!res.ok) {

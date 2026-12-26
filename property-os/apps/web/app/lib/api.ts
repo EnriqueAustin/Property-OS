@@ -1,106 +1,113 @@
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
 
-class ApiClient {
-  private token: string | null = null;
-  private refreshPromise: Promise<void> | null = null;
-  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+// Custom header required by the API's CSRF guard on cookie-authenticated,
+// state-changing requests. Simple cross-site forms cannot set custom headers.
+const CSRF_HEADER = 'X-Requested-With';
+const CSRF_VALUE = 'propertyos';
+// Non-sensitive flag so the UI knows a session likely exists across reloads.
+// The real tokens live in httpOnly cookies the browser attaches automatically.
+const AUTHED_FLAG = 'pos_authed';
 
-  setToken(token: string | null) {
-    this.token = token;
+class ApiClient {
+  private authed = false;
+  private refreshPromise: Promise<void> | null = null;
+
+  constructor() {
+    this.migrateLegacyStorage();
+  }
+
+  /** One-time migration: tokens used to live in localStorage (XSS-readable). */
+  private migrateLegacyStorage() {
     if (typeof window === 'undefined') return;
-    if (token) {
-      localStorage.setItem('pos_token', token);
-      this.scheduleProactiveRefresh(token);
-    } else {
+    try {
       localStorage.removeItem('pos_token');
       localStorage.removeItem('pos_refresh_token');
-      if (this.refreshTimer) { clearTimeout(this.refreshTimer); this.refreshTimer = null; }
+      localStorage.removeItem('pos_admin_token');
+      localStorage.removeItem('pos_admin_refresh_token');
+    } catch {
+      /* ignore */
     }
   }
 
-  private scheduleProactiveRefresh(token: string) {
-    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+  /**
+   * Tokens are httpOnly cookies now, so there is nothing readable to store.
+   * We keep a lightweight "authenticated" flag for UI (marketing nav, guards).
+   */
+  setToken(token: string | null) {
+    this.authed = !!token;
+    if (typeof window === 'undefined') return;
     try {
-      const payload = JSON.parse(atob(token.split('.')[1] || '{}'));
-      const exp = payload.exp;
-      if (!exp) return;
-      // Refresh 2 minutes before expiry
-      const msUntilRefresh = (exp * 1000) - Date.now() - 120_000;
-      if (msUntilRefresh <= 0) {
-        this.tryRefresh();
-        return;
-      }
-      this.refreshTimer = setTimeout(() => {
-        this.tryRefresh().then((ok) => {
-          if (!ok && typeof window !== 'undefined') {
-            const returnTo = encodeURIComponent(window.location.pathname + window.location.search);
-            window.location.href = `/login?expired=1&returnTo=${returnTo}`;
-          }
-        });
-      }, msUntilRefresh);
-    } catch { /* malformed token, skip proactive refresh */ }
+      if (token) localStorage.setItem(AUTHED_FLAG, '1');
+      else localStorage.removeItem(AUTHED_FLAG);
+    } catch {
+      /* ignore */
+    }
   }
 
-  /** Revoke the current refresh-token session server-side, then clear locally. */
-  async logout(): Promise<void> {
-    const refreshToken = typeof window !== 'undefined' ? localStorage.getItem('pos_refresh_token') : null;
-    if (refreshToken) {
+  /** Returns an opaque truthy sentinel when a session is believed to exist. */
+  getToken(): string | null {
+    if (this.authed) return 'cookie';
+    if (typeof window !== 'undefined') {
       try {
-        await fetch(`${API_URL}/auth/logout`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refreshToken }),
-        });
+        if (localStorage.getItem(AUTHED_FLAG) === '1') {
+          this.authed = true;
+          return 'cookie';
+        }
       } catch {
-        /* best-effort — clear locally regardless */
+        /* ignore */
       }
+    }
+    return null;
+  }
+
+  async logout(): Promise<void> {
+    try {
+      await fetch(`${API_URL}/auth/logout`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', [CSRF_HEADER]: CSRF_VALUE },
+      });
+    } catch {
+      /* best-effort — clear locally regardless */
     }
     this.setToken(null);
   }
 
-  getToken(): string | null {
-    if (this.token) return this.token;
-    if (typeof window !== 'undefined') {
-      this.token = localStorage.getItem('pos_token');
-      if (this.token && !this.refreshTimer) this.scheduleProactiveRefresh(this.token);
-    }
-    return this.token;
-  }
-
   private async tryRefresh(): Promise<boolean> {
-    const refreshToken = typeof window !== 'undefined' ? localStorage.getItem('pos_refresh_token') : null;
-    if (!refreshToken) return false;
-
     try {
       const res = await fetch(`${API_URL}/auth/refresh`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken }),
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', [CSRF_HEADER]: CSRF_VALUE },
       });
       if (!res.ok) return false;
-      const json = await res.json();
-      const data = json?.data || json;
-      this.setToken(data.accessToken);
-      if (data.refreshToken) {
-        localStorage.setItem('pos_refresh_token', data.refreshToken);
-      }
+      this.setToken('cookie');
       return true;
     } catch {
       return false;
     }
   }
 
+  private handleExpired() {
+    this.setToken(null);
+    if (typeof window !== 'undefined') {
+      const returnTo = encodeURIComponent(window.location.pathname + window.location.search);
+      window.location.href = `/login?expired=1&returnTo=${returnTo}`;
+    }
+  }
+
   private async request<T>(path: string, options: RequestInit = {}): Promise<T> {
-    const token = this.getToken();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
+      [CSRF_HEADER]: CSRF_VALUE,
       ...((options.headers as Record<string, string>) || {}),
     };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
 
-    let res = await fetch(`${API_URL}${path}`, { ...options, headers });
+    const doFetch = () => fetch(`${API_URL}${path}`, { ...options, credentials: 'include', headers });
 
-    if (res.status === 401 && token) {
+    let res = await doFetch();
+
+    if (res.status === 401) {
       if (!this.refreshPromise) {
         this.refreshPromise = this.tryRefresh().then((ok) => {
           this.refreshPromise = null;
@@ -109,25 +116,15 @@ class ApiClient {
       }
       try {
         await this.refreshPromise;
-        headers['Authorization'] = `Bearer ${this.getToken()}`;
-        res = await fetch(`${API_URL}${path}`, { ...options, headers });
+        res = await doFetch();
       } catch {
-        this.setToken(null);
-        if (typeof window !== 'undefined') {
-          const returnTo = encodeURIComponent(window.location.pathname + window.location.search);
-          window.location.href = `/login?expired=1&returnTo=${returnTo}`;
-        }
+        this.handleExpired();
         throw new Error('Session expired — please sign in again');
       }
-    }
-
-    if (res.status === 401) {
-      this.setToken(null);
-      if (typeof window !== 'undefined') {
-        const returnTo = encodeURIComponent(window.location.pathname + window.location.search);
-        window.location.href = `/login?expired=1&returnTo=${returnTo}`;
+      if (res.status === 401) {
+        this.handleExpired();
+        throw new Error('Session expired — please sign in again');
       }
-      throw new Error('Session expired — please sign in again');
     }
 
     if (!res.ok) {

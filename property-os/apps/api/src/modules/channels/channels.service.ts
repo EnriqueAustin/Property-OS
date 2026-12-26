@@ -4,7 +4,9 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { PricingService } from '../pricing/pricing.service';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, Repository } from 'typeorm';
@@ -14,6 +16,11 @@ import { ChannelMapping } from './entities/channel-mapping.entity';
 import { SyncLog, SyncDirection, SyncStatus } from './entities/sync-log.entity';
 import { ICalService, ICalEvent } from './ical.service';
 import { Booking, BookingSource, BookingStatus } from '../bookings/entities/booking.entity';
+import {
+  BOOKING_EVENTS,
+  BookingCancelledEvent,
+  BookingCreatedEvent,
+} from '../bookings/events/booking.events';
 import { Room } from '../inventory/entities/room.entity';
 import { RoomType } from '../inventory/entities/room-type.entity';
 import { RoomAvailability, AvailabilityStatus } from '../inventory/entities/room-availability.entity';
@@ -32,11 +39,16 @@ const CHANNEL_TO_SOURCE: Record<ChannelType, BookingSource> = {
   [ChannelType.EXPEDIA]: BookingSource.EXPEDIA,
   [ChannelType.LEKKESLAAP]: BookingSource.LEKKESLAAP,
   [ChannelType.SAFARINOW]: BookingSource.SAFARINOW,
-  [ChannelType.ICAL]: BookingSource.MANUAL,
+  // Free-text varchar(30) column; 'ical' keeps imported feeds out of 'manual'.
+  [ChannelType.ICAL]: 'ical' as BookingSource,
+  [ChannelType.CHANNEX]: BookingSource.MANUAL,
 };
 
 @Injectable()
 export class ChannelsService {
+  private static readonly BLOCK_SUMMARY =
+    /not available|unavailable|blocked|closed|owner|maintenance/i;
+
   private readonly logger = new Logger(ChannelsService.name);
 
   constructor(
@@ -59,11 +71,14 @@ export class ChannelsService {
     private dataSource: DataSource,
     private eventEmitter: EventEmitter2,
     private icalService: ICalService,
+    @Optional() private pricingService?: PricingService,
   ) {}
 
   // --- Channel CRUD ---------------------------------------------------------
 
-  async createChannel(dto: CreateChannelDto): Promise<Channel> {
+  async createChannel(
+    dto: CreateChannelDto & { propertyId: string },
+  ): Promise<Channel> {
     const existing = await this.channelsRepo.findOne({
       where: {
         property_id: dto.propertyId,
@@ -85,6 +100,25 @@ export class ChannelsService {
     });
 
     return this.channelsRepo.save(channel);
+  }
+
+  /**
+   * N9: API-facing shape. Never returns `credentials` (only `has_credentials`)
+   * and masks `ical_export_token` to its last 4 chars. The full token is only
+   * available via getIcalExportToken (CHANNELS_MANAGE).
+   */
+  toPublic(channel: Channel): Omit<Channel, 'credentials'> & { has_credentials: boolean } {
+    const { credentials, ical_export_token, ...rest } = channel as any;
+    return {
+      ...rest,
+      has_credentials: !!credentials && Object.keys(credentials).length > 0,
+      ical_export_token: ical_export_token ? `••••${String(ical_export_token).slice(-4)}` : null,
+    };
+  }
+
+  async getIcalExportToken(channelId: string, propertyId: string): Promise<{ token: string | null }> {
+    const ch = await this.getChannel(channelId, propertyId);
+    return { token: ch.ical_export_token ?? null };
   }
 
   async listChannels(propertyId: string): Promise<Channel[]> {
@@ -215,9 +249,15 @@ export class ChannelsService {
     const roomType = await this.roomTypesRepo.findOne({
       where: { id: roomTypeId },
     });
-    if (!roomType) throw new NotFoundException('Room type not found');
+    // Tenant isolation: the room type must belong to the channel's property.
+    if (!roomType || roomType.property_id !== channel.property_id) {
+      throw new NotFoundException('Room type not found');
+    }
 
-    const bookings = await this.bookingsRepo
+    // Don't echo bookings that came from this very channel back to it.
+    const echoSource = CHANNEL_TO_SOURCE[channel.type];
+
+    const bookingsQb = this.bookingsRepo
       .createQueryBuilder('b')
       .innerJoin('b.room', 'r')
       .where('r.room_type_id = :roomTypeId', { roomTypeId })
@@ -229,8 +269,11 @@ export class ChannelsService {
           BookingStatus.PENDING,
         ],
       })
-      .andWhere('b.check_out >= CURRENT_DATE')
-      .getMany();
+      .andWhere('b.check_out >= CURRENT_DATE');
+    if (echoSource && echoSource !== BookingSource.MANUAL) {
+      bookingsQb.andWhere('b.source != :echoSource', { echoSource });
+    }
+    const bookings = await bookingsQb.getMany();
 
     const blocked = await this.availabilityRepo
       .createQueryBuilder('a')
@@ -352,7 +395,9 @@ export class ChannelsService {
       let conflicts = 0;
       let conflictsResolved = 0;
 
+      const feedUids = new Set<string>();
       for (const event of events) {
+        if (event.uid) feedUids.add(event.uid);
         const result = await this.processImportedEvent(channel, event);
         if (result === 'imported') imported++;
         if (result === 'conflict') conflicts++;
@@ -361,6 +406,9 @@ export class ChannelsService {
           conflictsResolved++;
         }
       }
+      // B19: release future bookings whose UID vanished from the feed.
+      // An empty feed is treated as a glitch, never as "everything cancelled".
+      if (feedUids.size > 0) await this.releaseMissingFeedBookings(channel, feedUids);
 
       log.bookings_imported = imported;
       log.conflicts_found = conflicts;
@@ -388,27 +436,37 @@ export class ChannelsService {
     channel: Channel,
     event: ICalEvent,
   ): Promise<'imported' | 'skipped' | 'conflict' | 'resolved'> {
+    const isCancelled = String(event.status || '').toUpperCase() === 'CANCELLED';
+
     const existingBooking = await this.bookingsRepo.findOne({
-      where: { source_ref: event.uid },
+      where: { source_ref: event.uid, property_id: channel.property_id },
     });
-    if (existingBooking) return 'skipped';
-
-    if (!channel.mappings || channel.mappings.length === 0) return 'skipped';
-
-    const mapping = channel.mappings[0]!;
-    const rooms = await this.roomsRepo.find({
-      where: { room_type_id: mapping.room_type_id, is_active: true },
-    });
-    if (rooms.length === 0) return 'skipped';
+    if (existingBooking) {
+      // B19: the feed is the source of truth for bookings it created.
+      if (isCancelled) {
+        await this.releaseFeedBooking(existingBooking, 'Cancelled in iCal feed');
+        return 'skipped';
+      }
+      if (
+        existingBooking.check_in !== event.dtstart ||
+        existingBooking.check_out !== event.dtend
+      ) {
+        return (await this.moveFeedBooking(existingBooking, event)) ? 'skipped' : 'conflict';
+      }
+      return 'skipped';
+    }
+    if (isCancelled) return 'skipped';
 
     const checkIn = event.dtstart;
     const checkOut = event.dtend;
     const source = CHANNEL_TO_SOURCE[channel.type];
 
-    const availableRoom = await this.findAvailableRoom(rooms, checkIn, checkOut);
-    if (!availableRoom) return 'conflict';
+    const picked = await this.pickMappingAndRoom(channel, event);
+    if (picked === 'none') return 'skipped';
+    if (picked === 'conflict') return 'conflict';
+    const { mapping, room: availableRoom } = picked;
 
-    return this.dataSource.transaction<'imported' | 'skipped' | 'conflict' | 'resolved'>('SERIALIZABLE', async (manager) => {
+    const created = await this.dataSource.transaction('SERIALIZABLE', async (manager) => {
       const guest = await this.findOrCreateChannelGuest(
         manager,
         channel,
@@ -419,7 +477,10 @@ export class ChannelsService {
       const roomType = await manager.findOne(RoomType, {
         where: { id: mapping.room_type_id },
       });
-      const rate = Number(roomType?.base_price || 0);
+      // Owner/OTA blocks ("Not available", "Blocked", ...) hold inventory but
+      // are not revenue, so they are priced at zero.
+      const isBlock = ChannelsService.BLOCK_SUMMARY.test(event.summary || '');
+      const rate = isBlock ? 0 : Number(roomType?.base_price || 0);
       const year = new Date().getFullYear();
       const count = await manager.count(Booking, {
         where: { property_id: channel.property_id },
@@ -459,31 +520,156 @@ export class ChannelsService {
         );
       }
 
-      this.eventEmitter.emit('booking.created', {
-        booking,
-        propertyId: channel.property_id,
-      });
-
-      return 'imported';
+      return booking;
     });
+
+    // B19: emit only after commit, with the shape BookingsService uses.
+    this.eventEmitter.emit(
+      BOOKING_EVENTS.CREATED,
+      new BookingCreatedEvent(
+        created.id, created.property_id, created.reference_number, created.source,
+        created, created.room_id, created.guest_id, created.check_in, created.check_out,
+      ),
+    );
+    return 'imported';
+  }
+
+  /**
+   * B32 mapping rule for iCal events. Only active mappings are considered.
+   * 1. A mapping whose external_listing_id / external_room_id appears in the
+   *    event UID, summary or description wins.
+   * 2. Otherwise each active mapping is tried in creation order and the first
+   *    room type with a free room for the dates is used (a feed with a single
+   *    mapping therefore behaves as before).
+   */
+  private async pickMappingAndRoom(
+    channel: Channel,
+    event: ICalEvent,
+  ): Promise<{ mapping: ChannelMapping; room: Room } | 'none' | 'conflict'> {
+    const active = (channel.mappings || []).filter((m) => m.is_active !== false);
+    if (active.length === 0) return 'none';
+    const haystack = `${event.uid} ${event.summary || ''} ${event.description || ''}`;
+    const matched = active.find((m) =>
+      [m.external_listing_id, m.external_room_id].some((ext) => !!ext && haystack.includes(ext)),
+    );
+    const candidates = matched ? [matched] : active;
+
+    let anyRooms = false;
+    for (const mapping of candidates) {
+      const rooms = await this.roomsRepo.find({
+        where: { room_type_id: mapping.room_type_id, is_active: true },
+      });
+      if (rooms.length === 0) continue;
+      anyRooms = true;
+      const room = await this.findAvailableRoom(rooms, event.dtstart, event.dtend);
+      if (room) return { mapping, room };
+    }
+    return anyRooms ? 'conflict' : 'none';
+  }
+
+  /** B19: cancel a feed-imported booking and free its nights. */
+  private async releaseFeedBooking(booking: Booking, reason: string): Promise<boolean> {
+    if (![BookingStatus.CONFIRMED, BookingStatus.PENDING].includes(booking.status)) return false;
+    await this.dataSource.transaction(async (manager) => {
+      booking.status = BookingStatus.CANCELLED;
+      booking.cancelled_at = new Date();
+      booking.cancellation_reason = reason;
+      await manager.save(Booking, booking);
+      await manager.query(
+        `UPDATE room_availability
+         SET status = 'available', booking_id = NULL, updated_at = NOW()
+         WHERE booking_id = $1`,
+        [booking.id],
+      );
+    });
+    this.eventEmitter.emit(
+      BOOKING_EVENTS.CANCELLED,
+      new BookingCancelledEvent(booking.id, reason, booking.property_id),
+    );
+    return true;
+  }
+
+  /** B19: the feed moved an event's dates; move the booking (same room preferred). */
+  private async moveFeedBooking(booking: Booking, event: ICalEvent): Promise<boolean> {
+    if (![BookingStatus.CONFIRMED, BookingStatus.PENDING].includes(booking.status)) return true;
+    const current = await this.roomsRepo.findOne({ where: { id: booking.room_id } });
+    const siblings = current
+      ? await this.roomsRepo.find({ where: { room_type_id: current.room_type_id, is_active: true } })
+      : [];
+    const ordered = current ? [current, ...siblings.filter((r) => r.id !== current.id)] : siblings;
+    const room = await this.findAvailableRoom(ordered, event.dtstart, event.dtend, booking.id);
+    if (!room) return false;
+
+    const nights = this.calculateNights(event.dtstart, event.dtend);
+    await this.dataSource.transaction(async (manager) => {
+      await manager.query(
+        `UPDATE room_availability
+         SET status = 'available', booking_id = NULL, updated_at = NOW()
+         WHERE booking_id = $1`,
+        [booking.id],
+      );
+      booking.check_in = event.dtstart;
+      booking.check_out = event.dtend;
+      booking.room_id = room.id;
+      booking.nights = nights;
+      booking.total_price = Number(booking.nightly_rate || 0) * nights;
+      await manager.save(Booking, booking);
+      for (const date of this.getDateRange(event.dtstart, event.dtend)) {
+        await manager.upsert(
+          RoomAvailability,
+          { room_id: room.id, date, status: AvailabilityStatus.BOOKED, booking_id: booking.id },
+          { conflictPaths: { room_id: true, date: true } },
+        );
+      }
+    });
+    return true;
+  }
+
+  /**
+   * B19: future, still-active bookings this feed created (same source, a UID
+   * in source_ref, not a Channex booking) whose UID no longer appears.
+   */
+  private async releaseMissingFeedBookings(channel: Channel, feedUids: Set<string>): Promise<number> {
+    const today = new Date().toISOString().slice(0, 10);
+    const candidates = await this.bookingsRepo
+      .createQueryBuilder('b')
+      .where('b.property_id = :pid', { pid: channel.property_id })
+      .andWhere('b.source = :source', { source: CHANNEL_TO_SOURCE[channel.type] })
+      .andWhere('b.source_ref IS NOT NULL')
+      .andWhere('b.status IN (:...statuses)', {
+        statuses: [BookingStatus.CONFIRMED, BookingStatus.PENDING],
+      })
+      .andWhere('b.check_out >= :today', { today })
+      .andWhere('NOT EXISTS (SELECT 1 FROM channex_revisions r WHERE r.booking_id = b.id)')
+      .getMany();
+    let released = 0;
+    for (const b of candidates) {
+      if (feedUids.has(b.source_ref)) continue;
+      if (await this.releaseFeedBooking(b, 'Removed from iCal feed')) released++;
+    }
+    return released;
   }
 
   private async findAvailableRoom(
     rooms: Room[],
     checkIn: string,
     checkOut: string,
+    excludeBookingId?: string,
   ): Promise<Room | null> {
     const dates = this.getDateRange(checkIn, checkOut);
 
     for (const room of rooms) {
-      const conflicts = await this.availabilityRepo
+      const qb = this.availabilityRepo
         .createQueryBuilder('a')
         .where('a.room_id = :roomId', { roomId: room.id })
         .andWhere('a.date IN (:...dates)', { dates })
         .andWhere('a.status != :available', {
           available: AvailabilityStatus.AVAILABLE,
-        })
-        .getCount();
+        });
+      if (excludeBookingId) {
+        qb.andWhere('(a.booking_id IS NULL OR a.booking_id != :bid)', { bid: excludeBookingId });
+      }
+      const conflicts = await qb.getCount();
 
       if (conflicts === 0) return room;
     }
@@ -551,9 +737,11 @@ export class ChannelsService {
 
   async getRevenueByChannel(
     propertyId: string,
-    from: string,
-    to: string,
+    from?: string,
+    to?: string,
   ): Promise<any[]> {
+    if (!to) to = new Date().toISOString().slice(0, 10);
+    if (!from) from = `${to.slice(0, 4)}-01-01`;
     return this.bookingsRepo
       .createQueryBuilder('b')
       .select('b.source', 'source')
@@ -566,6 +754,8 @@ export class ChannelsService {
       .andWhere('b.status NOT IN (:...excluded)', {
         excluded: [BookingStatus.CANCELLED],
       })
+      // iCal blocks are stored at zero and must not count as bookings/revenue.
+      .andWhere('b.total_price > 0')
       .groupBy('b.source')
       .orderBy('revenue', 'DESC')
       .getRawMany();
@@ -573,7 +763,13 @@ export class ChannelsService {
 
   // --- Rate parity -----------------------------------------------------------
 
-  async getRateParity(propertyId: string) {
+  /**
+   * B32: parity is measured against the priced direct rate for `date`
+   * (default today, one-night stay) from the pricing engine — seasonal/DOW/
+   * occupancy rules and calendar price overrides included — not base_price.
+   */
+  async getRateParity(propertyId: string, date?: string) {
+    const night = date || new Date().toISOString().slice(0, 10);
     const channels = await this.channelsRepo.find({
       where: { property_id: propertyId },
       relations: ['mappings', 'mappings.room_type'],
@@ -584,7 +780,7 @@ export class ChannelsService {
     });
 
     const parity: Array<{
-      roomType: { id: string; name: string; basePrice: number };
+      roomType: { id: string; name: string; basePrice: number; pricedRate: number; date: string };
       channels: Array<{
         channelId: string;
         channelName: string;
@@ -599,6 +795,15 @@ export class ChannelsService {
 
     for (const rt of roomTypes) {
       const basePrice = Number(rt.base_price);
+      let pricedRate = basePrice;
+      if (this.pricingService) {
+        try {
+          const quote = await this.pricingService.calculatePrice(propertyId, rt.id, basePrice, night, 0, 1, 0);
+          pricedRate = quote.price;
+        } catch {
+          /* fall back to base price */
+        }
+      }
       const channelRates: typeof parity[number]['channels'] = [];
 
       for (const channel of channels) {
@@ -611,9 +816,9 @@ export class ChannelsService {
           ? Number(mapping.rate_override)
           : null;
         const markupPercent = Number(channel.rate_markup_percent || 0);
-        const effectiveRate = rateOverride ?? Math.round(basePrice * (1 + markupPercent / 100) * 100) / 100;
-        const deviationPercent = basePrice > 0
-          ? Math.round(((effectiveRate - basePrice) / basePrice) * 10000) / 100
+        const effectiveRate = rateOverride ?? Math.round(pricedRate * (1 + markupPercent / 100) * 100) / 100;
+        const deviationPercent = pricedRate > 0
+          ? Math.round(((effectiveRate - pricedRate) / pricedRate) * 10000) / 100
           : 0;
 
         let status: 'match' | 'higher' | 'lower' = 'match';
@@ -633,7 +838,7 @@ export class ChannelsService {
       }
 
       parity.push({
-        roomType: { id: rt.id, name: rt.name, basePrice },
+        roomType: { id: rt.id, name: rt.name, basePrice, pricedRate, date: night },
         channels: channelRates,
       });
     }

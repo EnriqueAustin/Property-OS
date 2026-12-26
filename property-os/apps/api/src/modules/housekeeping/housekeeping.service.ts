@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { OnEvent } from '@nestjs/event-emitter';
@@ -18,12 +18,38 @@ export class HousekeepingService {
     private dataSource: DataSource,
   ) {}
 
+  /**
+   * Room/booking ids come from the client, so they must belong to the
+   * property in the URL before they are stored or used to block availability
+   * (audit N2).
+   */
+  private async assertRefsInProperty(
+    propertyId: string,
+    refs: { room_id?: string | null; booking_id?: string | null },
+  ): Promise<void> {
+    if (refs.room_id) {
+      const rows = await this.dataSource.query(
+        'SELECT 1 FROM rooms WHERE id = $1 AND property_id = $2 LIMIT 1',
+        [refs.room_id, propertyId],
+      );
+      if (!rows?.length) throw new BadRequestException('Room does not belong to this property');
+    }
+    if (refs.booking_id) {
+      const booking = await this.bookingsRepo.findOne({
+        where: { id: refs.booking_id, property_id: propertyId },
+        select: ['id'],
+      });
+      if (!booking) throw new BadRequestException('Booking does not belong to this property');
+    }
+  }
+
   async create(propertyId: string, dto: CreateHousekeepingTaskDto): Promise<HousekeepingTask> {
+    await this.assertRefsInProperty(propertyId, dto);
     const task = this.tasksRepo.create({ ...dto, property_id: propertyId });
     const saved = await this.tasksRepo.save(task);
 
     if (dto.blocks_room && dto.room_id && dto.task_type === TaskType.MAINTENANCE) {
-      await this.blockRoomForMaintenance(dto.room_id, dto.due_date);
+      await this.blockRoomForMaintenance(propertyId, dto.room_id, dto.due_date);
     }
 
     return saved;
@@ -188,13 +214,16 @@ export class HousekeepingService {
     };
   }
 
-  private async blockRoomForMaintenance(roomId: string, date: string) {
+  private async blockRoomForMaintenance(propertyId: string, roomId: string, date: string) {
     try {
+      // Constrained to rooms of this property so a foreign room id can never
+      // be blocked even if a caller skips the ownership check (audit N2).
       await this.dataSource.query(
         `UPDATE room_availability
          SET status = 'maintenance', updated_at = NOW()
-         WHERE room_id = $1 AND date = $2 AND status = 'available'`,
-        [roomId, date],
+         WHERE room_id = $1 AND date = $2 AND status = 'available'
+           AND room_id IN (SELECT id FROM rooms WHERE property_id = $3)`,
+        [roomId, date, propertyId],
       );
     } catch (err) {
       this.logger.warn(`Failed to block room ${roomId} for maintenance: ${err}`);

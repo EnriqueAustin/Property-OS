@@ -41,6 +41,14 @@ export class RefundsController {
     return this.refunds.listRefunds(propertyId, query);
   }
 
+  @Get('capability')
+  @RequirePermission(Permission.PAYMENTS_VIEW)
+  capability(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+  ) {
+    return this.refunds.getRefundCapability(propertyId);
+  }
+
   @Get(':refundId')
   @RequirePermission(Permission.PAYMENTS_VIEW)
   getOne(

@@ -82,7 +82,7 @@ export default function ReviewsPage() {
     setError('');
     try {
       await api.patch(`/properties/${property.id}/reviews/${reviewId}/respond`, {
-        ownerResponse: responseText,
+        response: responseText,
       });
       setRespondingTo(null);
       setResponseText('');

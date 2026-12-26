@@ -5,6 +5,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Min,
 } from 'class-validator';
 
 export class CreateChannelMappingDto {
@@ -23,6 +24,7 @@ export class CreateChannelMappingDto {
 
   @IsOptional()
   @IsNumber()
+  @Min(0)
   rateOverride?: number;
 
   @IsOptional()
@@ -45,6 +47,7 @@ export class UpdateChannelMappingDto {
 
   @IsOptional()
   @IsNumber()
+  @Min(0)
   rateOverride?: number;
 
   @IsOptional()

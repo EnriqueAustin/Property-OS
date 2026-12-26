@@ -3,7 +3,8 @@ import {
   Controller,
   Delete,
   Get,
-  Header,
+  BadGatewayException,
+  Res,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -12,11 +13,13 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
+import type { Response } from 'express';
 import { ChannelsService } from './channels.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { Public } from '../../common/decorators/public.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
+import { PlanLimit } from '../billing/decorators/plan-limit.decorator';
 import { CreateChannelDto } from './dto/create-channel.dto';
 import { UpdateChannelDto } from './dto/update-channel.dto';
 import {
@@ -33,19 +36,22 @@ export class ChannelsController {
   @Post('properties/:propertyId/channels')
   @UseGuards(PropertyGuard)
   @RequirePermission(Permission.CHANNELS_MANAGE)
+  @PlanLimit('channels')
   create(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Body() dto: CreateChannelDto,
   ) {
-    dto.propertyId = propertyId;
-    return this.channels.createChannel(dto);
+    // propertyId comes from the route, never the body (UAT T05-F1).
+    return this.channels.createChannel({ ...dto, propertyId }).then((c) => this.channels.toPublic(c));
   }
 
   @Get('properties/:propertyId/channels')
   @UseGuards(PropertyGuard)
   @RequirePermission(Permission.CHANNELS_VIEW)
   list(@Param('propertyId', new ParseUUIDPipe()) propertyId: string) {
-    return this.channels.listChannels(propertyId);
+    return this.channels
+      .listChannels(propertyId)
+      .then((list) => list.map((c) => this.channels.toPublic(c)));
   }
 
   @Get('properties/:propertyId/channels/:channelId')
@@ -55,7 +61,18 @@ export class ChannelsController {
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Param('channelId', new ParseUUIDPipe()) channelId: string,
   ) {
-    return this.channels.getChannel(channelId, propertyId);
+    return this.channels.getChannel(channelId, propertyId).then((c) => this.channels.toPublic(c));
+  }
+
+  /** Full iCal export token, for building the OTA export URLs (N9). */
+  @Get('properties/:propertyId/channels/:channelId/ical-export-token')
+  @UseGuards(PropertyGuard)
+  @RequirePermission(Permission.CHANNELS_MANAGE)
+  icalExportToken(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+    @Param('channelId', new ParseUUIDPipe()) channelId: string,
+  ) {
+    return this.channels.getIcalExportToken(channelId, propertyId);
   }
 
   @Patch('properties/:propertyId/channels/:channelId')
@@ -66,7 +83,9 @@ export class ChannelsController {
     @Param('channelId', new ParseUUIDPipe()) channelId: string,
     @Body() dto: UpdateChannelDto,
   ) {
-    return this.channels.updateChannel(channelId, propertyId, dto);
+    return this.channels
+      .updateChannel(channelId, propertyId, dto)
+      .then((c) => this.channels.toPublic(c));
   }
 
   @Delete('properties/:propertyId/channels/:channelId')
@@ -120,11 +139,17 @@ export class ChannelsController {
   @Post('properties/:propertyId/channels/:channelId/sync')
   @UseGuards(PropertyGuard)
   @RequirePermission(Permission.CHANNELS_MANAGE)
-  triggerSync(
+  async triggerSync(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Param('channelId', new ParseUUIDPipe()) channelId: string,
   ) {
-    return this.channels.syncICalImport(channelId, propertyId);
+    const log = await this.channels.syncICalImport(channelId, propertyId);
+    if (log.status === 'failed') {
+      throw new BadGatewayException(
+        `Sync failed: ${log.error_message ?? 'unknown error'}`,
+      );
+    }
+    return log;
   }
 
   @Get('properties/:propertyId/channels/:channelId/test')
@@ -159,10 +184,16 @@ export class ChannelsController {
   @RequirePermission(Permission.REPORTS_VIEW)
   revenueByChannel(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
-    @Query('from') from: string,
-    @Query('to') to: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
   ) {
-    return this.channels.getRevenueByChannel(propertyId, from, to);
+    return this.channels.getRevenueByChannel(
+      propertyId,
+      from ?? startDate,
+      to ?? endDate,
+    );
   }
 
   // --- Rate parity -----------------------------------------------------------
@@ -181,12 +212,21 @@ export class ChannelsController {
   @Public()
   @Throttle({ default: { ttl: 60000, limit: 30 } })
   @Get('public/ical/:token/:roomTypeId')
-  @Header('Content-Type', 'text/calendar; charset=utf-8')
-  @Header('Content-Disposition', 'inline; filename="calendar.ics"')
-  icalExport(
+  async icalExport(
     @Param('token') token: string,
     @Param('roomTypeId', new ParseUUIDPipe()) roomTypeId: string,
+    @Res() res: Response,
   ) {
-    return this.channels.getICalExportByToken(token, roomTypeId);
+    const body = await this.channels.getICalExportByToken(token, roomTypeId);
+    // @Res() bypasses the global ResponseInterceptor envelope: OTAs need the raw
+    // text/calendar body.
+    res
+      .status(200)
+      .set({
+        'Content-Type': 'text/calendar; charset=utf-8',
+        'Content-Disposition': 'inline; filename="calendar.ics"',
+        'Cache-Control': 'no-store',
+      })
+      .send(body);
   }
 }

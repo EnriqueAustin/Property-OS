@@ -8,6 +8,9 @@ interface User {
   email: string;
   firstName: string;
   lastName: string;
+  emailVerified?: boolean;
+  platformRole?: string | null;
+  twoFactorEnabled?: boolean;
 }
 
 interface Property {
@@ -16,16 +19,35 @@ interface Property {
   slug: string;
 }
 
+export interface LoginResult {
+  twoFactorRequired: boolean;
+  challengeToken?: string;
+}
+
 interface AuthContextType {
   user: User | null;
   property: Property | null;
   properties: Property[];
   loading: boolean;
-  login: (email: string, password: string) => Promise<void>;
-  register: (data: { email: string; password: string; firstName: string; lastName: string }) => Promise<void>;
+  login: (email: string, password: string) => Promise<LoginResult>;
+  verifyTwoFactor: (challengeToken: string, code: string) => Promise<void>;
+  register: (data: {
+    email: string;
+    password: string;
+    firstName: string;
+    lastName: string;
+    acceptTerms?: boolean;
+    plan?: string;
+  }) => Promise<void>;
   logout: () => void;
   selectProperty: (p: Property) => void;
   refreshProperties: () => Promise<Property[]>;
+  refreshUser: () => Promise<void>;
+  /** Role and effective permissions for the active property. */
+  role: string | null;
+  permissions: string[];
+  permissionsLoading: boolean;
+  can: (permission: string) => boolean;
 }
 
 const AuthContext = createContext<AuthContextType | null>(null);
@@ -35,6 +57,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [properties, setProperties] = useState<Property[]>([]);
   const [property, setProperty] = useState<Property | null>(null);
   const [loading, setLoading] = useState(true);
+  const [role, setRole] = useState<string | null>(null);
+  const [permissions, setPermissions] = useState<string[]>([]);
+  const [permissionsLoading, setPermissionsLoading] = useState(false);
 
   const loadProperties = useCallback(async (): Promise<Property[]> => {
     try {
@@ -52,10 +77,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const loadUser = useCallback(async () => {
+  const loadUser = useCallback(async (): Promise<User> => {
     try {
-      const u = await api.get<{ id: string; email: string; first_name: string; last_name: string }>('/auth/me');
-      return { id: u.id, email: u.email, firstName: u.first_name, lastName: u.last_name };
+      const u = await api.get<{
+        id: string;
+        email: string;
+        first_name: string;
+        last_name: string;
+        email_verified?: boolean;
+        platform_role?: string | null;
+        two_factor_enabled?: boolean;
+      }>('/auth/me');
+      return {
+        id: u.id,
+        email: u.email,
+        firstName: u.first_name,
+        lastName: u.last_name,
+        emailVerified: u.email_verified,
+        platformRole: u.platform_role ?? null,
+        twoFactorEnabled: u.two_factor_enabled,
+      };
     } catch (error) {
       if (!(error instanceof Error) || !error.message.includes('Cannot GET /api/auth/me')) {
         throw error;
@@ -66,9 +107,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const refreshUser = useCallback(async () => {
+    const u = await loadUser();
+    setUser(u);
+  }, [loadUser]);
+
   useEffect(() => {
-    const token = api.getToken();
-    if (!token) {
+    // The access token is an httpOnly cookie, so we can't read it. We only call
+    // /auth/me when a prior session flag exists, to avoid pinging it for
+    // anonymous visitors on public/marketing pages.
+    const hasSession = api.getToken();
+    if (!hasSession) {
       setLoading(false);
       return;
     }
@@ -83,41 +132,88 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .finally(() => setLoading(false));
   }, [loadProperties, loadUser]);
 
-  const login = async (email: string, password: string) => {
-    const res = await api.post<{ access_token?: string; tokens?: { accessToken: string; refreshToken: string } }>('/auth/login', { email, password });
-    const accessToken = res.tokens?.accessToken ?? res.access_token;
-    if (!accessToken) throw new Error('No token received');
-    api.setToken(accessToken);
-    if (res.tokens?.refreshToken) {
-      localStorage.setItem('pos_refresh_token', res.tokens.refreshToken);
+  // Load effective permissions whenever the active property changes.
+  const propertyId = property?.id;
+  useEffect(() => {
+    if (!propertyId) {
+      setRole(null);
+      setPermissions([]);
+      setPermissionsLoading(false);
+      return;
     }
+    let cancelled = false;
+    setPermissionsLoading(true);
+    api
+      .get<{ role: string; permissions: string[] }>(`/properties/${propertyId}/my-permissions`)
+      .then((res) => {
+        if (cancelled) return;
+        setRole(res.role);
+        setPermissions(res.permissions || []);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setRole(null);
+        setPermissions([]);
+      })
+      .finally(() => {
+        if (!cancelled) setPermissionsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [propertyId]);
+
+  const can = useCallback(
+    (permission: string) => role === 'owner' || permissions.includes(permission),
+    [role, permissions],
+  );
+
+  const finishAuthentication = useCallback(async () => {
+    // Cookies are already set by the API; mark the client session flag.
+    api.setToken('cookie');
     const u = await loadUser();
     setUser(u);
     await loadProperties();
+  }, [loadProperties, loadUser]);
+
+  const login = async (email: string, password: string): Promise<LoginResult> => {
+    const res = await api.post<{ twoFactorRequired?: boolean; challengeToken?: string }>(
+      '/auth/login',
+      { email, password },
+    );
+    if (res?.twoFactorRequired) {
+      return { twoFactorRequired: true, challengeToken: res.challengeToken };
+    }
+    await finishAuthentication();
+    return { twoFactorRequired: false };
   };
 
-  const register = async (data: { email: string; password: string; firstName: string; lastName: string }) => {
-    const res = await api.post<{ tokens?: { accessToken: string; refreshToken: string } }>('/auth/register', {
+  const verifyTwoFactor = async (challengeToken: string, code: string) => {
+    await api.post('/auth/2fa/verify', { challengeToken, code });
+    await finishAuthentication();
+  };
+
+  const register = async (data: {
+    email: string;
+    password: string;
+    firstName: string;
+    lastName: string;
+    acceptTerms?: boolean;
+    plan?: string;
+  }) => {
+    await api.post('/auth/register', {
       email: data.email,
       password: data.password,
       first_name: data.firstName,
       last_name: data.lastName,
+      acceptTerms: data.acceptTerms ?? true,
+      plan: data.plan,
     });
-    if (res.tokens?.accessToken) {
-      api.setToken(res.tokens.accessToken);
-      if (res.tokens.refreshToken) {
-        localStorage.setItem('pos_refresh_token', res.tokens.refreshToken);
-      }
-      const u = await loadUser();
-      setUser(u);
-      await loadProperties();
-    } else {
-      await login(data.email, data.password);
-    }
+    await finishAuthentication();
   };
 
   const logout = () => {
-    // Revoke the session server-side; clears local tokens regardless of outcome.
+    // Revoke the session server-side; clears the local session flag regardless.
     void api.logout();
     setUser(null);
     setProperties([]);
@@ -137,10 +233,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         properties,
         loading,
         login,
+        verifyTwoFactor,
         register,
         logout,
         selectProperty,
         refreshProperties: loadProperties,
+        refreshUser,
+        role,
+        permissions,
+        permissionsLoading,
+        can,
       }}
     >
       {children}

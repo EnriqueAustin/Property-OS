@@ -354,3 +354,27 @@ describe('AlertsService', () => {
     });
   });
 });
+
+describe('AlertsService.raiseAlert de-dup (B23)', () => {
+  it('scopes the 24h de-dup to the entity key and stores it', async () => {
+    const qb: any = {
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      getCount: jest.fn().mockResolvedValue(0),
+    };
+    const alertsRepo: any = {
+      createQueryBuilder: jest.fn(() => qb),
+      create: jest.fn((d) => d),
+      save: jest.fn((d) => Promise.resolve({ id: 'a-1', ...d })),
+    };
+    const events = { emit: jest.fn() };
+    const svc = new AlertsService(alertsRepo, {} as any, {} as any, {} as any, events as any);
+    const data = { title: 't', message: 'm', severity: 'warning' as any, metadata: {}, suggestedAction: 's' };
+
+    await svc.raiseAlert('prop-1', 'invoice_failed' as any, data, 'book-2');
+
+    expect(qb.andWhere).toHaveBeenCalledWith("a.metadata->>'dedupe_key' = :dedupeKey", { dedupeKey: 'book-2' });
+    expect(alertsRepo.create.mock.calls[0][0].metadata.dedupe_key).toBe('book-2');
+    expect(events.emit).toHaveBeenCalledWith('alert.created', expect.objectContaining({ propertyId: 'prop-1', title: 't' }));
+  });
+});

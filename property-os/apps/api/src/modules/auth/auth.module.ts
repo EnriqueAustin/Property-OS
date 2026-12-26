@@ -10,6 +10,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { GoogleStrategy } from './strategies/google.strategy';
 import { EmailProvider } from '../notifications/providers/email.provider';
+import { CsrfGuard } from './guards/csrf.guard';
 
 @Module({
   imports: [
@@ -36,8 +37,8 @@ import { EmailProvider } from '../notifications/providers/email.provider';
       inject: [ConfigService],
     }),
   ],
-  providers: [AuthService, JwtStrategy, GoogleStrategy, EmailProvider],
+  providers: [AuthService, JwtStrategy, GoogleStrategy, EmailProvider, CsrfGuard],
   controllers: [AuthController],
-  exports: [AuthService],
+  exports: [AuthService, CsrfGuard],
 })
 export class AuthModule {}

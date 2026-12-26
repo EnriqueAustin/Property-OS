@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsDateString,
   IsIn,
   IsInt,
@@ -29,6 +30,11 @@ export class UpdateBookingDto {
   @IsOptional()
   @IsString()
   internalNotes?: string;
+
+  /** Staff only: allow moving the check-in date into the past. */
+  @IsOptional()
+  @IsBoolean()
+  allowBackdate?: boolean;
 }
 
 const VALID_STATUSES = [
@@ -54,6 +60,15 @@ export class UpdateStatusDto {
   @IsOptional()
   @IsString()
   checkInNotes?: string;
+
+  /** Checkout with an outstanding balance requires force (or allowBalance). */
+  @IsOptional()
+  @IsBoolean()
+  force?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  allowBalance?: boolean;
 }
 
 export class CancelBookingDto {

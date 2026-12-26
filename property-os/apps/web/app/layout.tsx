@@ -2,10 +2,32 @@ import type { Metadata } from 'next';
 import './globals.css';
 import { AuthProvider } from './lib/auth-context';
 import { ThemeProvider } from './lib/theme-context';
+import CookieNotice from './components/marketing/cookie-notice';
+import PwaRegister from './components/pwa-register';
 
 export const metadata: Metadata = {
-  title: 'Property OS',
-  description: 'The operating system for hospitality',
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || 'https://propertyos.co.za'),
+  title: {
+    default: 'Property OS — Booking engine & PMS for SA guesthouses',
+    template: '%s · Property OS',
+  },
+  description:
+    'Property OS is a South African booking engine and property management system for guesthouses, B&Bs and lodges — commission-free direct bookings in ZAR with PayFast, EFT and SnapScan, channel iCal sync, and POPIA compliance.',
+  applicationName: 'Property OS',
+  openGraph: {
+    type: 'website',
+    siteName: 'Property OS',
+    locale: 'en_ZA',
+    title: 'Property OS — Booking engine & PMS for SA guesthouses',
+    description:
+      'Commission-free direct bookings in ZAR with PayFast, EFT and SnapScan, channel iCal sync and POPIA compliance — built for South African hospitality.',
+  },
+  twitter: {
+    card: 'summary_large_image',
+    title: 'Property OS — Booking engine & PMS for SA guesthouses',
+    description:
+      'Commission-free direct bookings in ZAR, channel iCal sync and POPIA compliance for South African guesthouses, B&Bs and lodges.',
+  },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -30,6 +52,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body className="font-sans bg-bg text-slate-900 antialiased">
         <ThemeProvider>
           <AuthProvider>{children}</AuthProvider>
+          <CookieNotice />
+          <PwaRegister />
         </ThemeProvider>
       </body>
     </html>

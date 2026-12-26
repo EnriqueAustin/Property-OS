@@ -91,6 +91,7 @@ export class ICalService {
         (b) =>
           `BEGIN:VEVENT\r\n` +
           `UID:${b.uid}\r\n` +
+          `DTSTAMP:${now}\r\n` +
           `DTSTART;VALUE=DATE:${b.checkIn.replace(/-/g, '')}\r\n` +
           `DTEND;VALUE=DATE:${b.checkOut.replace(/-/g, '')}\r\n` +
           `SUMMARY:${this.escapeICalText(b.summary)}\r\n` +

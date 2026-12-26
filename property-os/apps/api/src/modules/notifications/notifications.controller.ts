@@ -17,6 +17,7 @@ import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
 import { UpdateNotificationSettingsDto } from './dto/notification-settings.dto';
+import { UpsertEmailTemplateDto } from './dto/email-template.dto';
 
 @Controller()
 export class NotificationsController {
@@ -96,7 +97,7 @@ export class NotificationsController {
   upsertTemplate(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Param('templateType') templateType: string,
-    @Body() body: { subject: string; bodyHtml: string },
+    @Body() body: UpsertEmailTemplateDto,
   ) {
     return this.emailTemplates.upsert(propertyId, templateType, body.subject, body.bodyHtml);
   }

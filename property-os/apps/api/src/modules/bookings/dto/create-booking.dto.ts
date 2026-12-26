@@ -1,9 +1,11 @@
 import {
   IsArray,
   IsDateString,
+  IsBoolean,
   IsEmail,
   IsIn,
   IsInt,
+  IsNumber,
   IsOptional,
   IsString,
   IsUUID,
@@ -45,6 +47,15 @@ const SOURCES = [
   'phone',
   'manual',
 ] as const;
+
+export class BookingPackageSelectionDto {
+  @IsUUID()
+  packageId: string;
+
+  @IsInt()
+  @Min(1)
+  quantity: number;
+}
 
 export class CreateBookingDto {
   @IsUUID()
@@ -89,4 +100,25 @@ export class CreateBookingDto {
   @IsOptional()
   @IsString()
   idempotencyKey?: string;
+
+  /** Staff only: allow a check-in date in the past. */
+  @IsOptional()
+  @IsBoolean()
+  allowBackdate?: boolean;
+
+  /** Staff only (needs payments:manage): override the whole booking total. */
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  totalOverride?: number;
+
+  @IsOptional()
+  @IsUUID()
+  ratePlanId?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => BookingPackageSelectionDto)
+  packages?: BookingPackageSelectionDto[];
 }

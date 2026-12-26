@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { runExclusive } from '../../common/locks/lock.service';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In, LessThan } from 'typeorm';
 import { AccountingConnection, AccountingConnectionStatus } from './entities/accounting-connection.entity';
@@ -20,6 +21,13 @@ export class AccountingSyncService {
 
   @Cron(CronExpression.EVERY_10_MINUTES)
   async retryFailedSyncs() {
+    // Distributed lock so only one instance runs this tick (audit P1).
+    await runExclusive('cron:accounting-retry-syncs', 9 * 60 * 1000, () =>
+      this.retryFailedSyncsImpl(),
+    );
+  }
+
+  private async retryFailedSyncsImpl() {
     const activeConnections = await this.connectionsRepo.find({
       where: { status: AccountingConnectionStatus.ACTIVE },
     });

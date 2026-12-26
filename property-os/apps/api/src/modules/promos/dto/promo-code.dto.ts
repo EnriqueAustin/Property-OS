@@ -5,12 +5,34 @@ import {
   IsInt,
   IsNumber,
   IsOptional,
+  IsPositive,
   IsString,
   MaxLength,
   Min,
   Matches,
+  Validate,
+  ValidationArguments,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
 } from 'class-validator';
 import { DiscountType } from '../entities/promo-code.entity';
+
+/** Percentage discounts must be in (0, 100]; fixed discounts must be > 0. */
+@ValidatorConstraint({ name: 'discountValueInRange', async: false })
+export class DiscountValueInRange implements ValidatorConstraintInterface {
+  validate(value: unknown, args: ValidationArguments): boolean {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return false;
+    const type = (args.object as { discountType?: DiscountType }).discountType;
+    if (type === DiscountType.PERCENTAGE) return value <= 100;
+    return true;
+  }
+  defaultMessage(args: ValidationArguments): string {
+    const type = (args.object as { discountType?: DiscountType }).discountType;
+    return type === DiscountType.PERCENTAGE
+      ? 'discountValue must be greater than 0 and at most 100 for percentage promos'
+      : 'discountValue must be greater than 0';
+  }
+}
 
 export class CreatePromoCodeDto {
   @IsString()
@@ -27,7 +49,8 @@ export class CreatePromoCodeDto {
   discountType: DiscountType;
 
   @IsNumber()
-  @Min(0)
+  @IsPositive()
+  @Validate(DiscountValueInRange)
   discountValue: number;
 
   @IsOptional()
@@ -66,7 +89,8 @@ export class UpdatePromoCodeDto {
 
   @IsOptional()
   @IsNumber()
-  @Min(0)
+  @IsPositive()
+  @Validate(DiscountValueInRange)
   discountValue?: number;
 
   @IsOptional()
@@ -110,4 +134,14 @@ export class ValidatePromoCodeDto {
   @IsNumber()
   @Min(0)
   totalAmount?: number;
+}
+
+/**
+ * Body for the public POST /public/promo-codes/validate route. Must be a real
+ * class (not an intersection type) so the global ValidationPipe runs (C14).
+ */
+export class PublicValidatePromoCodeDto extends ValidatePromoCodeDto {
+  @IsString()
+  @MaxLength(255)
+  propertySlug: string;
 }

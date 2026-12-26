@@ -157,7 +157,8 @@ export default function RoomsPage() {
       Array.from(files).forEach((f) => formData.append('files', f));
       const res = await fetch(`${API_BASE}/properties/${property.id}/room-types/${editingTypeId}/photos`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${localStorage.getItem('pos_token')}` },
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'propertyos' },
         body: formData,
       });
       if (!res.ok) throw new Error('Upload failed');
@@ -211,7 +212,8 @@ export default function RoomsPage() {
       Array.from(files).forEach((f) => formData.append('files', f));
       const res = await fetch(`${API_BASE}/properties/${property.id}/rooms/${editingRoomId}/photos`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${localStorage.getItem('pos_token')}` },
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'propertyos' },
         body: formData,
       });
       if (!res.ok) throw new Error('Upload failed');

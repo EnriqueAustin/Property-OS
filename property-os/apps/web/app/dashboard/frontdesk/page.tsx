@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { DoorOpen, LogIn, LogOut as LogOutIcon, Users, Clock, Phone, Car, ClipboardCheck, Plus, Trash2, X } from 'lucide-react';
+import { DoorOpen, LogIn, LogOut as LogOutIcon, Users, Clock, Phone, Car, ClipboardCheck, Plus, Trash2, X, AlertTriangle, ArrowRightLeft, Ban } from 'lucide-react';
 import { useAuth } from '../../lib/auth-context';
 import { api } from '../../lib/api';
 import { formatTime, formatCurrency } from '../../lib/format';
@@ -12,6 +12,7 @@ interface BoardBooking {
   guestName: string;
   guestPhone: string | null;
   room: string;
+  roomId?: string;
   roomType: string;
   checkIn: string;
   checkOut: string;
@@ -24,14 +25,17 @@ interface BoardBooking {
   onlineCheckInCompleted: boolean;
   specialRequests: string | null;
   balance: number;
+  isOverdue?: boolean;
+  overdueDays?: number;
 }
 
 interface Board {
   date: string;
   arrivals: BoardBooking[];
   departures: BoardBooking[];
+  overdueDepartures?: BoardBooking[];
   inHouse: BoardBooking[];
-  summary: { arrivalsCount: number; departuresCount: number; inHouseCount: number };
+  summary: { arrivalsCount: number; departuresCount: number; inHouseCount: number; overdueCount?: number };
 }
 
 interface FolioItem {
@@ -45,6 +49,15 @@ interface FolioItem {
   posted_by: string | null;
   notes: string | null;
   created_at: string;
+  voided_at?: string | null;
+  void_reason?: string | null;
+}
+
+interface RoomOption {
+  id: string;
+  name: string;
+  is_active?: boolean;
+  room_type?: { name: string; base_price: number };
 }
 
 const FOLIO_CATEGORIES = [
@@ -55,11 +68,14 @@ const FOLIO_CATEGORIES = [
   { value: 'damage', label: 'Damage' },
   { value: 'late_checkout', label: 'Late Checkout' },
   { value: 'payment', label: 'Payment' },
+  { value: 'deposit', label: 'Deposit' },
+  { value: 'discount', label: 'Discount' },
   { value: 'other', label: 'Other' },
 ];
 
 export default function FrontdeskPage() {
-  const { property } = useAuth();
+  const { property, role } = useAuth();
+  const canVoid = role === 'owner' || role === 'manager';
   const [board, setBoard] = useState<Board | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -76,6 +92,13 @@ export default function FrontdeskPage() {
   const [actionError, setActionError] = useState('');
   const [actionSuccess, setActionSuccess] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [voidTarget, setVoidTarget] = useState<FolioItem | null>(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [allowOverpayment, setAllowOverpayment] = useState(false);
+  const [showMove, setShowMove] = useState(false);
+  const [moveRooms, setMoveRooms] = useState<RoomOption[]>([]);
+  const [moveForm, setMoveForm] = useState({ roomId: '', reprice: false });
+  const [moving, setMoving] = useState(false);
 
   const showSuccess = (msg: string) => { setActionSuccess(msg); setTimeout(() => setActionSuccess(''), 3000); };
   const showError = (msg: string) => { setActionError(msg); setTimeout(() => setActionError(''), 5000); };
@@ -124,7 +147,9 @@ export default function FrontdeskPage() {
         amount: chargeForm.amount,
         quantity: chargeForm.quantity,
         notes: chargeForm.notes || undefined,
+        ...(['payment', 'deposit'].includes(chargeForm.category) && allowOverpayment ? { allowOverpayment: true } : {}),
       });
+      setAllowOverpayment(false);
       setShowAddCharge(false);
       setChargeForm({ category: 'minibar', description: '', amount: 0, quantity: 1, notes: '' });
       loadFolio(selectedBooking.id);
@@ -144,6 +169,54 @@ export default function FrontdeskPage() {
       showError(err.message || 'Failed to delete item');
     }
     setConfirmDelete(null);
+  };
+
+  const isPaymentLine = (item: FolioItem) => ['payment', 'deposit', 'refund'].includes(item.category);
+
+  const voidItem = async () => {
+    if (!property || !selectedBooking || !voidTarget) return;
+    try {
+      await api.post(`/properties/${property.id}/frontdesk/folio/${voidTarget.id}/void`, { reason: voidReason.trim() });
+      loadFolio(selectedBooking.id);
+      loadBoard();
+      showSuccess('Payment line voided');
+    } catch (err: any) {
+      showError(err.message || 'Failed to void item');
+    }
+    setVoidTarget(null);
+    setVoidReason('');
+  };
+
+  const openMove = async () => {
+    if (!property || !selectedBooking) return;
+    setMoveForm({ roomId: '', reprice: false });
+    try {
+      const r = await api.get<RoomOption[] | { data: RoomOption[] }>(`/properties/${property.id}/rooms`);
+      const list = Array.isArray(r) ? r : (r as any)?.data || [];
+      setMoveRooms(list.filter((x: RoomOption) => x.is_active !== false && x.id !== selectedBooking.roomId));
+    } catch (err: any) {
+      setMoveRooms([]);
+      showError(err.message || 'Failed to load rooms');
+    }
+    setShowMove(true);
+  };
+
+  const submitMove = async () => {
+    if (!property || !selectedBooking || !moveForm.roomId) return;
+    setMoving(true);
+    try {
+      await api.post(`/properties/${property.id}/frontdesk/bookings/${selectedBooking.id}/move`, {
+        roomId: moveForm.roomId,
+        reprice: moveForm.reprice,
+      });
+      setShowMove(false);
+      setSelectedBooking(null);
+      loadBoard();
+      showSuccess('Booking moved to the new room');
+    } catch (err: any) {
+      showError(err.message || 'Failed to move booking');
+    }
+    setMoving(false);
   };
 
   const postRoomCharges = async () => {
@@ -177,6 +250,7 @@ export default function FrontdeskPage() {
       {b.specialRequests && <p className="text-xs text-amber-600 mt-1 truncate">{b.specialRequests}</p>}
       <div className="flex items-center justify-between mt-2">
         <span className="text-xs font-medium">{formatCurrency(b.totalPrice, b.currency)}</span>
+        {b.isOverdue && <span className="text-xs text-red-600 font-semibold">Overdue {b.overdueDays}d</span>}
         {b.balance > 0 && <span className="text-xs text-red-600 font-medium">Balance: {formatCurrency(b.balance, b.currency)}</span>}
       </div>
     </div>
@@ -231,6 +305,22 @@ export default function FrontdeskPage() {
           </div>
         )}
       </div>
+
+      {/* Overdue departures */}
+      {(board.overdueDepartures?.length ?? 0) > 0 && (
+        <div>
+          <h2 className="text-sm font-semibold text-red-700 mb-3 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4" /> Overdue Departures ({board.overdueDepartures!.length})
+          </h2>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {board.overdueDepartures!.map((b) => (
+              <div key={b.id} className="rounded-xl ring-2 ring-red-300">
+                <BookingCard b={b} type="departure" />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Departures */}
       <div>
@@ -303,6 +393,14 @@ export default function FrontdeskPage() {
                 >
                   Post Room Charges
                 </button>
+                {selectedBooking.status !== 'checked_out' && (
+                  <button
+                    onClick={openMove}
+                    className="flex items-center gap-1 py-2 px-3 border border-slate-300 rounded-xl text-xs font-medium hover:bg-slate-50 transition"
+                  >
+                    <ArrowRightLeft className="w-3.5 h-3.5" /> Move room
+                  </button>
+                )}
                 <button
                   onClick={() => setShowAddCharge(true)}
                   className="flex items-center gap-1 py-2 px-3 bg-blue-600 text-white rounded-xl text-xs font-medium hover:bg-blue-700 transition"
@@ -325,9 +423,10 @@ export default function FrontdeskPage() {
               ) : (
                 <div className="space-y-2">
                   {folioItems.map((item) => (
-                    <div key={item.id} className="flex items-center justify-between p-3 rounded-lg border border-slate-100 text-sm">
+                    <div key={item.id} className={`flex items-center justify-between p-3 rounded-lg border border-slate-100 text-sm ${item.voided_at ? 'opacity-50' : ''}`}>
                       <div>
-                        <div className="font-medium text-slate-900">{item.description}</div>
+                        <div className={`font-medium text-slate-900 ${item.voided_at ? 'line-through' : ''}`}>{item.description}</div>
+                        {item.voided_at && <div className="text-xs text-red-500">Voided: {item.void_reason}</div>}
                         <div className="text-xs text-slate-400">
                           {item.category} {item.quantity > 1 ? `x${item.quantity}` : ''}
                           {item.posted_by ? ` - ${item.posted_by}` : ''}
@@ -337,9 +436,17 @@ export default function FrontdeskPage() {
                         <span className={`font-medium ${item.is_credit ? 'text-green-600' : 'text-slate-900'}`}>
                           {item.is_credit ? '-' : ''}{formatCurrency(item.total)}
                         </span>
-                        <button onClick={(e) => { e.stopPropagation(); setConfirmDelete(item.id); }} className="p-1 text-slate-400 hover:text-red-500">
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {!item.voided_at && (isPaymentLine(item) ? (
+                          canVoid && (
+                            <button onClick={(e) => { e.stopPropagation(); setVoidTarget(item); setVoidReason(''); }} title="Void (owner/manager)" className="p-1 text-slate-400 hover:text-red-500">
+                              <Ban className="w-3.5 h-3.5" />
+                            </button>
+                          )
+                        ) : (
+                          <button onClick={(e) => { e.stopPropagation(); setConfirmDelete(item.id); }} className="p-1 text-slate-400 hover:text-red-500">
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        ))}
                       </div>
                     </div>
                   ))}
@@ -366,7 +473,7 @@ export default function FrontdeskPage() {
                   />
                   <div className="grid grid-cols-2 gap-2">
                     <input
-                      type="number" min={0} step={0.01} placeholder="Amount"
+                      type="number" min={0.01} step={0.01} placeholder="Amount"
                       value={chargeForm.amount || ''}
                       onChange={(e) => setChargeForm({ ...chargeForm, amount: parseFloat(e.target.value) || 0 })}
                       className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
@@ -378,6 +485,12 @@ export default function FrontdeskPage() {
                       className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
                     />
                   </div>
+                  {['payment', 'deposit'].includes(chargeForm.category) && (
+                    <label className="flex items-center gap-2 text-xs text-slate-600">
+                      <input type="checkbox" checked={allowOverpayment} onChange={(e) => setAllowOverpayment(e.target.checked)} />
+                      Allow amount above the outstanding balance
+                    </label>
+                  )}
                   <div className="flex gap-2">
                     <button
                       onClick={addCharge}
@@ -405,6 +518,57 @@ export default function FrontdeskPage() {
             <div className="flex gap-2 justify-end">
               <button onClick={() => setConfirmDelete(null)} className="px-4 py-2 border border-slate-300 rounded-xl text-sm font-medium hover:bg-slate-50">Cancel</button>
               <button onClick={() => deleteItem(confirmDelete)} className="px-4 py-2 bg-red-600 text-white rounded-xl text-sm font-medium hover:bg-red-700">Remove</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Void payment line */}
+      {voidTarget && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-5 mx-4 space-y-3">
+            <h3 className="font-semibold text-slate-900">Void {voidTarget.category}</h3>
+            <p className="text-sm text-slate-500">{voidTarget.description} - {formatCurrency(voidTarget.total)}. This is recorded in the audit log.</p>
+            <textarea
+              value={voidReason}
+              onChange={(e) => setVoidReason(e.target.value)}
+              rows={2}
+              placeholder="Reason (required)"
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm resize-none"
+            />
+            <div className="flex gap-2 justify-end">
+              <button onClick={() => setVoidTarget(null)} className="px-4 py-2 border border-slate-300 rounded-xl text-sm font-medium hover:bg-slate-50">Cancel</button>
+              <button onClick={voidItem} disabled={voidReason.trim().length < 3} className="px-4 py-2 bg-red-600 text-white rounded-xl text-sm font-medium hover:bg-red-700 disabled:opacity-50">Void</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Move room */}
+      {showMove && selectedBooking && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-5 mx-4 space-y-3">
+            <h3 className="font-semibold text-slate-900">Move room</h3>
+            <p className="text-sm text-slate-500">
+              {selectedBooking.guestName} is in {selectedBooking.room}. The remaining nights ({selectedBooking.checkIn} to {selectedBooking.checkOut}) move to the new room.
+            </p>
+            <select
+              value={moveForm.roomId}
+              onChange={(e) => setMoveForm({ ...moveForm, roomId: e.target.value })}
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+            >
+              <option value="">Select a room...</option>
+              {moveRooms.map((r) => (
+                <option key={r.id} value={r.id}>{r.name}{r.room_type ? ` (${r.room_type.name})` : ''}</option>
+              ))}
+            </select>
+            <label className="flex items-center gap-2 text-xs text-slate-600">
+              <input type="checkbox" checked={moveForm.reprice} onChange={(e) => setMoveForm({ ...moveForm, reprice: e.target.checked })} />
+              Re-price at the new room type&apos;s base rate (posts the difference to the folio)
+            </label>
+            <div className="flex gap-2 justify-end">
+              <button onClick={() => setShowMove(false)} className="px-4 py-2 border border-slate-300 rounded-xl text-sm font-medium hover:bg-slate-50">Cancel</button>
+              <button onClick={submitMove} disabled={!moveForm.roomId || moving} className="px-4 py-2 bg-blue-600 text-white rounded-xl text-sm font-medium hover:bg-blue-700 disabled:opacity-50">
+                {moving ? 'Moving...' : 'Move'}
+              </button>
             </div>
           </div>
         </div>

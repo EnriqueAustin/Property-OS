@@ -7,6 +7,7 @@ import { Guest } from '../bookings/entities/guest.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { PopiaService } from './popia.service';
 import { PopiaController } from './popia.controller';
+import { AuditModule } from '../audit/audit.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
@@ -19,6 +20,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
       Booking,
     ]),
     NotificationsModule,
+    AuditModule,
   ],
   controllers: [PopiaController],
   providers: [PopiaService],

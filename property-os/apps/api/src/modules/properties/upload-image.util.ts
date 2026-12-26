@@ -73,30 +73,53 @@ export function detectImageType(buf: Buffer): DetectedImage | null {
   return null;
 }
 
+/** A magic-byte-validated image ready to hand to StorageService. */
+export interface ValidatedImage {
+  buffer: Buffer;
+  ext: string;
+  mime: string;
+}
+
 /**
- * Validate in-memory uploaded files by magic bytes, write each one to disk
- * under a random UUID filename with an extension derived from the detected
- * type, and return the generated filenames. Rejects (and writes nothing) if
- * any file is not a supported image.
+ * Validate in-memory uploaded files by magic bytes and return the validated
+ * buffers (with the server-derived extension and mime). Throws — writing
+ * nothing — if any file is not a supported image. Storage of the returned
+ * buffers is delegated to StorageService so the driver (local / S3) is
+ * pluggable.
  */
-export function persistUploadedImages(
+export function validateUploadedImages(
   files: Express.Multer.File[],
-  uploadsDir: string,
-): string[] {
-  const detected = files.map((file) => {
+): ValidatedImage[] {
+  return files.map((file) => {
     const type = detectImageType(file.buffer);
     if (!type) {
       throw new BadRequestException(
         'Only valid jpg, png, webp, and gif images are allowed',
       );
     }
-    return { file, type };
+    return { buffer: file.buffer, ext: type.ext, mime: type.mime };
   });
+}
+
+/**
+ * Validate in-memory uploaded files by magic bytes, write each one to disk
+ * under a random UUID filename with an extension derived from the detected
+ * type, and return the generated filenames. Rejects (and writes nothing) if
+ * any file is not a supported image.
+ *
+ * @deprecated Prefer `validateUploadedImages` + `StorageService.saveMany`,
+ * which supports the pluggable local/S3 storage drivers.
+ */
+export function persistUploadedImages(
+  files: Express.Multer.File[],
+  uploadsDir: string,
+): string[] {
+  const validated = validateUploadedImages(files);
 
   const filenames: string[] = [];
-  for (const { file, type } of detected) {
-    const filename = `${randomUUID()}.${type.ext}`;
-    writeFileSync(join(uploadsDir, filename), file.buffer);
+  for (const image of validated) {
+    const filename = `${randomUUID()}.${image.ext}`;
+    writeFileSync(join(uploadsDir, filename), image.buffer);
     filenames.push(filename);
   }
   return filenames;

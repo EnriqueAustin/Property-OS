@@ -8,6 +8,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Review, ReviewStatus } from './entities/review.entity';
 import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
+import { stripHtml } from '../notifications/templates/html-escape.util';
 import {
   CreateReviewDto,
   OwnerResponseDto,
@@ -54,11 +55,13 @@ export class ReviewsService {
       location_rating: dto.locationRating,
       value_rating: dto.valueRating,
       service_rating: dto.serviceRating,
-      comment: dto.comment,
+      comment: dto.comment ? stripHtml(dto.comment) : dto.comment,
       status: ReviewStatus.PENDING,
     });
 
-    return this.reviewsRepo.save(review);
+    await this.reviewsRepo.save(review);
+    // Do not echo internal ids (guest/property/booking) to the public caller.
+    return { submitted: true, status: ReviewStatus.PENDING };
   }
 
   async createReview(propertyId: string, dto: CreateReviewDto) {
@@ -84,7 +87,7 @@ export class ReviewsService {
       location_rating: dto.locationRating,
       value_rating: dto.valueRating,
       service_rating: dto.serviceRating,
-      comment: dto.comment,
+      comment: dto.comment ? stripHtml(dto.comment) : dto.comment,
       status: ReviewStatus.PUBLISHED,
     });
 
@@ -95,8 +98,8 @@ export class ReviewsService {
     propertyId: string,
     query: { status?: string; page?: number; limit?: number },
   ) {
-    const page = query.page ?? 1;
-    const limit = Math.min(query.limit ?? 20, 100);
+    const page = Number(query.page) || 1;
+    const limit = Math.min(Number(query.limit) || 20, 100);
 
     const qb = this.reviewsRepo
       .createQueryBuilder('r')
@@ -112,7 +115,20 @@ export class ReviewsService {
       .skip((page - 1) * limit)
       .take(limit);
 
-    const [data, total] = await qb.getManyAndCount();
+    const [rows, total] = await qb.getManyAndCount();
+
+    // Only the fields the dashboard needs; never the guest's ID number, phone or notes.
+    const data = rows.map((r) => ({
+      ...r,
+      guest: r.guest
+        ? {
+            id: r.guest.id,
+            first_name: r.guest.first_name,
+            last_name: r.guest.last_name,
+            email: r.guest.email,
+          }
+        : r.guest,
+    }));
 
     return {
       data,
@@ -121,6 +137,11 @@ export class ReviewsService {
   }
 
   async getPublicReviews(propertySlug: string) {
+    const manager: any = (this.reviewsRepo as any).manager;
+    if (manager?.query) {
+      const found = await manager.query('SELECT 1 FROM properties WHERE slug = $1 LIMIT 1', [propertySlug]);
+      if (!found?.length) throw new NotFoundException('Property not found');
+    }
     const reviews = await this.reviewsRepo
       .createQueryBuilder('r')
       .leftJoin('r.property', 'p')
@@ -164,7 +185,7 @@ export class ReviewsService {
     });
     if (!review) throw new NotFoundException('Review not found');
 
-    review.owner_response = dto.response;
+    review.owner_response = stripHtml(dto.response);
     review.responded_at = new Date();
     return this.reviewsRepo.save(review);
   }
@@ -175,7 +196,7 @@ export class ReviewsService {
     });
     if (!review) throw new NotFoundException('Review not found');
 
-    review.status = dto.status as ReviewStatus;
+    review.status = dto.status;
     return this.reviewsRepo.save(review);
   }
 

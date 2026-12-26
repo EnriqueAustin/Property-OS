@@ -1,11 +1,13 @@
 import {
-  ArgumentsHost,
+  type ArgumentsHost,
   Catch,
   ExceptionFilter,
   HttpException,
   HttpStatus,
+  Logger,
 } from '@nestjs/common';
 import { Response } from 'express';
+import { SentryExceptionCaptured } from '@sentry/nestjs';
 
 const STATUS_CODE_MAP: Record<number, string> = {
   400: 'VALIDATION_ERROR',
@@ -31,10 +33,27 @@ const MESSAGE_CODE_MAP: Record<string, string> = {
   'PayFast is not configured': 'PAY_PAYFAST_NOT_CONFIGURED',
   'Payment not found': 'PAY_NOT_FOUND',
   'Booking has no outstanding balance': 'PAY_NO_BALANCE',
+  'Room is no longer available for those dates': 'BOOK_NO_AVAILABILITY',
 };
+
+const PG_EXCLUSION_VIOLATION = '23P01';
+const PG_UNIQUE_VIOLATION = '23505';
+const PG_SERIALIZATION_FAILURE = '40001';
+const PG_DEADLOCK_DETECTED = '40P01';
+
+/** TypeORM wraps driver errors in QueryFailedError, exposing pg's code on .code / .driverError.code. */
+function getPgCode(e: unknown): string | undefined {
+  if (typeof e !== 'object' || e === null) return undefined;
+  const err = e as any;
+  const code = err.driverError?.code ?? err.code;
+  return typeof code === 'string' ? code : undefined;
+}
 
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
+  private readonly logger = new Logger('HttpExceptionFilter');
+
+  @SentryExceptionCaptured()
   catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
@@ -56,6 +75,43 @@ export class HttpExceptionFilter implements ExceptionFilter {
           message = 'Validation failed';
         }
       }
+    } else {
+      const pgCode = getPgCode(exception);
+      // Postgres integrity violations are client-caused conflicts, not 500s.
+      // 23P01 exclusion_violation: the prevent_double_booking GiST constraint
+      // fired in a concurrent-booking race (UAT T03-F13).
+      // 23505 unique_violation: duplicate of an existing record.
+      if (pgCode === PG_EXCLUSION_VIOLATION) {
+        status = HttpStatus.CONFLICT;
+        message = 'Room is no longer available for those dates';
+      } else if (pgCode === PG_SERIALIZATION_FAILURE || pgCode === PG_DEADLOCK_DETECTED) {
+        // A concurrent transaction won the race (booking create runs at a
+        // strict isolation level), so this is a conflict the client may retry.
+        status = HttpStatus.CONFLICT;
+        message = 'Another change to this booking or room happened at the same time; please retry';
+      } else if (pgCode === PG_UNIQUE_VIOLATION) {
+        status = HttpStatus.CONFLICT;
+        message = 'A record with these details already exists';
+      } else if ((exception as any)?.type === 'entity.too.large') {
+        // body-parser rejects oversized bodies before Nest sees them; these
+        // are client errors, not 500s (UAT T08-F7).
+        status = HttpStatus.PAYLOAD_TOO_LARGE;
+        message = 'Request body too large';
+      } else if ((exception as any)?.type === 'entity.parse.failed') {
+        status = HttpStatus.BAD_REQUEST;
+        message = 'Malformed JSON body';
+      }
+    }
+
+    // Unexpected errors must leave a trace: the request log only records the
+    // status, so without this a production 500 has no root cause anywhere.
+    if (status >= 500) {
+      const err = exception as any;
+      this.logger.error(
+        `${err?.name ?? 'Error'}: ${err?.message ?? String(exception)}` +
+          (err?.code ? ` (code ${err.code})` : ''),
+        err?.stack,
+      );
     }
 
     const code =

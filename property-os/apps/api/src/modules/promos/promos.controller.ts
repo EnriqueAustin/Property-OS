@@ -15,7 +15,7 @@ import { PropertyGuard } from '../../common/guards/property.guard';
 import { Public } from '../../common/decorators/public.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
-import { CreatePromoCodeDto, UpdatePromoCodeDto, ValidatePromoCodeDto } from './dto/promo-code.dto';
+import { CreatePromoCodeDto, PublicValidatePromoCodeDto, UpdatePromoCodeDto } from './dto/promo-code.dto';
 
 @Controller()
 export class PromosController {
@@ -72,7 +72,7 @@ export class PromosController {
   @Public()
   @Throttle({ default: { ttl: 60000, limit: 20 } })
   @Post('public/promo-codes/validate')
-  validateCode(@Body() dto: ValidatePromoCodeDto & { propertySlug: string }) {
+  validateCode(@Body() dto: PublicValidatePromoCodeDto) {
     return this.promos.validateBySlug(dto.propertySlug, dto.code, dto.nights, dto.totalAmount);
   }
 }

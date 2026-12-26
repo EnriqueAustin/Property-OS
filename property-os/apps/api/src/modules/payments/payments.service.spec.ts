@@ -1,3 +1,4 @@
+import { DataSource } from 'typeorm';
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
@@ -80,6 +81,11 @@ const mockRepo = () => ({
 });
 
 const mockEventEmitter = { emit: jest.fn() };
+let ledgerFolio: any[] = [];
+let ledgerPayments: any[] = [];
+const mockDataSource = {
+  query: jest.fn(async (sql: string) => (sql.includes('FROM folio_items') ? ledgerFolio : ledgerPayments)),
+};
 const mockConfigService = { get: jest.fn((key: string) => {
   if (key === 'PAYFAST_SANDBOX') return 'true';
   return 'http://localhost:3000';
@@ -105,6 +111,7 @@ describe('PaymentsService', () => {
         { provide: getRepositoryToken(Property), useValue: mockRepo() },
         { provide: ConfigService, useValue: mockConfigService },
         { provide: EventEmitter2, useValue: mockEventEmitter },
+        { provide: DataSource, useValue: mockDataSource },
       ],
     }).compile();
 
@@ -344,13 +351,16 @@ describe('PaymentsService', () => {
   });
 
   describe('getBookingPaymentSummary', () => {
-    it('should calculate correct balance', async () => {
+    it('should calculate correct balance from the shared ledger', async () => {
       bookingsRepo.findOne.mockResolvedValue(mockBooking);
-      paymentsRepo.find.mockResolvedValue([
-        { amount: 1000, status: PaymentStatus.COMPLETED, payment_type: PaymentType.DEPOSIT },
-        { amount: 500, status: PaymentStatus.COMPLETED, payment_type: PaymentType.REFUND },
-        { amount: 200, status: PaymentStatus.PENDING, payment_type: PaymentType.FULL },
-      ]);
+      const rows = [
+        { booking_id: 'booking-1', amount: '1000', status: 'completed', payment_type: 'deposit' },
+        { booking_id: 'booking-1', amount: '500', status: 'completed', payment_type: 'refund' },
+        { booking_id: 'booking-1', amount: '200', status: 'pending', payment_type: 'full' },
+      ];
+      paymentsRepo.find.mockResolvedValue(rows);
+      ledgerFolio = [];
+      ledgerPayments = rows;
 
       const result = await service.getBookingPaymentSummary('booking-1', 'prop-1');
 
@@ -359,6 +369,166 @@ describe('PaymentsService', () => {
       expect(result.totalRefunded).toBe(500);
       expect(result.balance).toBe(1500);
       expect(result.fullyPaid).toBe(false);
+    });
+
+    it('includes folio charges and discounts and ignores folio payment mirrors', async () => {
+      bookingsRepo.findOne.mockResolvedValue(mockBooking);
+      paymentsRepo.find.mockResolvedValue([]);
+      ledgerFolio = [
+        { booking_id: 'booking-1', category: 'minibar', is_credit: false, total: '70.10' },
+        { booking_id: 'booking-1', category: 'laundry', is_credit: false, total: '120.20' },
+        { booking_id: 'booking-1', category: 'discount', is_credit: true, total: '50.00' },
+        { booking_id: 'booking-1', category: 'payment', is_credit: true, total: '999.00' },
+      ];
+      ledgerPayments = [];
+
+      const result = await service.getBookingPaymentSummary('booking-1', 'prop-1');
+
+      expect(result.totalOwed).toBe(2140.3);
+      expect(result.balance).toBe(2140.3);
+    });
+  });
+
+  describe('recordManualPayment', () => {
+    const dto = (over: any = {}) => ({
+      bookingId: 'booking-1',
+      amount: 500,
+      paymentType: PaymentType.BALANCE,
+      provider: PaymentProvider.CASH,
+      ...over,
+    });
+    beforeEach(() => {
+      bookingsRepo.findOne.mockResolvedValue(mockBooking);
+      ledgerFolio = [];
+      ledgerPayments = [];
+    });
+
+    it('records a payment within the balance', async () => {
+      const result = await service.recordManualPayment('prop-1', 'user-1', dto() as any);
+      expect(result.amount).toBe(500);
+      expect(result.status).toBe(PaymentStatus.COMPLETED);
+    });
+
+    it.each([0, -50, NaN])('rejects amount %p', async (amount) => {
+      await expect(service.recordManualPayment('prop-1', 'user-1', dto({ amount }) as any)).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('rejects a payment above the outstanding balance', async () => {
+      await expect(
+        service.recordManualPayment('prop-1', 'user-1', dto({ amount: 99999 }) as any),
+      ).rejects.toThrow(/exceeds the outstanding balance/);
+    });
+
+    it('allows an overpayment only with allowOverpayment', async () => {
+      const result = await service.recordManualPayment(
+        'prop-1',
+        'user-1',
+        dto({ amount: 2500, allowOverpayment: true }) as any,
+      );
+      expect(result.amount).toBe(2500);
+    });
+
+    it('counts prior payments and folio charges when bounding', async () => {
+      ledgerPayments = [{ booking_id: 'booking-1', amount: '1900', status: 'completed', payment_type: 'deposit' }];
+      ledgerFolio = [{ booking_id: 'booking-1', category: 'minibar', is_credit: false, total: '100' }];
+      // balance = 2000 + 100 - 1900 = 200
+      await expect(service.recordManualPayment('prop-1', 'user-1', dto({ amount: 200 }) as any)).resolves.toBeDefined();
+      await expect(service.recordManualPayment('prop-1', 'user-1', dto({ amount: 200.01 }) as any)).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('does not accept refund type through the manual payment endpoint', async () => {
+      await expect(
+        service.recordManualPayment('prop-1', 'user-1', dto({ paymentType: PaymentType.REFUND }) as any),
+      ).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  describe('W1 fixes (C4, C11, B3, B16, C10)', () => {
+    beforeEach(() => {
+      ledgerFolio = [];
+      ledgerPayments = [];
+      bookingsRepo.findOne.mockResolvedValue(mockBooking);
+      paymentsRepo.save.mockImplementation((data) => ({ id: 'pay-1', ...data }));
+    });
+
+    it('C4: balance charges the outstanding ledger balance incl. folio charges', async () => {
+      settingsRepo.findOne.mockResolvedValue(mockSettings);
+      ledgerFolio = [{ booking_id: 'booking-1', category: 'minibar', is_credit: false, total: '150.00' }];
+      ledgerPayments = [{ booking_id: 'booking-1', payment_type: 'deposit', status: 'completed', amount: '1000.00' }];
+      const result = await service.initiatePayfast('prop-1', {
+        bookingId: 'booking-1',
+        paymentType: PaymentType.BALANCE,
+      });
+      expect(result.amount).toBe(1150);
+    });
+
+    it('C4: balance is rejected when nothing is outstanding', async () => {
+      settingsRepo.findOne.mockResolvedValue(mockSettings);
+      ledgerPayments = [{ booking_id: 'booking-1', payment_type: 'full', status: 'completed', amount: '2000.00' }];
+      await expect(
+        service.initiatePayfast('prop-1', { bookingId: 'booking-1', paymentType: PaymentType.BALANCE }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('C11: snapscan with SnapScan disabled is a clean 400', async () => {
+      settingsRepo.findOne.mockResolvedValue({ ...mockSettings, snapscan_enabled: false });
+      await expect(
+        service.initiatePayfast('prop-1', { bookingId: 'booking-1', paymentType: 'snapscan' as any }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('C11: snapscan routes to SnapScan when enabled', async () => {
+      settingsRepo.findOne.mockResolvedValue({ ...mockSettings, snapscan_enabled: true });
+      const result: any = await service.initiatePayfast('prop-1', {
+        bookingId: 'booking-1',
+        paymentType: 'snapscan' as any,
+      });
+      expect(result.paymentMethod).toBe('snapscan');
+      expect(result.amount).toBe(2000);
+    });
+
+    it('B16: return/cancel go to /pay/{ref}?status=…, notify_url has the /api prefix', async () => {
+      settingsRepo.findOne.mockResolvedValue(mockSettings);
+      const result = await service.initiatePayfast('prop-1', {
+        bookingId: 'booking-1',
+        paymentType: PaymentType.FULL,
+      });
+      const url = new URL(result.redirectUrl);
+      expect(url.searchParams.get('return_url')).toBe('http://localhost:3000/pay/POS-2026-0001?status=success');
+      expect(url.searchParams.get('cancel_url')).toBe('http://localhost:3000/pay/POS-2026-0001?status=cancelled');
+      expect(url.searchParams.get('notify_url')).toBe('http://localhost:3000/api/payments/payfast/itn');
+    });
+
+    it('B3: updateSettings returns masked secrets', async () => {
+      settingsRepo.findOne.mockResolvedValue({ ...mockSettings });
+      settingsRepo.save.mockImplementation((d) => d);
+      const result: any = await service.updateSettings('prop-1', {
+        payfastMerchantKey: 'supersecretkey99',
+        payfastPassphrase: 'my-passphrase',
+      } as any);
+      expect(JSON.stringify(result)).not.toContain('supersecretkey99');
+      expect(JSON.stringify(result)).not.toContain('my-passphrase');
+      expect(result.payfast_passphrase).toBe('********');
+    });
+
+    it('C10: payment link is emailed to the guest and the URL returned', async () => {
+      const send = jest.fn().mockResolvedValue({});
+      (service as any).emailProvider = { send };
+      const result = await service.generatePaymentLink('prop-1', 'booking-1');
+      expect(result.paymentUrl).toBe('http://localhost:3000/pay/POS-2026-0001');
+      expect(result.emailed).toBe(true);
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ to: 'john@example.com' }));
+    });
+
+    it('C10: an email failure still returns the link', async () => {
+      (service as any).emailProvider = { send: jest.fn().mockRejectedValue(new Error('down')) };
+      const result = await service.generatePaymentLink('prop-1', 'booking-1');
+      expect(result.emailed).toBe(false);
+      expect(result.paymentUrl).toContain('/pay/POS-2026-0001');
     });
   });
 });

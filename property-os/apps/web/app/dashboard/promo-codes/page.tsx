@@ -26,6 +26,7 @@ export default function PromoCodesPage() {
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
   const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [form, setForm] = useState({
     code: '',
     description: '',
@@ -43,7 +44,10 @@ export default function PromoCodesPage() {
     try {
       const data = await api.get<PromoCode[]>(`/properties/${property.id}/promo-codes`);
       setPromos(Array.isArray(data) ? data : []);
-    } catch { /* empty */ } finally {
+      setLoadError('');
+    } catch (err: any) {
+      setLoadError(err?.message || 'Failed to load promo codes');
+    } finally {
       setLoading(false);
     }
   };
@@ -99,6 +103,13 @@ export default function PromoCodesPage() {
           <Plus size={16} /> New Code
         </button>
       </div>
+
+      {loadError && (
+        <div className="mb-4 p-3 rounded-lg bg-red-50 text-red-700 text-sm flex items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <button onClick={() => fetchPromos()} className="shrink-0 px-3 py-1 rounded border border-red-200 text-xs font-medium hover:bg-red-100">Retry</button>
+        </div>
+      )}
 
       {showCreate && (
         <div className="bg-white rounded-xl border border-border p-6 mb-6 shadow-sm">

@@ -11,6 +11,7 @@ interface Guestbook {
   propertyName: string;
   wifiName: string | null;
   wifiPassword: string | null;
+  wifiPasswordHidden?: boolean;
   houseRules: string | null;
   localTips: string | null;
   emergencyContact: string | null;
@@ -28,7 +29,14 @@ export default function GuestbookPage() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    fetch(`${API_URL}/public/properties/${slug}/guestbook`)
+    // The Wi-Fi password is only returned to a guest holding a valid portal
+    // session (magic link), so send the session token when we have one.
+    const headers: Record<string, string> = {};
+    try {
+      const t = sessionStorage.getItem('pos_guest_token');
+      if (t) headers['Authorization'] = `Bearer ${t}`;
+    } catch { /* ignore */ }
+    fetch(`${API_URL}/public/properties/${slug}/guestbook`, { headers })
       .then(async (res) => {
         if (!res.ok) throw new Error('Property not found');
         const json = await res.json();
@@ -87,6 +95,11 @@ export default function GuestbookPage() {
                     <span className="text-xs text-slate-500 uppercase tracking-wide">Password</span>
                     <p className="font-mono font-semibold text-lg">{data.wifiPassword}</p>
                   </div>
+                )}
+                {!data.wifiPassword && data.wifiPasswordHidden && (
+                  <p className="text-xs text-slate-500">
+                    The Wi-Fi password is shown to guests who open this page from their booking link.
+                  </p>
                 )}
               </div>
             </div>

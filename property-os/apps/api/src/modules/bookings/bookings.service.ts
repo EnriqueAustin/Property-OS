@@ -5,11 +5,14 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   forwardRef,
 } from '@nestjs/common';
+import { AuditService } from '../audit/audit.service';
+import { FolioItem, FolioCategory } from '../frontdesk/entities/folio-item.entity';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, In, Raw, Repository } from 'typeorm';
 import { randomUUID, randomInt } from 'crypto';
 import { Booking, BookingSource, BookingStatus } from './entities/booking.entity';
 import { Guest } from './entities/guest.entity';
@@ -36,6 +39,37 @@ import { RatePlansService } from '../inventory/rate-plans.service';
 import { PromosService } from '../promos/promos.service';
 import { TourismLevyService } from '../tourism-levy/tourism-levy.service';
 import { PaymentsService } from '../payments/payments.service';
+import { RatePlan } from '../inventory/entities/rate-plan.entity';
+import { Package, PackagePricingType } from '../packages/entities/package.entity';
+import { BookingPackage } from '../packages/entities/booking-package.entity';
+import { assertStayAllowed, getStayRestrictionViolations, loadStayRestrictions } from './booking-restrictions';
+
+// OTA-sourced bookings were already confirmed by the channel; restrictions,
+// backdating and occupancy rules are not re-applied to them.
+const OTA_SOURCES = new Set<string>(['booking_com', 'airbnb', 'expedia']);
+
+export interface CreateBookingOpts {
+  /** Unauthenticated widget booking: no backdating, never mutates existing guests. */
+  isPublic?: boolean;
+  property?: Property;
+  /** Per-room guest counts (same order as roomIds). */
+  guestCounts?: number[];
+  ratePlanId?: string;
+  packages?: Array<{ packageId: string; quantity: number }>;
+  promoCode?: string;
+  status?: BookingStatus;
+  /** Staff price override (caller must already hold payments:manage). */
+  totalOverride?: number;
+  overrideBy?: string;
+}
+
+interface PreparedRoom {
+  roomId: string;
+  guestCount: number;
+  subtotal: number;
+  discount: number;
+  extras: number;
+}
 
 const VALID_TRANSITIONS: Record<string, string[]> = {
   [BookingStatus.PENDING]: [BookingStatus.CONFIRMED, BookingStatus.CANCELLED],
@@ -73,6 +107,8 @@ export class BookingsService {
     private tourismLevyService: TourismLevyService,
     @Inject(forwardRef(() => PaymentsService))
     private paymentsService: PaymentsService,
+    @Optional()
+    private auditService?: AuditService,
   ) {}
 
   // -- Resolve roomIds from DTO (backward compatible) -------------------------
@@ -83,51 +119,88 @@ export class BookingsService {
     throw new BadRequestException('Either roomId or roomIds must be provided');
   }
 
-  // -- Admin booking creation (supports multi-room) ---------------------------
+  // -- Booking creation (staff + public, supports multi-room) -----------------
+  //
+  // Everything (availability, restrictions, pricing, promo, packages, guest,
+  // booking rows) happens in ONE serializable transaction. Events are emitted
+  // only after the transaction has committed so listeners can load the booking.
+  //
+  // Emitted payload (BookingCreatedEvent, one per booking row, post-commit):
+  //   { bookingId, propertyId, referenceNumber, source,
+  //     booking /* full committed Booking incl. guest/room/room_type */,
+  //     roomId, guestId, checkIn, checkOut }
 
-  async createBooking(dto: CreateBookingDto): Promise<Booking | Booking[]> {
+  async createBooking(
+    dto: CreateBookingDto,
+    opts: CreateBookingOpts = {},
+  ): Promise<Booking | Booking[]> {
     const roomIds = this.resolveRoomIds(dto);
+    if (new Set(roomIds).size !== roomIds.length) {
+      throw new BadRequestException('The same room cannot be booked twice in one request');
+    }
     const nights = this.calcNights(dto.checkIn, dto.checkOut);
     if (nights < 1) throw new BadRequestException('checkOut must be after checkIn');
 
+    const source = (dto.source as BookingSource) ?? BookingSource.DIRECT;
+    const isChannel = OTA_SOURCES.has(source);
+    const isPublic = !!opts.isPublic;
+
+    const property =
+      opts.property ?? (await this.propertiesRepo.findOne({ where: { id: dto.propertyId } }));
+    if (!property) throw new NotFoundException('Property not found');
+
+    // Past check-in: never for public; staff only with explicit allowBackdate.
+    // Channel (OTA) imports are exempt: the OTA already confirmed them.
+    if (
+      !isChannel &&
+      !(dto.allowBackdate && !isPublic) &&
+      dto.checkIn < this.todayLocal(property.timezone)
+    ) {
+      throw new BadRequestException('Check-in date cannot be in the past');
+    }
+
     const isMultiRoom = roomIds.length > 1;
     const groupId = isMultiRoom ? randomUUID() : null;
+    const nightDates = this.dateRange(dto.checkIn, dto.checkOut);
 
-    return this.dataSource.transaction('SERIALIZABLE', async (manager) => {
-      // Find or create guest once for the whole group
-      const guest = await this.findOrCreateGuest(
-        manager,
-        dto.propertyId,
-        dto.guest,
-      );
+    const overrideAudit: Array<{ bookingId: string; referenceNumber: string; calculated: number; total: number }> = [];
+    const created = await this.dataSource.transaction('SERIALIZABLE', async (manager) => {
+      overrideAudit.length = 0; // transaction callback may be retried
+      const guest = await this.findOrCreateGuest(manager, dto.propertyId, dto.guest, { isPublic });
 
-      const bookings: Booking[] = [];
-
+      // ---- Phase 1: validate, lock and price every room (no booking writes) ----
+      const prepared: PreparedRoom[] = [];
+      const ratePlanCache = new Map<string, RatePlan[]>();
       for (let idx = 0; idx < roomIds.length; idx++) {
         const roomId = roomIds[idx];
 
-        // Lock availability rows for this room
-        const rows: RoomAvailability[] = await manager.query(
-          `SELECT * FROM room_availability
-           WHERE room_id = $1
-             AND date >= $2
-             AND date < $3
-           ORDER BY date
-           FOR UPDATE`,
-          [roomId, dto.checkIn, dto.checkOut],
-        );
+        const room = await manager.findOne(Room, {
+          where: { id: roomId, property_id: dto.propertyId },
+          relations: ['room_type'],
+        });
+        if (!room) throw new NotFoundException(`Room ${roomId} not found`);
 
-        // Verify all dates available
-        const dates = this.dateRange(dto.checkIn, dto.checkOut);
-        const unavailable: string[] = [];
-        for (const d of dates) {
-          const row = rows.find(
-            (r) => this.normalizeDate(r.date) === d,
+        const guestCount = opts.guestCounts?.[idx] ?? dto.guestCount ?? 1;
+        const maxOcc = room.room_type?.max_occupancy;
+        if (!isChannel && maxOcc && guestCount > maxOcc) {
+          throw new BadRequestException(
+            `Guest count (${guestCount}) exceeds ${room.room_type?.name ?? 'room'} max occupancy (${maxOcc})`,
           );
-          if (!row || row.status !== AvailabilityStatus.AVAILABLE) {
-            unavailable.push(d);
-          }
         }
+
+        if (!isChannel) {
+          await assertStayAllowed(
+            this.inventoryService, room.room_type_id, dto.propertyId,
+            dto.checkIn, dto.checkOut, nights, nightDates, property,
+          );
+        }
+
+        // Lock availability rows (creating missing rows lazily) and verify.
+        const rows = await this.lockAvailability(manager, roomId, nightDates);
+        const unavailable = nightDates.filter((d) => {
+          const row = rows.find((r) => this.normalizeDate(r.date) === d);
+          return !row || row.status !== AvailabilityStatus.AVAILABLE;
+        });
         if (unavailable.length) {
           throw new ConflictException({
             code: 'BOOK_DOUBLE_BOOKING',
@@ -137,48 +210,118 @@ export class BookingsService {
           });
         }
 
-        // Calculate pricing
-        const room = await manager.findOne(Room, {
-          where: { id: roomId },
-          relations: ['room_type'],
-        });
-        if (!room) throw new NotFoundException(`Room ${roomId} not found`);
-
-        let totalPrice = 0;
-        const guestCount = dto.guestCount ?? 1;
-        const nightDates = this.dateRange(dto.checkIn, dto.checkOut);
-        for (let i = 0; i < nightDates.length; i++) {
-          let baseForNight = await this.inventoryService.getEffectivePrice(
-            room.room_type_id,
-            dto.propertyId,
-            nightDates[i],
-          );
-          const { price: derivedPrice } = await this.inventoryService.getDerivedPrice(
-            room.room_type_id,
-            baseForNight,
-            guestCount,
-          );
-          baseForNight = derivedPrice;
-          const { price } = await this.pricingService.calculatePrice(
-            dto.propertyId,
-            room.room_type_id,
-            baseForNight,
-            dto.checkIn,
-            i,
-            nights,
-            0,
-          );
-          totalPrice += price;
+        // Rate plan must belong to this property + room type.
+        let modifier = 0;
+        if (opts.ratePlanId) {
+          let plans = ratePlanCache.get(room.room_type_id);
+          if (!plans) {
+            plans = await this.ratePlansService.getActiveForRoomType(dto.propertyId, room.room_type_id);
+            ratePlanCache.set(room.room_type_id, plans);
+          }
+          const plan = plans.find((p) => p.id === opts.ratePlanId);
+          if (!plan) {
+            throw new BadRequestException('Rate plan is not valid for this property or room type');
+          }
+          modifier = Number(plan.price_modifier_percent) || 0;
         }
-        const nightlyRate = Math.round((totalPrice / nights) * 100) / 100;
 
-        // Generate reference number
+        const subtotal = await this.priceStay(
+          room.room_type_id, dto.propertyId, dto.checkIn, nights, guestCount, modifier,
+        );
+        prepared.push({ roomId, guestCount, subtotal, discount: 0, extras: 0 });
+      }
+
+      // ---- Packages (attached to the first room's booking) ----
+      const packageLines: Array<{ pkg: Package; quantity: number; unit: number; total: number }> = [];
+      if (opts.packages?.length) {
+        const merged = new Map<string, number>();
+        for (const p of opts.packages) {
+          if (!Number.isInteger(p.quantity) || p.quantity < 1) {
+            throw new BadRequestException('Package quantity must be at least 1');
+          }
+          merged.set(p.packageId, (merged.get(p.packageId) ?? 0) + p.quantity);
+        }
+        const pkgs: Package[] = await manager.find(Package, {
+          where: { id: In([...merged.keys()]), property_id: dto.propertyId, is_active: true },
+        });
+        for (const [packageId, quantity] of merged) {
+          const pkg = pkgs.find((p) => p.id === packageId);
+          if (!pkg || (isPublic && !pkg.available_at_booking)) {
+            throw new BadRequestException(`Package ${packageId} is not available for this property`);
+          }
+          const unit = this.packageUnitPrice(pkg, nights, prepared[0].guestCount);
+          packageLines.push({ pkg, quantity, unit, total: this.round2(unit * quantity) });
+        }
+        prepared[0].extras = this.round2(packageLines.reduce((s, l) => s + l.total, 0));
+      }
+
+      // ---- Promo code (invalid/expired/other property => 400, never silently dropped) ----
+      const roomSubtotal = this.round2(prepared.reduce((s, p) => s + p.subtotal, 0));
+      let totalDiscount = 0;
+      if (opts.promoCode) {
+        const validation = await this.promosService.validate(
+          dto.propertyId, opts.promoCode, nights, roomSubtotal,
+        );
+        if (!validation.valid) {
+          throw new BadRequestException(validation.reason || 'Promo code is not valid');
+        }
+        const applied = await this.promosService.applyDiscount(
+          dto.propertyId, opts.promoCode, roomSubtotal,
+        );
+        totalDiscount = this.round2(Number(applied.discountAmount) || 0);
+      }
+
+      // ---- Total guards (C3) ----
+      if (!Number.isFinite(roomSubtotal) || roomSubtotal < 0) {
+        throw new BadRequestException('Computed booking total is invalid');
+      }
+      if (!Number.isFinite(totalDiscount) || totalDiscount < 0 || totalDiscount > roomSubtotal) {
+        throw new BadRequestException('Discount cannot exceed the booking subtotal');
+      }
+      let remaining = totalDiscount;
+      prepared.forEach((p, i) => {
+        const isLast = i === prepared.length - 1;
+        const share = roomSubtotal > 0 ? p.subtotal / roomSubtotal : 0;
+        p.discount = isLast ? remaining : Math.min(this.round2(totalDiscount * share), remaining);
+        remaining = this.round2(remaining - p.discount);
+      });
+      for (const p of prepared) {
+        const total = this.round2(p.subtotal - p.discount + p.extras);
+        if (!Number.isFinite(total) || total < 0 || p.discount > p.subtotal) {
+          throw new BadRequestException('Computed booking total is invalid');
+        }
+      }
+
+      // ---- Staff price override (permission checked by the controller) ----
+      const overrideTotals: number[] | null =
+        !isPublic && opts.totalOverride != null && Number.isFinite(opts.totalOverride) && opts.totalOverride >= 0
+          ? (() => {
+              const gross = prepared.reduce((s2, p) => s2 + p.subtotal - p.discount + p.extras, 0);
+              let left = this.round2(opts.totalOverride!);
+              return prepared.map((p, i) => {
+                if (i === prepared.length - 1) return left;
+                const share = gross > 0 ? (p.subtotal - p.discount + p.extras) / gross : 1 / prepared.length;
+                const v = Math.min(this.round2(opts.totalOverride! * share), left);
+                left = this.round2(left - v);
+                return v;
+              });
+            })()
+          : null;
+
+      // ---- Phase 2: persist ----
+      const bookings: Booking[] = [];
+      for (let idx = 0; idx < prepared.length; idx++) {
+        const p = prepared[idx];
+        const net = this.round2(p.subtotal - p.discount);
+        const totalPrice = overrideTotals ? overrideTotals[idx] : this.round2(net + p.extras);
+        const overrideNote = overrideTotals
+          ? `Price override: total set to ${totalPrice.toFixed(2)} (calculated ${this.round2(net + p.extras).toFixed(2)}) by user ${opts.overrideBy ?? 'unknown'}`
+          : null;
         const refNumber = await this.generateRefNumber(manager);
 
-        // Create booking
         const booking = manager.create(Booking, {
           property_id: dto.propertyId,
-          room_id: roomId,
+          room_id: p.roomId,
           guest_id: guest.id,
           group_id: groupId,
           group_index: idx,
@@ -187,40 +330,100 @@ export class BookingsService {
           check_out: dto.checkOut,
           nights,
           total_price: totalPrice,
-          nightly_rate: nightlyRate,
-          status: BookingStatus.CONFIRMED,
-          source: (dto.source as BookingSource) ?? BookingSource.DIRECT,
-          guest_count: dto.guestCount ?? 1,
+          nightly_rate: this.round2((overrideTotals ? totalPrice - p.extras : net) / nights),
+          status: opts.status ?? BookingStatus.CONFIRMED,
+          source,
+          guest_count: p.guestCount,
           special_requests: dto.specialRequests,
-          internal_notes: dto.internalNotes,
+          internal_notes: [dto.internalNotes, overrideNote].filter(Boolean).join('\n') || undefined,
+          rate_plan_id: opts.ratePlanId ?? null,
+          promo_code: opts.promoCode && p.discount > 0 ? opts.promoCode.toUpperCase() : undefined,
+          discount_amount: p.discount,
         });
         const saved = await manager.save(booking);
+        if (overrideTotals) {
+          overrideAudit.push({
+            bookingId: saved.id,
+            referenceNumber: refNumber,
+            calculated: this.round2(net + p.extras),
+            total: totalPrice,
+          });
+        }
 
-        // Mark availability as booked
         await manager.query(
           `UPDATE room_availability
            SET status = 'booked', booking_id = $1, updated_at = NOW()
            WHERE room_id = $2
              AND date >= $3
              AND date < $4`,
-          [saved.id, roomId, dto.checkIn, dto.checkOut],
+          [saved.id, p.roomId, dto.checkIn, dto.checkOut],
         );
 
-        const result = await manager.findOne(Booking, {
+        if (idx === 0) {
+          for (const line of packageLines) {
+            await manager.save(
+              manager.create(BookingPackage, {
+                booking_id: saved.id,
+                package_id: line.pkg.id,
+                property_id: dto.propertyId,
+                quantity: line.quantity,
+                unit_price: line.unit,
+                total_price: line.total,
+                added_at_stage: 'booking',
+              }),
+            );
+          }
+        }
+
+        const result = (await manager.findOne(Booking, {
           where: { id: saved.id },
           relations: ['guest', 'room', 'room.room_type'],
-        }) as Booking;
-
+        })) as Booking;
         bookings.push(result);
-
-        this.eventEmitter.emit(
-          BOOKING_EVENTS.CREATED,
-          new BookingCreatedEvent(result.id, result.property_id, result.reference_number, result.source),
-        );
       }
 
-      return isMultiRoom ? bookings : bookings[0];
+      return { bookings };
     });
+
+    if (opts.totalOverride != null && !isPublic) {
+      this.logger.warn(
+        `Price override on new booking(s) in property ${dto.propertyId} by user ${opts.overrideBy ?? 'unknown'}: total ${opts.totalOverride}`,
+      );
+    }
+    // B34: every staff price override lands in the audit log (post-commit).
+    for (const o of overrideAudit) {
+      try {
+        await this.auditService?.log({
+          propertyId: dto.propertyId,
+          userId: opts.overrideBy,
+          action: 'price_override',
+          entityType: 'booking',
+          entityId: o.bookingId,
+          oldValues: { totalPrice: o.calculated },
+          newValues: { totalPrice: o.total, referenceNumber: o.referenceNumber },
+        });
+      } catch (e) {
+        this.logger.error(`Audit log for price override on ${o.bookingId} failed: ${e}`);
+      }
+    }
+
+    // Tourism levy is charged on every non-OTA booking (B11).
+    if (!isChannel) {
+      await this.applyTourismLevy(property.id, created.bookings);
+    }
+
+    // Emit only after commit so listeners can load the booking.
+    for (const b of created.bookings) {
+      this.eventEmitter.emit(
+        BOOKING_EVENTS.CREATED,
+        new BookingCreatedEvent(
+          b.id, b.property_id, b.reference_number, b.source,
+          b, b.room_id, b.guest_id, b.check_in, b.check_out,
+        ),
+      );
+    }
+
+    return isMultiRoom ? created.bookings : created.bookings[0];
   }
 
   // -- Public booking (widget) — supports multi-room --------------------------
@@ -241,13 +444,6 @@ export class BookingsService {
         where: { id: dto.roomId, property_id: property.id, is_active: true },
       });
       if (!room) throw new NotFoundException('Room not found');
-      const blocked = await this.availabilityRepo
-        .createQueryBuilder('a')
-        .where('a.room_id = :roomId', { roomId: room.id })
-        .andWhere('a.date >= :start AND a.date < :end', { start: dto.checkIn, end: dto.checkOut })
-        .andWhere('a.status != :avail', { avail: AvailabilityStatus.AVAILABLE })
-        .getCount();
-      if (blocked > 0) throw new ConflictException('This room is not available for the selected dates');
       resolvedRooms.push({ roomId: room.id, roomTypeId: room.room_type_id, guestCount: dto.guestCount });
     } else {
       // Normalize: support both single roomTypeId and rooms array
@@ -258,7 +454,9 @@ export class BookingsService {
           : (() => { throw new BadRequestException('Either roomTypeId, roomId, or rooms must be provided'); })();
 
       for (const sel of roomSelections) {
-        const roomType = await this.roomTypesRepo.findOne({ where: { id: sel.roomTypeId } });
+        const roomType = await this.roomTypesRepo.findOne({
+          where: { id: sel.roomTypeId, property_id: property.id },
+        });
         if (!roomType) throw new NotFoundException(`Room type ${sel.roomTypeId} not found`);
         if (sel.guestCount && sel.guestCount > roomType.max_occupancy) {
           throw new BadRequestException(
@@ -281,99 +479,65 @@ export class BookingsService {
     const isMultiRoom = resolvedRooms.length > 1;
     const needsDeposit = property.deposit_required && Number(property.deposit_percentage) > 0;
 
-    // Create bookings (single call handles both single and multi)
-    const bookingResult = await this.createBooking({
-      propertyId: property.id,
-      roomIds: resolvedRooms.map((r) => r.roomId),
-      checkIn: dto.checkIn,
-      checkOut: dto.checkOut,
-      guest: dto.guest,
-      guestCount: dto.guestCount,
-      specialRequests: dto.specialRequests,
-      source: 'direct',
-    });
+    // Single transaction: availability, restrictions, price, promo, packages.
+    const bookingResult = await this.createBooking(
+      {
+        propertyId: property.id,
+        roomIds: resolvedRooms.map((r) => r.roomId),
+        checkIn: dto.checkIn,
+        checkOut: dto.checkOut,
+        guest: dto.guest,
+        guestCount: dto.guestCount,
+        specialRequests: dto.specialRequests,
+        source: 'direct',
+      },
+      {
+        isPublic: true,
+        property,
+        guestCounts: resolvedRooms.map((r) => r.guestCount ?? dto.guestCount ?? 1),
+        ratePlanId: dto.ratePlanId,
+        packages: dto.packages,
+        promoCode: dto.promoCode?.trim() || undefined,
+        status: needsDeposit ? BookingStatus.PENDING : BookingStatus.CONFIRMED,
+      },
+    );
 
     const bookings = Array.isArray(bookingResult) ? bookingResult : [bookingResult];
+    const totalDiscountAmount = this.round2(
+      bookings.reduce((sum, b) => sum + Number(b.discount_amount || 0), 0),
+    );
 
-    // Apply promo code across all bookings
-    let totalDiscountAmount = 0;
-    if (dto.promoCode) {
-      const grandTotal = bookings.reduce((sum, b) => sum + Number(b.total_price), 0);
-      const nights = this.calcNights(dto.checkIn, dto.checkOut);
-      const validation = await this.promosService.validate(
-        property.id,
-        dto.promoCode,
-        nights,
-        grandTotal,
-      );
-      if (validation.valid) {
-        const result = await this.promosService.applyDiscount(
-          property.id,
-          dto.promoCode,
-          grandTotal,
-        );
-        totalDiscountAmount = result.discountAmount;
+    // Tourism levy was recorded/charged by createBooking (B11). When it is
+    // included in the total it is part of what the guest owes.
+    const totalTourismLevy = this.round2(
+      bookings.reduce((s, b) => s + (Number((b as any).tourism_levy) || 0), 0),
+    );
+    const includedLevy = this.round2(
+      bookings.reduce(
+        (s, b) => s + ((b as any).tourism_levy_included ? Number((b as any).tourism_levy) || 0 : 0),
+        0,
+      ),
+    );
 
-        // Distribute discount proportionally across bookings
-        for (let i = 0; i < bookings.length; i++) {
-          const share = Number(bookings[i].total_price) / grandTotal;
-          const roomDiscount = Math.round(totalDiscountAmount * share * 100) / 100;
-          bookings[i].total_price = Number(bookings[i].total_price) - roomDiscount;
-          bookings[i].promo_code = dto.promoCode.toUpperCase();
-          bookings[i].discount_amount = roomDiscount;
-          bookings[i].nightly_rate = Math.round(Number(bookings[i].total_price) / nights * 100) / 100;
-          await this.bookingsRepo.save(bookings[i]);
-        }
-      }
-    }
-
-    if (needsDeposit) {
-      for (const booking of bookings) {
-        booking.status = BookingStatus.PENDING;
-        await this.bookingsRepo.save(booking);
-      }
-    }
-
-    // Calculate tourism levy
-    let totalTourismLevy = 0;
-    try {
-      const levySettings = await this.tourismLevyService.getSettings(property.id);
-      if (levySettings.enabled) {
-        for (const booking of bookings) {
-          const nights = this.calcNights(dto.checkIn, dto.checkOut);
-          const { levyAmount, rate } = this.tourismLevyService.calculateLevy(
-            levySettings,
-            nights,
-            booking.guest_count,
-            Number(booking.total_price),
-          );
-          if (levyAmount > 0) {
-            await this.tourismLevyService.createRecord({
-              propertyId: property.id,
-              bookingId: booking.id,
-              guestId: booking.guest_id,
-              levyName: levySettings.levy_name,
-              levyType: levySettings.levy_type,
-              nights,
-              guestCount: booking.guest_count,
-              rate,
-              totalLevy: levyAmount,
-              checkIn: dto.checkIn,
-              checkOut: dto.checkOut,
-            });
-            totalTourismLevy += levyAmount;
-          }
-        }
-      }
-    } catch (e) {
-      this.logger.warn(`Tourism levy calculation failed for booking: ${e}`);
-    }
-
-    const grandTotal = bookings.reduce((sum, b) => sum + Number(b.total_price), 0);
+    // Deposit stays a percentage of the stay price; the levy is collected with the balance.
+    const grandTotal = this.round2(
+      bookings.reduce((sum, b) => sum + Number(b.total_price), 0) + includedLevy,
+    );
     const pct = Math.max(0, Math.min(100, Number(property.deposit_percentage) || 0));
-    const depositAmount = needsDeposit
-      ? Math.round((grandTotal * pct) / 100)
-      : 0;
+    // The deposit is stored on each booking, to the cent. It is the single
+    // value used by the API response, payment initiation (calcAmount) and the
+    // auto-confirm listener. Previously it was only returned (in whole rand)
+    // and never saved, so payments fell back to a hard-coded 50%.
+    let depositAmount = 0;
+    if (needsDeposit) {
+      for (const b of bookings) {
+        const deposit = Math.round(Number(b.total_price) * pct) / 100;
+        b.deposit_amount = deposit;
+        depositAmount += Math.round(deposit * 100);
+        await this.bookingsRepo.update(b.id, { deposit_amount: deposit });
+      }
+      depositAmount = depositAmount / 100;
+    }
 
     if (isMultiRoom) {
       return {
@@ -384,6 +548,8 @@ export class BookingsService {
         depositAmount,
         discountAmount: totalDiscountAmount,
         tourismLevy: totalTourismLevy,
+        tourismLevyIncluded: includedLevy > 0,
+        grandTotal,
       };
     }
 
@@ -393,6 +559,8 @@ export class BookingsService {
       depositAmount,
       discountAmount: totalDiscountAmount,
       tourismLevy: totalTourismLevy,
+      tourismLevyIncluded: includedLevy > 0,
+      grandTotal,
     };
   }
 
@@ -464,40 +632,16 @@ export class BookingsService {
       const availableCount = availableRooms.length;
 
       if (availableCount > 0) {
-        const restrictions = await this.inventoryService.getYieldRestrictions(
-          rt.id, property.id, checkIn, checkOut,
+        // Same restriction check as booking creation (shared function).
+        const restrictions = await loadStayRestrictions(
+          this.inventoryService, rt.id, property.id, checkIn, checkOut, nightDates,
         );
-        if (restrictions.stopSell) continue;
-        if (restrictions.closedToArrival) continue;
-        if (restrictions.closedToDeparture) continue;
-        if (restrictions.minStay != null && nights < restrictions.minStay) continue;
-        if (restrictions.maxStay != null && nights > restrictions.maxStay) continue;
+        if (getStayRestrictionViolations(restrictions, nights, property).length) continue;
 
-        let totalPrice = 0;
         const queryGuests = guests ?? 1;
-        for (let i = 0; i < nightDates.length; i++) {
-          let baseForNight = await this.inventoryService.getEffectivePrice(
-            rt.id,
-            property.id,
-            nightDates[i],
-          );
-          const { price: derivedPrice } = await this.inventoryService.getDerivedPrice(
-            rt.id,
-            baseForNight,
-            queryGuests,
-          );
-          baseForNight = derivedPrice;
-          const { price } = await this.pricingService.calculatePrice(
-            property.id,
-            rt.id,
-            baseForNight,
-            checkIn,
-            i,
-            nights,
-            0,
-          );
-          totalPrice += price;
-        }
+        const totalPrice = await this.priceStay(
+          rt.id, property.id, checkIn, nights, queryGuests, 0,
+        );
         const nightlyRate = Math.round((totalPrice / nights) * 100) / 100;
 
         result.push({
@@ -530,16 +674,26 @@ export class BookingsService {
 
   // -- Public property info -------------------------------------------------
 
-  async getGuestbook(slug: string) {
+  async getGuestbook(slug: string, sessionBookingId?: string | null) {
     const property = await this.propertiesRepo.findOne({
       where: { slug, is_active: true },
     });
     if (!property) throw new NotFoundException('Property not found');
 
+    // The wifi password is only released to a valid guest session for this property.
+    let hasSession = false;
+    if (sessionBookingId) {
+      const b = await this.bookingsRepo.findOne({
+        where: { id: sessionBookingId, property_id: property.id },
+      });
+      hasSession = !!b;
+    }
+
     return {
       propertyName: property.name,
       wifiName: property.wifi_name || null,
-      wifiPassword: property.wifi_password || null,
+      wifiPassword: hasSession ? property.wifi_password || null : null,
+      wifiPasswordHidden: !hasSession,
       houseRules: property.house_rules || null,
       localTips: property.local_tips || null,
       emergencyContact: property.emergency_contact || null,
@@ -708,13 +862,85 @@ export class BookingsService {
       check_out: booking.check_out,
       guest_count: booking.guest_count,
       special_requests: booking.special_requests,
+      total_price: booking.total_price,
     };
 
-    if (dto.checkIn || dto.checkOut) {
-      const newCheckIn = dto.checkIn ?? booking.check_in;
-      const newCheckOut = dto.checkOut ?? booking.check_out;
+    const newCheckIn = dto.checkIn ?? booking.check_in;
+    const newCheckOut = dto.checkOut ?? booking.check_out;
+    const datesChanged =
+      this.normalizeDate(newCheckIn) !== this.normalizeDate(booking.check_in) ||
+      this.normalizeDate(newCheckOut) !== this.normalizeDate(booking.check_out);
+    const guestCountChanged = !!dto.guestCount && dto.guestCount !== booking.guest_count;
+
+    // A closed booking can only have its notes edited.
+    const isClosed = [
+      BookingStatus.CANCELLED,
+      BookingStatus.CHECKED_OUT,
+      BookingStatus.NO_SHOW,
+    ].includes(booking.status);
+    if (isClosed && (datesChanged || guestCountChanged)) {
+      throw new BadRequestException(
+        `A ${booking.status} booking cannot be re-dated or modified (notes only)`,
+      );
+    }
+    if (
+      booking.status === BookingStatus.CHECKED_IN &&
+      this.normalizeDate(newCheckIn) !== this.normalizeDate(booking.check_in)
+    ) {
+      throw new BadRequestException('The check-in date of a checked-in booking cannot be changed');
+    }
+
+    if (guestCountChanged) {
+      const room = await this.roomsRepo.findOne({
+        where: { id: booking.room_id, property_id: propertyId },
+        relations: ['room_type'],
+      });
+      const maxOcc = room?.room_type?.max_occupancy;
+      if (maxOcc && dto.guestCount! > maxOcc) {
+        throw new BadRequestException(
+          `Guest count (${dto.guestCount}) exceeds ${room?.room_type?.name ?? 'room'} max occupancy (${maxOcc})`,
+        );
+      }
+    }
+
+    if (datesChanged) {
       const nights = this.calcNights(newCheckIn, newCheckOut);
       if (nights < 1) throw new BadRequestException('Invalid dates');
+      if (
+        !dto.allowBackdate &&
+        this.normalizeDate(newCheckIn) !== this.normalizeDate(booking.check_in) &&
+        this.normalizeDate(newCheckIn) < this.todayLocal(booking.property?.timezone)
+      ) {
+        throw new BadRequestException('Check-in date cannot be moved into the past');
+      }
+      const nightDates = this.dateRange(newCheckIn, newCheckOut);
+      const isChannel = OTA_SOURCES.has(String(booking.source));
+
+      const room = await this.roomsRepo.findOne({
+        where: { id: booking.room_id, property_id: propertyId },
+        relations: ['room_type'],
+      });
+      if (!room) throw new NotFoundException('Room not found');
+      const guestCount = dto.guestCount ?? booking.guest_count;
+
+      if (!isChannel) {
+        const property = await this.propertiesRepo.findOne({ where: { id: propertyId } });
+        await assertStayAllowed(
+          this.inventoryService, room.room_type_id, propertyId,
+          newCheckIn, newCheckOut, nights, nightDates, property,
+        );
+      }
+
+      // Re-price modifier from the stored rate plan (if any).
+      let modifier = 0;
+      if (booking.rate_plan_id) {
+        try {
+          const plan = await this.ratePlansService.getOne(propertyId, booking.rate_plan_id);
+          modifier = Number(plan.price_modifier_percent) || 0;
+        } catch {
+          modifier = 0;
+        }
+      }
 
       const result = await this.dataSource.transaction('SERIALIZABLE', async (manager) => {
         // Release old availability
@@ -725,19 +951,10 @@ export class BookingsService {
           [bookingId],
         );
 
-        // Lock + verify new dates
-        const rows: RoomAvailability[] = await manager.query(
-          `SELECT * FROM room_availability
-           WHERE room_id = $1 AND date >= $2 AND date < $3
-           FOR UPDATE`,
-          [booking.room_id, newCheckIn, newCheckOut],
-        );
-
-        const dates = this.dateRange(newCheckIn, newCheckOut);
-        const unavailable = dates.filter((d) => {
-          const r = rows.find(
-            (row) => this.normalizeDate(row.date) === d,
-          );
+        // Lock + verify new dates (missing rows are created lazily)
+        const rows = await this.lockAvailability(manager, booking.room_id, nightDates);
+        const unavailable = nightDates.filter((d) => {
+          const r = rows.find((row) => this.normalizeDate(row.date) === d);
           return !r || r.status !== AvailabilityStatus.AVAILABLE;
         });
         if (unavailable.length) {
@@ -748,11 +965,41 @@ export class BookingsService {
           });
         }
 
-        const nightlyRate = Number(booking.nightly_rate);
+        // Re-price: new room subtotal, preserving the booking's discount ratio
+        // and any packages already attached.
+        const newSubtotal = await this.priceStay(
+          room.room_type_id, propertyId, newCheckIn, nights, guestCount, modifier,
+        );
+        const pkgRes = await manager.query(
+          // Packages added after booking are charged through the folio (B9)
+          // and are not part of total_price, so they are excluded here.
+          `SELECT COALESCE(SUM(bp.total_price), 0) AS s
+             FROM booking_packages bp
+            WHERE bp.booking_id = $1
+              AND NOT EXISTS (
+                SELECT 1 FROM folio_items f
+                 WHERE f.booking_id = bp.booking_id
+                   AND f.notes = 'booking_package:' || bp.id::text
+              )`,
+          [bookingId],
+        );
+        const packagesTotal = Number(pkgRes?.[0]?.s) || 0;
+        const oldDiscount = Number(booking.discount_amount) || 0;
+        const oldSubtotal = Number(booking.total_price) - packagesTotal + oldDiscount;
+        const ratio = oldDiscount > 0 && oldSubtotal > 0 ? Math.min(1, oldDiscount / oldSubtotal) : 0;
+        const discount = this.round2(newSubtotal * ratio);
+        const net = this.round2(newSubtotal - discount);
+        const total = this.round2(net + packagesTotal);
+        if (!Number.isFinite(total) || total < 0 || discount > newSubtotal) {
+          throw new BadRequestException('Computed booking total is invalid');
+        }
+
         booking.check_in = newCheckIn;
         booking.check_out = newCheckOut;
         booking.nights = nights;
-        booking.total_price = nightlyRate * nights;
+        booking.nightly_rate = this.round2(net / nights);
+        booking.discount_amount = discount;
+        booking.total_price = total;
         if (dto.guestCount) booking.guest_count = dto.guestCount;
         if (dto.specialRequests !== undefined)
           booking.special_requests = dto.specialRequests;
@@ -791,7 +1038,7 @@ export class BookingsService {
     bookingId: string,
     dto: UpdateStatusDto,
     propertyId: string,
-  ): Promise<Booking> {
+  ): Promise<Booking & { balance?: number }> {
     const booking = await this.getBooking(bookingId, propertyId);
     const oldStatus = booking.status;
     const allowed = VALID_TRANSITIONS[booking.status];
@@ -800,8 +1047,78 @@ export class BookingsService {
         `Cannot transition from '${booking.status}' to '${dto.status}'`,
       );
     }
-    booking.status = dto.status;
-    const saved = await this.bookingsRepo.save(booking);
+
+    const today = this.todayLocal(booking.property?.timezone);
+
+    // Check-in more than 1 day before arrival is rejected.
+    if (dto.status === BookingStatus.CHECKED_IN) {
+      const earliest = this.addDays(this.normalizeDate(booking.check_in), -1);
+      if (today < earliest) {
+        throw new BadRequestException(
+          `Too early to check in: arrival is ${this.normalizeDate(booking.check_in)} (check-in opens 1 day before)`,
+        );
+      }
+    }
+
+    // Checkout with an outstanding balance needs an explicit force flag.
+    let balance: number | undefined;
+    if (dto.status === BookingStatus.CHECKED_OUT) {
+      const summary = await this.paymentsService.getBookingPaymentSummary(bookingId, propertyId);
+      balance = Number(summary.balance) || 0;
+      if (balance > 0.005 && !(dto.force || dto.allowBalance)) {
+        throw new BadRequestException({
+          code: 'OUTSTANDING_BALANCE',
+          message: `Booking has an outstanding balance of ${balance.toFixed(2)}. Settle it or pass force=true to check out anyway.`,
+          balance,
+          bookingId,
+        });
+      }
+    }
+
+    // Early checkout (B8): shorten check_out so the GiST exclusion constraint
+    // releases the unslept nights too. The departure is never moved before
+    // check_in + 1 (chk_booking_dates). total_price is deliberately kept: the
+    // guest was sold the full stay and any refund/discount is a staff decision
+    // posted through the folio, so no money changes silently.
+    let earlyCheckout: { from: string; to: string } | null = null;
+    if (dto.status === BookingStatus.CHECKED_OUT) {
+      const origOut = this.normalizeDate(booking.check_out);
+      const minOut = this.addDays(this.normalizeDate(booking.check_in), 1);
+      const newOut = today > minOut ? today : minOut;
+      if (newOut < origOut) earlyCheckout = { from: origOut, to: newOut };
+    }
+
+    const saved = await this.dataSource.transaction(async (manager) => {
+      booking.status = dto.status;
+      if (earlyCheckout) {
+        booking.check_out = earlyCheckout.to;
+        booking.nights = this.calcNights(this.normalizeDate(booking.check_in), earlyCheckout.to);
+        booking.internal_notes = [
+          booking.internal_notes,
+          `Early checkout: departure moved from ${earlyCheckout.from} to ${earlyCheckout.to} (total unchanged)`,
+        ].filter(Boolean).join('\n');
+      }
+      const s = await manager.save(booking);
+
+      if (dto.status === BookingStatus.NO_SHOW) {
+        // Release every night held by this booking.
+        await manager.query(
+          `UPDATE room_availability
+           SET status = 'available', booking_id = NULL, updated_at = NOW()
+           WHERE booking_id = $1`,
+          [bookingId],
+        );
+      } else if (earlyCheckout) {
+        // Release exactly the nights the shortened booking no longer covers.
+        await manager.query(
+          `UPDATE room_availability
+           SET status = 'available', booking_id = NULL, updated_at = NOW()
+           WHERE booking_id = $1 AND date >= $2`,
+          [bookingId, earlyCheckout.to],
+        );
+      }
+      return s;
+    });
 
     if (oldStatus !== dto.status) {
       this.eventEmitter.emit(
@@ -812,12 +1129,19 @@ export class BookingsService {
       );
 
       if (dto.status === BookingStatus.CHECKED_IN) {
-        if (dto.idNumber && booking.guest_id) {
+        if ((dto.idNumber || dto.idType) && booking.guest_id) {
           try {
-            await this.bookingsRepo.manager.query(
-              `UPDATE guests SET id_number = $1 WHERE id = $2`,
-              [dto.idNumber, booking.guest_id],
-            );
+            // Entity save so the encrypting transformer on id_number applies.
+            const guest =
+              booking.guest ??
+              (await this.guestsRepo.findOne({
+                where: { id: booking.guest_id, property_id: booking.property_id },
+              }));
+            if (guest) {
+              if (dto.idNumber) guest.id_number = dto.idNumber;
+              if (dto.idType) guest.id_type = dto.idType;
+              await this.guestsRepo.save(guest);
+            }
           } catch (e) { this.logger.warn(`Guest ID update failed (best-effort): ${e}`); }
         }
         if (dto.checkInNotes) {
@@ -839,6 +1163,7 @@ export class BookingsService {
       }
     }
 
+    if (balance !== undefined) (saved as any).balance = balance;
     return saved;
   }
 
@@ -874,6 +1199,7 @@ export class BookingsService {
       return booking;
     });
 
+    // After commit
     this.eventEmitter.emit(
       BOOKING_EVENTS.CANCELLED,
       new BookingCancelledEvent(result.id, dto.reason, result.property_id),
@@ -928,6 +1254,8 @@ export class BookingsService {
         booking.property_id,
       );
       (base as any).paymentSummary = {
+        // totalOwed = room + folio charges (packages added later, tourism levy).
+        totalOwed: (summary as any).totalOwed ?? Number(booking.total_price),
         totalPaid: summary.totalPaid,
         balance: summary.balance,
         fullyPaid: summary.fullyPaid,
@@ -1036,13 +1364,14 @@ export class BookingsService {
 
   // -- Online check-in (public) ---------------------------------------------
 
-  async onlineCheckIn(dto: OnlineCheckInDto) {
+  /** referenceNumber/email come from the verified guest session (audit N5). */
+  async onlineCheckIn(referenceNumber: string, email: string, dto: OnlineCheckInDto) {
     const booking = await this.bookingsRepo.findOne({
-      where: { reference_number: dto.referenceNumber },
+      where: { reference_number: referenceNumber },
       relations: ['guest', 'room', 'room.room_type', 'property'],
     });
     if (!booking) throw new NotFoundException('Booking not found');
-    if (booking.guest?.email?.toLowerCase() !== dto.email.toLowerCase()) {
+    if (booking.guest?.email?.toLowerCase() !== (email || '').toLowerCase()) {
       throw new NotFoundException('Booking not found');
     }
 
@@ -1156,6 +1485,67 @@ export class BookingsService {
     );
   }
 
+  // -- Tourism levy (B11) ---------------------------------------------------
+
+  /**
+   * Records the levy for each booking and, when the setting says
+   * include_in_total, charges it to the guest as a folio line. Folio lines are
+   * part of the booking ledger, so the levy reaches the balance, the payment
+   * summary and the invoice. Best-effort: a levy failure never fails a booking.
+   * Sets `tourism_levy` / `tourism_levy_included` (not persisted) on each booking.
+   */
+  private async applyTourismLevy(propertyId: string, bookings: Booking[]): Promise<void> {
+    let settings: any;
+    try {
+      settings = await this.tourismLevyService.getSettings(propertyId);
+    } catch (e) {
+      this.logger.warn(`Tourism levy settings lookup failed: ${e}`);
+      return;
+    }
+    if (!settings?.enabled) return;
+    const included = settings.include_in_total !== false;
+
+    for (const b of bookings) {
+      try {
+        const checkIn = this.normalizeDate(b.check_in);
+        const checkOut = this.normalizeDate(b.check_out);
+        const nights = this.calcNights(checkIn, checkOut);
+        const { levyAmount, rate } = this.tourismLevyService.calculateLevy(
+          settings, nights, b.guest_count, Number(b.total_price),
+        );
+        if (!(levyAmount > 0)) continue;
+        const record = await this.tourismLevyService.createRecord({
+          propertyId, bookingId: b.id, guestId: b.guest_id,
+          levyName: settings.levy_name, levyType: settings.levy_type,
+          nights, guestCount: b.guest_count, rate, totalLevy: levyAmount,
+          checkIn, checkOut,
+        });
+        if (included) {
+          await this.dataSource.transaction(async (manager) => {
+            await manager.save(
+              manager.create(FolioItem, {
+                booking_id: b.id,
+                property_id: propertyId,
+                category: FolioCategory.OTHER,
+                description: settings.levy_name || 'Tourism Levy',
+                amount: levyAmount,
+                quantity: 1,
+                total: levyAmount,
+                is_credit: false,
+                posted_by: 'system',
+                notes: `tourism_levy:${record?.id ?? ''}`,
+              }),
+            );
+          });
+        }
+        (b as any).tourism_levy = levyAmount;
+        (b as any).tourism_levy_included = included;
+      } catch (e) {
+        this.logger.warn(`Tourism levy failed for booking ${b.id}: ${e}`);
+      }
+    }
+  }
+
   // -- Helpers --------------------------------------------------------------
 
   private formatBookingForGuest(booking: Booking) {
@@ -1229,36 +1619,55 @@ export class BookingsService {
     if (Object.keys(changes).length > 0) {
       this.eventEmitter.emit(
         BOOKING_EVENTS.MODIFIED,
-        new BookingModifiedEvent(booking.id, changes),
+        new BookingModifiedEvent(booking.id, changes, booking.property_id),
       );
     }
   }
 
+  /**
+   * Match guests per property on email (case-insensitive). Phone is never used
+   * on its own. An unauthenticated (public) request never mutates an existing
+   * guest's PII; a different email always creates a new guest. Staff requests
+   * may only fill in blank fields, never overwrite existing values.
+   */
   private async findOrCreateGuest(
     manager: any,
     propertyId: string,
     guestDto: { firstName: string; lastName: string; email?: string; phone?: string; country?: string; idNumber?: string },
+    opts: { isPublic?: boolean } = {},
   ): Promise<Guest & { isReturning?: boolean }> {
+    const email = guestDto.email?.trim();
     let existing: Guest | null = null;
 
-    if (guestDto.email) {
+    if (email) {
+      const lower = email.toLowerCase();
       existing = await manager.findOne(Guest, {
-        where: { property_id: propertyId, email: guestDto.email },
+        where: {
+          property_id: propertyId,
+          email: Raw((alias) => `LOWER(${alias}) = :lowerEmail`, { lowerEmail: lower }),
+        },
       });
-    }
-    if (!existing && guestDto.phone) {
+    } else if (!opts.isPublic && guestDto.phone) {
+      // Staff walk-in without email: phone is only a hint, so it must agree with the surname.
       existing = await manager.findOne(Guest, {
-        where: { property_id: propertyId, phone: guestDto.phone },
+        where: {
+          property_id: propertyId,
+          phone: guestDto.phone,
+          last_name: Raw((alias) => `LOWER(${alias}) = :lowerLast`, {
+            lowerLast: (guestDto.lastName || '').trim().toLowerCase(),
+          }),
+        },
       });
     }
 
     if (existing) {
-      if (guestDto.firstName) existing.first_name = guestDto.firstName;
-      if (guestDto.lastName) existing.last_name = guestDto.lastName;
-      if (guestDto.phone && !existing.phone) existing.phone = guestDto.phone;
-      if (guestDto.country && !existing.country) existing.country = guestDto.country;
-      if (guestDto.idNumber) existing.id_number = guestDto.idNumber;
-      await manager.save(existing);
+      if (!opts.isPublic) {
+        let dirty = false;
+        if (guestDto.phone && !existing.phone) { existing.phone = guestDto.phone; dirty = true; }
+        if (guestDto.country && !existing.country) { existing.country = guestDto.country; dirty = true; }
+        if (guestDto.idNumber && !existing.id_number) { existing.id_number = guestDto.idNumber; dirty = true; }
+        if (dirty) await manager.save(existing);
+      }
       (existing as any).isReturning = existing.total_stays > 0;
       return existing as Guest & { isReturning?: boolean };
     }
@@ -1267,10 +1676,10 @@ export class BookingsService {
       property_id: propertyId,
       first_name: guestDto.firstName,
       last_name: guestDto.lastName,
-      email: guestDto.email,
+      email: email || undefined,
       phone: guestDto.phone,
       country: guestDto.country,
-      id_number: guestDto.idNumber,
+      id_number: opts.isPublic ? undefined : guestDto.idNumber,
     });
     const saved = await manager.save(guest);
     (saved as any).isReturning = false;
@@ -1342,6 +1751,99 @@ export class BookingsService {
     throw new ConflictException('Could not generate a unique booking reference');
   }
 
+  /** Prices a stay for one room type, applying the same rules as search. */
+  private async priceStay(
+    roomTypeId: string,
+    propertyId: string,
+    checkIn: string,
+    nights: number,
+    guestCount: number,
+    ratePlanModifierPercent = 0,
+  ): Promise<number> {
+    const nightDates = this.dateRange(checkIn, this.addDays(checkIn, nights));
+    let total = 0;
+    for (let i = 0; i < nightDates.length; i++) {
+      let base = await this.inventoryService.getEffectivePrice(roomTypeId, propertyId, nightDates[i]);
+      const { price: derived } = await this.inventoryService.getDerivedPrice(roomTypeId, base, guestCount);
+      base = derived;
+      const { price } = await this.pricingService.calculatePrice(
+        propertyId, roomTypeId, base, checkIn, i, nights, 0,
+      );
+      total += Number(price);
+    }
+    if (ratePlanModifierPercent) total = total * (1 + ratePlanModifierPercent / 100);
+    return this.round2(total);
+  }
+
+  /**
+   * Locks availability rows for the stay. Rows beyond the pre-materialised
+   * horizon are created lazily (status available) so search and booking agree;
+   * the GiST constraint on bookings remains the source of truth.
+   */
+  private async lockAvailability(
+    manager: any,
+    roomId: string,
+    nightDates: string[],
+  ): Promise<RoomAvailability[]> {
+    const select = `SELECT * FROM room_availability
+       WHERE room_id = $1 AND date >= $2 AND date < $3
+       ORDER BY date
+       FOR UPDATE`;
+    const from = nightDates[0];
+    const to = this.addDays(nightDates[nightDates.length - 1], 1);
+    let rows: RoomAvailability[] = (await manager.query(select, [roomId, from, to])) ?? [];
+    const have = new Set(rows.map((r) => this.normalizeDate(r.date)));
+    const missing = nightDates.filter((d) => !have.has(d));
+    if (missing.length) {
+      await manager.query(
+        `INSERT INTO room_availability (room_id, date, status)
+         SELECT $1, d::date, 'available' FROM unnest($2::text[]) AS d
+         ON CONFLICT (room_id, date) DO NOTHING`,
+        [roomId, missing],
+      );
+      rows = (await manager.query(select, [roomId, from, to])) ?? [];
+    }
+    return rows;
+  }
+
+  private packageUnitPrice(pkg: Package, nights: number, guestCount: number): number {
+    const price = Number(pkg.price);
+    switch (pkg.pricing_type) {
+      case PackagePricingType.PER_NIGHT:
+        return price * nights;
+      case PackagePricingType.PER_GUEST:
+        return price * guestCount;
+      case PackagePricingType.PER_GUEST_PER_NIGHT:
+        return price * guestCount * nights;
+      case PackagePricingType.FIXED:
+      default:
+        return price;
+    }
+  }
+
+  private round2(n: number): number {
+    return Math.round(n * 100) / 100;
+  }
+
+  /**
+   * Today's date (YYYY-MM-DD) in the property's timezone (B24). Falls back to
+   * Africa/Johannesburg when the property has none or it is not a valid IANA zone.
+   */
+  private todayLocal(timezone?: string | null): string {
+    const fallback = 'Africa/Johannesburg';
+    try {
+      return new Date().toLocaleDateString('en-CA', { timeZone: timezone || fallback });
+    } catch {
+      return new Date().toLocaleDateString('en-CA', { timeZone: fallback });
+    }
+  }
+
+  private addDays(date: string, days: number): string {
+    const d = new Date(this.normalizeDate(date) + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() + days);
+    return d.toISOString().slice(0, 10);
+  }
+
   private calcNights(checkIn: string, checkOut: string): number {
     const ms =
       new Date(checkOut).getTime() - new Date(checkIn).getTime();
@@ -1361,11 +1863,11 @@ export class BookingsService {
 
   private dateRange(start: string, end: string): string[] {
     const dates: string[] = [];
-    const d = new Date(start);
-    const last = new Date(end);
+    const d = new Date(this.normalizeDate(start) + 'T00:00:00Z');
+    const last = new Date(this.normalizeDate(end) + 'T00:00:00Z');
     while (d < last) {
       dates.push(d.toISOString().slice(0, 10));
-      d.setDate(d.getDate() + 1);
+      d.setUTCDate(d.getUTCDate() + 1);
     }
     return dates;
   }

@@ -134,9 +134,8 @@ export default function ReportsPage() {
 
   const downloadCsv = (type: string) => {
     if (!property) return;
-    const token = typeof window !== 'undefined' ? localStorage.getItem('pos_token') : '';
     const params = `type=${type}&startDate=${startDate}&endDate=${endDate}&groupBy=${groupBy}`;
-    window.open(`${API_URL}/properties/${property.id}/reports/export/csv?${params}&token=${token}`, '_blank');
+    window.open(`${API_URL}/properties/${property.id}/reports/export/csv?${params}`, '_blank');
   };
 
   return (

@@ -125,4 +125,36 @@ export class CreatePropertyDto {
   @IsOptional()
   @IsIn(['hotel', 'guesthouse'])
   booking_mode?: string;
+
+  // Guest-facing info + analytics, sent by Settings › Property and the setup
+  // wizard (C1/C2). Empty strings are allowed so a field can be cleared.
+  @IsOptional()
+  @IsString()
+  @Length(0, 50)
+  google_analytics_id?: string;
+
+  @IsOptional()
+  @IsString()
+  @Length(0, 255)
+  wifi_name?: string;
+
+  @IsOptional()
+  @IsString()
+  @Length(0, 255)
+  wifi_password?: string;
+
+  @IsOptional()
+  @IsString()
+  @Length(0, 10000)
+  house_rules?: string;
+
+  @IsOptional()
+  @IsString()
+  @Length(0, 10000)
+  local_tips?: string;
+
+  @IsOptional()
+  @IsString()
+  @Length(0, 1000)
+  emergency_contact?: string;
 }

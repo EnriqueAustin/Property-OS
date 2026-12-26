@@ -1,10 +1,11 @@
 'use client';
 
-import { useState } from 'react';
-import { Search, Calendar, MapPin, Users, CreditCard, XCircle, CheckCircle, Clock, AlertCircle, Phone, Building2, Car, UtensilsCrossed, ClipboardCheck, Fingerprint, Shield, Download, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Search, Calendar, MapPin, Users, CreditCard, XCircle, CheckCircle, Clock, AlertCircle, Phone, Building2, Car, UtensilsCrossed, ClipboardCheck, Fingerprint, Shield, Download, Trash2, Mail, KeyRound } from 'lucide-react';
 import { formatTime, formatCurrency } from '../lib/format';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
+const GUEST_TOKEN_KEY = 'pos_guest_token';
 
 interface OnlineCheckInInfo {
   completed: boolean;
@@ -69,6 +70,13 @@ export default function GuestPortalPage() {
   const [showCancel, setShowCancel] = useState(false);
   const [cancelled, setCancelled] = useState(false);
 
+  // Magic-link guest session (audit S4).
+  const [guestToken, setGuestToken] = useState<string | null>(null);
+  const [minimal, setMinimal] = useState<{ referenceNumber: string; status: string; propertyName?: string } | null>(null);
+  const [linkSent, setLinkSent] = useState(false);
+  const [requestingLink, setRequestingLink] = useState(false);
+  const [redeeming, setRedeeming] = useState(false);
+
   // Online check-in state
   const [showCheckIn, setShowCheckIn] = useState(false);
   const [checkInSubmitting, setCheckInSubmitting] = useState(false);
@@ -115,6 +123,87 @@ export default function GuestPortalPage() {
     comment: '',
   });
 
+  // Authenticated fetch helper — attaches the guest session as a Bearer token.
+  const guestFetch = (path: string, init: RequestInit = {}) => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...((init.headers as Record<string, string>) || {}),
+    };
+    if (guestToken) headers['Authorization'] = `Bearer ${guestToken}`;
+    return fetch(`${API_URL}${path}`, { ...init, headers });
+  };
+
+  const loadDetails = async (token: string) => {
+    const res = await fetch(`${API_URL}/public/bookings/details`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error?.message || body.message || 'Your secure session has expired. Please request a new link.');
+    }
+    const json = await res.json();
+    const data: BookingDetails = json.data || json;
+    setBooking(data);
+    setEmail(data.guest?.email || '');
+    setReferenceNumber(data.referenceNumber || '');
+    setMinimal(null);
+  };
+
+  // On load, redeem a magic-link token from the URL (?token=...), or restore an
+  // existing guest session from sessionStorage.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const urlToken = url.searchParams.get('token');
+    // Deep link from the post-stay email (?ref=...): prefill the reference.
+    const refParam = url.searchParams.get('ref');
+    if (refParam) setReferenceNumber(refParam);
+
+    const redeem = async (rawToken: string) => {
+      setRedeeming(true);
+      setError('');
+      try {
+        const res = await fetch(`${API_URL}/public/bookings/access-link/redeem`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: rawToken }),
+        });
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.error?.message || body.message || 'This link is invalid or has expired.');
+        }
+        const json = await res.json();
+        const data = json.data || json;
+        const sessionToken: string = data.token;
+        try { sessionStorage.setItem(GUEST_TOKEN_KEY, sessionToken); } catch { /* ignore */ }
+        setGuestToken(sessionToken);
+        await loadDetails(sessionToken);
+      } catch (err: any) {
+        setError(err.message || 'This link is invalid or has expired.');
+        try { sessionStorage.removeItem(GUEST_TOKEN_KEY); } catch { /* ignore */ }
+      } finally {
+        setRedeeming(false);
+      }
+    };
+
+    if (urlToken) {
+      // Strip the token from the address bar so it isn't leaked via history.
+      url.searchParams.delete('token');
+      window.history.replaceState({}, '', url.pathname + url.search);
+      redeem(urlToken);
+      return;
+    }
+
+    let stored: string | null = null;
+    try { stored = sessionStorage.getItem(GUEST_TOKEN_KEY); } catch { /* ignore */ }
+    if (stored) {
+      setGuestToken(stored);
+      loadDetails(stored).catch(() => {
+        try { sessionStorage.removeItem(GUEST_TOKEN_KEY); } catch { /* ignore */ }
+        setGuestToken(null);
+      });
+    }
+  }, []);
+
   const handleReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!booking) return;
@@ -133,7 +222,7 @@ export default function GuestPortalPage() {
       });
       if (!res.ok) {
         const data = await res.json().catch(() => null);
-        throw new Error(data?.message || 'Failed to submit review');
+        throw new Error(data?.error?.message || data?.message || 'Failed to submit review');
       }
       setReviewSuccess(true);
       setShowReview(false);
@@ -144,10 +233,13 @@ export default function GuestPortalPage() {
     }
   };
 
+  // Step 1: status-only lookup with reference + email (no PII).
   const lookupBooking = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setBooking(null);
+    setMinimal(null);
+    setLinkSent(false);
     setCancelled(false);
     setCheckInSuccess(false);
     setLoading(true);
@@ -165,25 +257,60 @@ export default function GuestPortalPage() {
       }
 
       const json = await res.json();
-      setBooking(json.data || json);
+      const data = json.data || json;
+      if (!data.found) {
+        setError(data.message || 'No booking matches those details.');
+      } else {
+        setMinimal({ referenceNumber: data.referenceNumber, status: data.status, propertyName: data.propertyName });
+      }
     } catch (err: any) {
       setError(err.message || 'Could not find booking. Please check your details.');
     }
     setLoading(false);
   };
 
+  // Step 2: email a one-time secure link to manage the booking.
+  const requestLink = async () => {
+    setRequestingLink(true);
+    setError('');
+    try {
+      const res = await fetch(`${API_URL}/public/bookings/access-link`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ referenceNumber: referenceNumber.trim(), email: email.trim() }),
+      });
+      // Always a generic 200 regardless of match (no enumeration).
+      if (!res.ok && res.status !== 200) {
+        throw new Error('Could not send the link. Please try again shortly.');
+      }
+      setLinkSent(true);
+    } catch (err: any) {
+      setError(err.message || 'Could not send the link.');
+    }
+    setRequestingLink(false);
+  };
+
+  const clearSession = () => {
+    try { sessionStorage.removeItem(GUEST_TOKEN_KEY); } catch { /* ignore */ }
+    setGuestToken(null);
+    setBooking(null);
+    setMinimal(null);
+    setLinkSent(false);
+    setError('');
+    setCancelled(false);
+    setCheckInSuccess(false);
+    setModifySuccess(false);
+    setReferenceNumber('');
+    setEmail('');
+  };
+
   const handleCancel = async () => {
     if (!booking) return;
     setCancelling(true);
     try {
-      const res = await fetch(`${API_URL}/public/bookings/cancel`, {
+      const res = await guestFetch(`/public/bookings/cancel`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          referenceNumber: booking.referenceNumber,
-          email,
-          reason: cancelReason || undefined,
-        }),
+        body: JSON.stringify({ reason: cancelReason || undefined }),
       });
 
       if (!res.ok) {
@@ -207,12 +334,10 @@ export default function GuestPortalPage() {
     setError('');
 
     try {
-      const res = await fetch(`${API_URL}/public/bookings/check-in`, {
+      // Online check-in is session-gated: the booking comes from the guest session (audit N5).
+      const res = await guestFetch(`/public/bookings/check-in`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          referenceNumber: booking.referenceNumber,
-          email,
           expectedArrivalTime: checkInForm.expectedArrivalTime || undefined,
           vehicleRegistration: checkInForm.vehicleRegistration || undefined,
           numVehicles: checkInForm.numVehicles || undefined,
@@ -254,18 +379,14 @@ export default function GuestPortalPage() {
     setError('');
 
     try {
-      const payload: any = {
-        referenceNumber: booking.referenceNumber,
-        email,
-      };
+      const payload: any = {};
       if (modifyForm.checkIn) payload.checkIn = modifyForm.checkIn;
       if (modifyForm.checkOut) payload.checkOut = modifyForm.checkOut;
       if (modifyForm.guestCount > 0) payload.guestCount = modifyForm.guestCount;
       if (modifyForm.specialRequests) payload.specialRequests = modifyForm.specialRequests;
 
-      const res = await fetch(`${API_URL}/public/bookings/modify`, {
+      const res = await guestFetch(`/public/bookings/modify`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
 
@@ -299,11 +420,7 @@ export default function GuestPortalPage() {
     setExportingData(true);
     setError('');
     try {
-      const res = await fetch(`${API_URL}/public/data/export`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ referenceNumber: booking.referenceNumber, email }),
-      });
+      const res = await guestFetch(`/public/data/export`, { method: 'POST' });
       if (!res.ok) throw new Error('Failed to export data');
       const json = await res.json();
       setExportedData(json.data || json);
@@ -318,11 +435,7 @@ export default function GuestPortalPage() {
     setErasureRequesting(true);
     setError('');
     try {
-      const res = await fetch(`${API_URL}/public/data/erasure`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ referenceNumber: booking.referenceNumber, email }),
-      });
+      const res = await guestFetch(`/public/data/erasure`, { method: 'POST' });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error?.message || body.message || 'Erasure request failed');
@@ -350,8 +463,15 @@ export default function GuestPortalPage() {
           </p>
         </div>
 
-        {/* Lookup form */}
-        {!booking && (
+        {redeeming && (
+          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-8 text-center">
+            <span className="inline-block animate-spin w-6 h-6 border-2 border-blue-600 border-t-transparent rounded-full" />
+            <p className="text-sm text-slate-500 mt-3">Verifying your secure link…</p>
+          </div>
+        )}
+
+        {/* Lookup form (step 1) */}
+        {!booking && !redeeming && (
           <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
             <form onSubmit={lookupBooking} className="space-y-4">
               <div>
@@ -399,6 +519,58 @@ export default function GuestPortalPage() {
                 Find My Booking
               </button>
             </form>
+
+            {/* Step 2: minimal status + request secure link */}
+            {minimal && !linkSent && (
+              <div className="mt-6 pt-6 border-t border-slate-100 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-xs text-slate-500">Booking {minimal.referenceNumber}</div>
+                    {minimal.propertyName && (
+                      <div className="text-sm font-medium text-slate-900">{minimal.propertyName}</div>
+                    )}
+                  </div>
+                  {(() => {
+                    const cfg = STATUS_CONFIG[minimal.status] || STATUS_CONFIG['pending']!;
+                    const Icon = cfg.icon;
+                    return (
+                      <span className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-medium ${cfg.color}`}>
+                        <Icon className="w-4 h-4" />
+                        {cfg.label}
+                      </span>
+                    );
+                  })()}
+                </div>
+                <p className="text-xs text-slate-500">
+                  To view full details, check in, modify, pay or cancel, we&apos;ll email a secure
+                  one-time link to the address on your booking.
+                </p>
+                <button
+                  onClick={requestLink}
+                  disabled={requestingLink}
+                  className="w-full flex items-center justify-center gap-2 py-3 bg-slate-900 text-white rounded-xl text-sm font-semibold hover:bg-slate-800 disabled:opacity-50 transition"
+                >
+                  {requestingLink ? (
+                    <span className="animate-spin w-4 h-4 border-2 border-white border-t-transparent rounded-full" />
+                  ) : (
+                    <Mail className="w-4 h-4" />
+                  )}
+                  Email me a secure link
+                </button>
+              </div>
+            )}
+
+            {linkSent && (
+              <div className="mt-6 pt-6 border-t border-slate-100">
+                <div className="p-4 rounded-xl bg-green-50 border border-green-200 text-green-800 text-sm flex items-start gap-2">
+                  <KeyRound className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                  <span>
+                    If a booking matches those details, a secure link has been emailed to the address
+                    on file. It expires in 30 minutes and can only be used once.
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -815,7 +987,7 @@ export default function GuestPortalPage() {
             {/* Actions */}
             <div className="flex gap-3">
               <button
-                onClick={() => { setBooking(null); setError(''); setCancelled(false); setCheckInSuccess(false); setModifySuccess(false); }}
+                onClick={clearSession}
                 className="flex-1 py-3 border border-slate-300 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 transition"
               >
                 Look Up Another Booking

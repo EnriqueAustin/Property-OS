@@ -1,10 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { RefundsService } from './refunds.service';
-import { Refund, RefundStatus } from './entities/refund.entity';
+import { Refund, RefundReason, RefundStatus } from './entities/refund.entity';
 import { Payment, PaymentStatus, PaymentType } from './entities/payment.entity';
+import { PaymentSettings } from './entities/payment-settings.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { PAYMENT_EVENTS } from './events/payment.events';
 
@@ -48,7 +49,7 @@ const mockRefund = (overrides: Partial<Refund> = {}) => ({
   amount: 500,
   currency: 'ZAR',
   status: RefundStatus.REQUESTED,
-  reason: 'Guest request',
+  reason: RefundReason.GUEST_CANCELLATION,
   reason_details: null,
   requested_by: 'user-1',
   approved_by: null,
@@ -64,11 +65,13 @@ describe('RefundsService', () => {
   let service: RefundsService;
   let refundsRepo: ReturnType<typeof mockRepo>;
   let paymentsRepo: ReturnType<typeof mockRepo>;
+  let settingsRepo: ReturnType<typeof mockRepo>;
   let bookingsRepo: ReturnType<typeof mockRepo>;
 
   beforeEach(async () => {
     refundsRepo = mockRepo();
     paymentsRepo = mockRepo();
+    settingsRepo = mockRepo();
     bookingsRepo = mockRepo();
 
     const module: TestingModule = await Test.createTestingModule({
@@ -76,6 +79,7 @@ describe('RefundsService', () => {
         RefundsService,
         { provide: getRepositoryToken(Refund), useValue: refundsRepo },
         { provide: getRepositoryToken(Payment), useValue: paymentsRepo },
+        { provide: getRepositoryToken(PaymentSettings), useValue: settingsRepo },
         { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
         { provide: EventEmitter2, useValue: mockEventEmitter },
       ],
@@ -95,12 +99,16 @@ describe('RefundsService', () => {
         bookingId: 'booking-1',
         originalPaymentId: 'pay-1',
         amount: 500,
-        reason: 'Guest request',
+        reason: RefundReason.GUEST_CANCELLATION,
       });
 
       expect(result.amount).toBe(500);
       expect(result.status).toBe(RefundStatus.REQUESTED);
       expect(result.requested_by).toBe('user-1');
+      // N10: the payment lookup is scoped to the refund's booking.
+      expect(paymentsRepo.findOne).toHaveBeenCalledWith({
+        where: { id: 'pay-1', property_id: 'prop-1', booking_id: 'booking-1' },
+      });
     });
 
     it('should throw when booking not found', async () => {
@@ -111,7 +119,7 @@ describe('RefundsService', () => {
           bookingId: 'nope',
           originalPaymentId: 'pay-1',
           amount: 500,
-          reason: 'test',
+          reason: RefundReason.OTHER,
         }),
       ).rejects.toThrow(NotFoundException);
     });
@@ -125,7 +133,7 @@ describe('RefundsService', () => {
           bookingId: 'booking-1',
           originalPaymentId: 'nope',
           amount: 500,
-          reason: 'test',
+          reason: RefundReason.OTHER,
         }),
       ).rejects.toThrow(NotFoundException);
     });
@@ -139,7 +147,7 @@ describe('RefundsService', () => {
           bookingId: 'booking-1',
           originalPaymentId: 'pay-1',
           amount: 500,
-          reason: 'test',
+          reason: RefundReason.OTHER,
         }),
       ).rejects.toThrow(BadRequestException);
     });
@@ -156,7 +164,7 @@ describe('RefundsService', () => {
           bookingId: 'booking-1',
           originalPaymentId: 'pay-1',
           amount: 500,
-          reason: 'test',
+          reason: RefundReason.OTHER,
         }),
       ).rejects.toThrow(BadRequestException);
     });
@@ -172,7 +180,7 @@ describe('RefundsService', () => {
         bookingId: 'booking-1',
         originalPaymentId: 'pay-1',
         amount: 500,
-        reason: 'test',
+        reason: RefundReason.OTHER,
       });
 
       expect(result.amount).toBe(500);
@@ -205,6 +213,15 @@ describe('RefundsService', () => {
       await expect(
         service.approveRefund('nope', 'prop-1', 'admin-1', {}),
       ).rejects.toThrow(NotFoundException);
+    });
+
+    it('B15: rejects self-approval by the requester', async () => {
+      refundsRepo.findOne.mockResolvedValue(mockRefund());
+
+      await expect(
+        service.approveRefund('refund-1', 'prop-1', 'user-1', {}),
+      ).rejects.toThrow(ForbiddenException);
+      expect(refundsRepo.save).not.toHaveBeenCalled();
     });
   });
 

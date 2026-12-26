@@ -109,7 +109,8 @@ export class StaffService {
       await this.sendInvite(user, propertyId);
     }
 
-    const permissions = dto.permissions ?? DEFAULT_PERMISSIONS[dto.role] ?? [];
+    // Empty permissions = the role's defaults apply (resolved at read time).
+    const permissions = dto.permissions ?? [];
 
     const pu = this.puRepo.create({
       property_id: propertyId,
@@ -164,11 +165,14 @@ export class StaffService {
       if (ownerCount <= 1) throw new ForbiddenException('Cannot remove the last owner');
     }
 
+    // A role change resets to the new role's defaults (empty = defaults)
+    // unless explicit permissions are supplied.
+    const roleChanged = pu.role !== dto.role;
     pu.role = dto.role;
     if (dto.permissions) {
       pu.permissions = dto.permissions;
-    } else if (pu.role !== dto.role) {
-      pu.permissions = DEFAULT_PERMISSIONS[dto.role] ?? [];
+    } else if (roleChanged) {
+      pu.permissions = [];
     }
     await this.puRepo.save(pu);
 
@@ -191,6 +195,10 @@ export class StaffService {
 
     if (pu.role === PropertyUserRole.OWNER) {
       throw new ForbiddenException('Owner permissions cannot be restricted');
+    }
+
+    if (pu.role === PropertyUserRole.MANAGER && requestingUser.role !== PropertyUserRole.OWNER) {
+      throw new ForbiddenException("Only an owner can edit a manager's permissions");
     }
 
     if (
@@ -234,8 +242,11 @@ export class StaffService {
     const pu = await this.puRepo.findOne({ where: { id: membershipId, property_id: propertyId } });
     if (!pu) throw new NotFoundException('Staff member not found');
 
-    if (pu.role === PropertyUserRole.OWNER && requester.role !== PropertyUserRole.OWNER) {
-      throw new ForbiddenException('Only an owner can deactivate an owner');
+    if (
+      (pu.role === PropertyUserRole.OWNER || pu.role === PropertyUserRole.MANAGER) &&
+      requester.role !== PropertyUserRole.OWNER
+    ) {
+      throw new ForbiddenException('Only an owner can deactivate an owner or manager');
     }
 
     if (pu.role === PropertyUserRole.OWNER && pu.is_active) {

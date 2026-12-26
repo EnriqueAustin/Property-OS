@@ -3,6 +3,9 @@ import { NotFoundException } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { PricingService } from './pricing.service';
 import { PricingRule, PricingRuleType } from './entities/pricing-rule.entity';
+import { RoomType } from '../inventory/entities/room-type.entity';
+import { Room } from '../inventory/entities/room.entity';
+import { RoomAvailability } from '../inventory/entities/room-availability.entity';
 
 const mockRepo = () => ({
   findOne: jest.fn(),
@@ -18,6 +21,16 @@ const mockRepo = () => ({
     addOrderBy: jest.fn().mockReturnThis(),
     getMany: jest.fn().mockResolvedValue([]),
   })),
+});
+
+/** Availability QB with no price overrides and no bookings. */
+const availabilityQb = (rows: any[] = []) => ({
+  innerJoin: jest.fn().mockReturnThis(),
+  select: jest.fn().mockReturnThis(),
+  where: jest.fn().mockReturnThis(),
+  andWhere: jest.fn().mockReturnThis(),
+  getRawMany: jest.fn().mockResolvedValue(rows),
+  getCount: jest.fn().mockResolvedValue(0),
 });
 
 const mockRule = (overrides: Partial<PricingRule> = {}): PricingRule => ({
@@ -42,14 +55,23 @@ const mockRule = (overrides: Partial<PricingRule> = {}): PricingRule => ({
 describe('PricingService', () => {
   let service: PricingService;
   let rulesRepo: ReturnType<typeof mockRepo>;
+  let roomTypesRepo: { findOne: jest.Mock };
+  let roomsRepo: { count: jest.Mock };
+  let availabilityRepo: { createQueryBuilder: jest.Mock };
 
   beforeEach(async () => {
     rulesRepo = mockRepo();
+    roomTypesRepo = { findOne: jest.fn() };
+    roomsRepo = { count: jest.fn() };
+    availabilityRepo = { createQueryBuilder: jest.fn(() => availabilityQb()) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         PricingService,
         { provide: getRepositoryToken(PricingRule), useValue: rulesRepo },
+        { provide: getRepositoryToken(RoomType), useValue: roomTypesRepo },
+        { provide: getRepositoryToken(Room), useValue: roomsRepo },
+        { provide: getRepositoryToken(RoomAvailability), useValue: availabilityRepo },
       ],
     }).compile();
 
@@ -351,5 +373,151 @@ describe('PricingService', () => {
 
       expect(result.price).toBe(0);
     });
+  });
+});
+
+describe('PricingService hardening (T05-F11/F12/F14)', () => {
+  let service: PricingService;
+  let rulesRepo: ReturnType<typeof mockRepo>;
+  let roomTypesRepo: { findOne: jest.Mock };
+  let roomsRepo: { count: jest.Mock };
+  let availabilityRepo: { createQueryBuilder: jest.Mock };
+
+  beforeEach(async () => {
+    rulesRepo = mockRepo();
+    roomTypesRepo = { findOne: jest.fn() };
+    roomsRepo = { count: jest.fn() };
+    availabilityRepo = { createQueryBuilder: jest.fn(() => availabilityQb()) };
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        PricingService,
+        { provide: getRepositoryToken(PricingRule), useValue: rulesRepo },
+        { provide: getRepositoryToken(RoomType), useValue: roomTypesRepo },
+        { provide: getRepositoryToken(Room), useValue: roomsRepo },
+        { provide: getRepositoryToken(RoomAvailability), useValue: availabilityRepo },
+      ],
+    }).compile();
+    service = module.get(PricingService);
+  });
+
+  it('applies only the best length-of-stay rule (no stacking)', async () => {
+    rulesRepo.find.mockResolvedValue([
+      mockRule({ id: 'a', name: 'LOS 7', rule_type: PricingRuleType.LENGTH_OF_STAY, min_nights: 7, modifier_percent: -15 }),
+      mockRule({ id: 'b', name: 'LOS 14', rule_type: PricingRuleType.LENGTH_OF_STAY, min_nights: 14, modifier_percent: -22 }),
+    ]);
+    const r = await service.calculatePrice('prop-1', 'rt-1', 1000, '2027-07-12', 0, 14, 0);
+    expect(r.price).toBe(780);
+    expect(r.appliedRules).toEqual(['LOS 14']);
+  });
+
+  it('fires occupancy rules from real occupancy when the caller passes 0', async () => {
+    rulesRepo.find.mockResolvedValue([
+      mockRule({ rule_type: PricingRuleType.OCCUPANCY, name: 'Surge', occupancy_threshold_percent: 40, modifier_percent: 10 }),
+    ]);
+    roomsRepo.count.mockResolvedValue(2);
+    availabilityRepo.createQueryBuilder.mockReturnValue({
+      innerJoin: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      getCount: jest.fn().mockResolvedValue(1),
+      select: jest.fn().mockReturnThis(),
+      getRawMany: jest.fn().mockResolvedValue([]),
+    });
+    const r = await service.calculatePrice('prop-1', 'rt-1', 1000, '2027-07-12', 0, 1, 0);
+    expect(r.price).toBe(1100);
+    expect(r.appliedRules).toContain('Surge');
+  });
+
+  it('rejects a pricing rule on a room type from another property', async () => {
+    roomTypesRepo.findOne.mockResolvedValue(null);
+    await expect(
+      service.create('prop-1', {
+        name: 'x',
+        rule_type: PricingRuleType.WEEKEND,
+        modifier_percent: 10,
+        room_type_id: 'foreign-rt',
+      } as any),
+    ).rejects.toThrow('Room type does not belong to this property');
+    expect(roomTypesRepo.findOne).toHaveBeenCalledWith({
+      where: { id: 'foreign-rt', property_id: 'prop-1' },
+    });
+  });
+
+  it('rejects early_bird rules without days_before_checkin', async () => {
+    await expect(
+      service.create('prop-1', {
+        name: 'x',
+        rule_type: PricingRuleType.EARLY_BIRD,
+        modifier_percent: -10,
+      } as any),
+    ).rejects.toThrow('days_before_checkin');
+  });
+});
+
+describe('PricingService overrides and bulk scoping (B13/N6)', () => {
+  let service: PricingService;
+  let rulesRepo: ReturnType<typeof mockRepo>;
+  let roomTypesRepo: { findOne: jest.Mock };
+  let availabilityRepo: { createQueryBuilder: jest.Mock };
+
+  beforeEach(async () => {
+    rulesRepo = mockRepo();
+    roomTypesRepo = { findOne: jest.fn() };
+    availabilityRepo = { createQueryBuilder: jest.fn(() => availabilityQb()) };
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        PricingService,
+        { provide: getRepositoryToken(PricingRule), useValue: rulesRepo },
+        { provide: getRepositoryToken(RoomType), useValue: roomTypesRepo },
+        { provide: getRepositoryToken(Room), useValue: { count: jest.fn() } },
+        { provide: getRepositoryToken(RoomAvailability), useValue: availabilityRepo },
+      ],
+    }).compile();
+    service = module.get(PricingService);
+  });
+
+  it('uses the nightly price_override instead of base price and rules', async () => {
+    const qb = availabilityQb([{ price_override: '1500.00' }]);
+    availabilityRepo.createQueryBuilder.mockReturnValue(qb);
+    rulesRepo.find.mockResolvedValue([mockRule({ modifier_percent: 50 })]);
+    const r = await service.calculatePrice('prop-1', 'rt-1', 1000, '2027-07-10', 1, 3, 0, 'room-1');
+    expect(r).toEqual({ price: 1500, appliedRules: ['price_override'] });
+    expect(qb.andWhere).toHaveBeenCalledWith('a.date = :date', { date: '2027-07-11' });
+    expect(qb.andWhere).toHaveBeenCalledWith('r.id = :roomId', { roomId: 'room-1' });
+    expect(rulesRepo.find).not.toHaveBeenCalled();
+  });
+
+  it('ignores a room-type override unless every active room shares it', async () => {
+    availabilityRepo.createQueryBuilder.mockReturnValue(
+      availabilityQb([{ price_override: '1500' }, { price_override: null }]),
+    );
+    rulesRepo.find.mockResolvedValue([]);
+    const r = await service.calculatePrice('prop-1', 'rt-1', 1000, '2027-07-14', 0, 1, 0);
+    expect(r.price).toBe(1000);
+  });
+
+  it('bulkCreate never stores a room_type_id (portfolio rules are property-wide)', async () => {
+    rulesRepo.save.mockImplementation(async (rows: any) => rows);
+    const rows: any[] = await service.bulkCreate({
+      property_ids: ['prop-1', 'prop-2'],
+      room_type_id: 'rt-of-prop-1',
+      name: 'Weekend',
+      rule_type: PricingRuleType.WEEKEND,
+      modifier_percent: 10,
+    } as any);
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => r.room_type_id === null)).toBe(true);
+    expect(rows.map((r) => r.property_id)).toEqual(['prop-1', 'prop-2']);
+  });
+
+  it('bulkCreate validates trigger params', async () => {
+    await expect(
+      service.bulkCreate({
+        property_ids: ['prop-1'],
+        name: 'LOS',
+        rule_type: PricingRuleType.LENGTH_OF_STAY,
+        modifier_percent: -10,
+      } as any),
+    ).rejects.toThrow('min_nights');
   });
 });

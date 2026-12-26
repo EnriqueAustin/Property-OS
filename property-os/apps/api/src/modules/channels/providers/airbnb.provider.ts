@@ -6,60 +6,50 @@ import {
   ChannelRateUpdate,
 } from './channel-provider.interface';
 
+/**
+ * Airbnb is reached through the Channex channel manager (or the free iCal tier),
+ * not a direct Airbnb API integration. Create a `channex` channel, link the
+ * Channex property, and connect Airbnb from the Channex dashboard; or add an
+ * `ical` channel and paste the Airbnb calendar URL. See docs/CHANNEX.md.
+ *
+ * This provider stays only so a legacy `airbnb` channel keeps compiling; it
+ * performs no network calls and tells operators which route to use.
+ */
 @Injectable()
 export class AirbnbProvider implements ChannelProvider {
   private readonly logger = new Logger(AirbnbProvider.name);
   readonly type = 'airbnb';
 
-  async validateCredentials(credentials: Record<string, any>): Promise<boolean> {
-    const { clientId, clientSecret } = credentials;
-    if (!clientId || !clientSecret) {
-      this.logger.warn('Missing Airbnb API credentials — falling back to iCal');
-      return false;
-    }
-    // TODO: OAuth2 token exchange with Airbnb Connectivity API
-    this.logger.log('Airbnb API credentials validation (pending partner approval)');
-    return true;
+  private readonly notice =
+    'Airbnb connects through the Channex channel manager, or via the free ' +
+    'iCal tier. Add a "Channex" channel (full two-way sync) or an "iCal" channel.';
+
+  async validateCredentials(_credentials: Record<string, any>): Promise<boolean> {
+    this.logger.warn(this.notice);
+    return false;
   }
 
   async pushAvailability(
-    credentials: Record<string, any>,
-    updates: ChannelAvailabilityUpdate[],
+    _credentials: Record<string, any>,
+    _updates: ChannelAvailabilityUpdate[],
   ) {
-    if (!credentials.clientId) {
-      this.logger.log('Airbnb — no API credentials, using iCal export instead');
-      return { success: true, updatedCount: 0 };
-    }
-    this.logger.log(
-      `Would push ${updates.length} availability updates to Airbnb`,
-    );
-    // TODO: PUT /v2/calendars/{listing_id}/{start_date}/{end_date}
+    this.logger.log(this.notice);
     return { success: true, updatedCount: 0 };
   }
 
   async pushRates(
-    credentials: Record<string, any>,
-    updates: ChannelRateUpdate[],
+    _credentials: Record<string, any>,
+    _updates: ChannelRateUpdate[],
   ) {
-    if (!credentials.clientId) {
-      return { success: true, updatedCount: 0 };
-    }
-    this.logger.log(`Would push ${updates.length} rate updates to Airbnb`);
-    // TODO: PUT /v2/calendars pricing via Airbnb API
+    this.logger.log(this.notice);
     return { success: true, updatedCount: 0 };
   }
 
   async fetchBookings(
-    credentials: Record<string, any>,
-    since: Date,
+    _credentials: Record<string, any>,
+    _since: Date,
   ): Promise<ChannelBooking[]> {
-    if (!credentials.clientId) {
-      return [];
-    }
-    this.logger.log(
-      `Would fetch Airbnb bookings since ${since.toISOString()}`,
-    );
-    // TODO: GET /v2/reservations via Airbnb API
+    this.logger.log(this.notice);
     return [];
   }
 }

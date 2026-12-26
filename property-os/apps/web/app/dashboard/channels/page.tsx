@@ -70,6 +70,7 @@ interface SyncLog {
 }
 
 const CHANNEL_TYPES = [
+  { value: 'channex', label: 'Channex (OTAs)', color: 'bg-indigo-600' },
   { value: 'airbnb', label: 'Airbnb', color: 'bg-rose-500' },
   { value: 'booking_com', label: 'Booking.com', color: 'bg-blue-600' },
   { value: 'expedia', label: 'Expedia', color: 'bg-yellow-500' },
@@ -85,6 +86,21 @@ export default function ChannelsPage() {
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
   const [selectedChannel, setSelectedChannel] = useState<Channel | null>(null);
+  // List/detail responses only carry a masked token (N9); fetch the real one
+  // for the selected channel to build the export URLs.
+  const [exportToken, setExportToken] = useState<string | null>(null);
+  useEffect(() => {
+    setExportToken(null);
+    if (!property || !selectedChannel?.ical_export_token) return;
+    let cancelled = false;
+    api
+      .get<{ token: string | null }>(
+        `/properties/${property.id}/channels/${selectedChannel.id}/ical-export-token`,
+      )
+      .then((r) => { if (!cancelled) setExportToken(r?.token ?? null); })
+      .catch(() => { /* viewer without CHANNELS_MANAGE: URLs stay hidden */ });
+    return () => { cancelled = true; };
+  }, [property, selectedChannel?.id, selectedChannel?.ical_export_token]);
   const [syncLogs, setSyncLogs] = useState<SyncLog[]>([]);
   const [syncing, setSyncing] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
@@ -290,13 +306,22 @@ export default function ChannelsPage() {
             Connect to OTAs and manage availability across all your channels
           </p>
         </div>
-        <button
-          onClick={() => setShowCreate(true)}
-          className="flex items-center gap-2 px-4 py-2 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark transition"
-        >
-          <Plus className="w-4 h-4" />
-          Add Channel
-        </button>
+        <div className="flex items-center gap-2">
+          <a
+            href="/dashboard/channels/channex"
+            className="flex items-center gap-2 px-4 py-2 border border-border rounded-lg text-sm font-medium hover:bg-slate-50 transition"
+          >
+            <ExternalLink className="w-4 h-4" />
+            Channex Setup
+          </a>
+          <button
+            onClick={() => setShowCreate(true)}
+            className="flex items-center gap-2 px-4 py-2 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-dark transition"
+          >
+            <Plus className="w-4 h-4" />
+            Add Channel
+          </button>
+        </div>
       </div>
 
       {/* Summary cards */}
@@ -475,13 +500,13 @@ export default function ChannelsPage() {
                     </div>
                   </div>
                 )}
-                {selectedChannel.ical_export_token && (
+                {exportToken && (
                   <div>
                     <label className="text-xs font-medium text-muted">
                       Export URL (share with OTA)
                     </label>
                     {selectedChannel.mappings?.map((m) => {
-                      const url = `${API_BASE}/public/ical/${selectedChannel.ical_export_token}/${m.room_type_id}`;
+                      const url = `${API_BASE}/public/ical/${exportToken}/${m.room_type_id}`;
                       return (
                         <div
                           key={m.id}

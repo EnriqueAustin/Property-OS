@@ -48,3 +48,32 @@ export function safeUrl(value: string | null | undefined): string {
   if (!allowed.includes(parsed.protocol)) return '#';
   return escapeHtml(parsed.toString());
 }
+
+/**
+ * Reduce user-supplied text to plain text by removing tags and angle brackets.
+ * Used for guest-entered review comments, which are rendered as plain text
+ * (UAT T08-F12).
+ */
+export function stripHtml(value: string | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[<>]/g, '')
+    .trim();
+}
+
+/**
+ * Conservative sanitiser for owner-authored email-template HTML: drops
+ * script/style/iframe/object/embed blocks, inline event handlers and
+ * javascript:/data: URLs. Not a general-purpose sanitiser, but enough to stop
+ * stored markup from executing in mail clients or any preview surface
+ * (UAT T08-F12).
+ */
+export function sanitizeTemplateHtml(value: string): string {
+  return String(value)
+    .replace(/<(script|style|iframe|object|embed|link|meta)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<(script|style|iframe|object|embed|link|meta)\b[^>]*\/?>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(href|src|xlink:href)\s*=\s*("|')\s*(javascript|data|vbscript):[^"']*\2/gi, '$1=$2#$2');
+}

@@ -38,11 +38,16 @@ import {
   Package,
   Landmark,
   Link2,
+  Wallet,
+  Globe,
+  Lock,
+  Download,
 } from 'lucide-react';
 import { useState } from 'react';
 import { useAuth } from '../lib/auth-context';
 import { ThemeToggle } from './theme-toggle';
 
+import { requiredPermissionFor } from '../lib/route-permissions';
 const NAV_ITEMS = [
   { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { href: '/dashboard/calendar', label: 'Calendar', icon: CalendarDays },
@@ -56,6 +61,7 @@ const NAV_ITEMS = [
   { href: '/dashboard/invoices', label: 'Invoices', icon: FileText },
   { href: '/dashboard/financial', label: 'Financial', icon: Coins },
   { href: '/dashboard/channels', label: 'Channels', icon: Radio },
+  { href: '/dashboard/channels/channex', label: 'Channel Manager', icon: Globe },
   { href: '/dashboard/rate-parity', label: 'Rate Parity', icon: Scale },
   { href: '/dashboard/pricing', label: 'Pricing Rules', icon: Zap },
   { href: '/dashboard/promo-codes', label: 'Promo Codes', icon: Tag },
@@ -72,6 +78,9 @@ const NAV_ITEMS = [
   { href: '/dashboard/tourism-levy', label: 'Tourism Levy', icon: Landmark },
   { href: '/dashboard/accounting', label: 'Accounting', icon: Link2 },
   { href: '/dashboard/privacy', label: 'Data Privacy', icon: Shield },
+  { href: '/dashboard/data-export', label: 'Data Export', icon: Download },
+  { href: '/dashboard/security', label: 'Security', icon: Lock },
+  { href: '/dashboard/billing', label: 'Billing', icon: Wallet },
   { href: '/dashboard/settings', label: 'Settings', icon: Settings },
 ];
 
@@ -84,7 +93,13 @@ const BOTTOM_NAV_ITEMS = [
 
 export function Sidebar() {
   const pathname = usePathname();
-  const { user, property, logout } = useAuth();
+  const { user, property, logout, can, permissionsLoading } = useAuth();
+  const visible = (href: string) => {
+    if (permissionsLoading) return false;
+    const req = requiredPermissionFor(href.split('?')[0] ?? href);
+    return !req || can(req);
+  };
+  const navItems = NAV_ITEMS.filter((i) => visible(i.href));
   const [open, setOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
 
@@ -122,7 +137,7 @@ export function Sidebar() {
 
         {/* Nav */}
         <nav className="flex-1 py-4 overflow-y-auto">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const active = isActive(item.href);
             return (
               <Link
@@ -163,7 +178,7 @@ export function Sidebar() {
       {/* Mobile bottom navigation — visible only below sm breakpoint */}
       <nav className="fixed bottom-0 left-0 right-0 z-50 bg-white border-t border-border sm:hidden">
         <div className="flex items-center justify-around h-16">
-          {BOTTOM_NAV_ITEMS.map((item) => {
+          {BOTTOM_NAV_ITEMS.filter((i) => visible(i.href)).map((item) => {
             const active = item.href === '/dashboard'
               ? pathname === '/dashboard'
               : isActive(item.href);
@@ -213,7 +228,7 @@ export function Sidebar() {
                 <ThemeToggle />
               </div>
               <div className="grid grid-cols-4 gap-4">
-                {NAV_ITEMS.filter(
+                {navItems.filter(
                   (item) => !BOTTOM_NAV_ITEMS.some((b) => b.href === item.href),
                 ).map((item) => {
                   const active = isActive(item.href);

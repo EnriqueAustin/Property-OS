@@ -13,6 +13,7 @@ import {
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
+import { PlanLimit } from '../billing/decorators/plan-limit.decorator';
 import { StaffService } from './staff.service';
 import { InviteStaffDto, UpdateStaffRoleDto, UpdateStaffPermissionsDto } from './dto/staff.dto';
 
@@ -35,6 +36,7 @@ export class StaffController {
 
   @Post()
   @RequirePermission(Permission.STAFF_MANAGE)
+  @PlanLimit('staff')
   invite(
     @Request() req,
     @Param('propertyId', ParseUUIDPipe) propertyId: string,

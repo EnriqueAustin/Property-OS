@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { OnEvent } from '@nestjs/event-emitter';
 import { Repository } from 'typeorm';
@@ -13,8 +13,15 @@ import { NotificationSettings } from './entities/notification-settings.entity';
 import { UpdateNotificationSettingsDto } from './dto/notification-settings.dto';
 import { Booking } from '../bookings/entities/booking.entity';
 import { Property } from '../properties/entities/property.entity';
+import {
+  GuestConsent,
+  ConsentType,
+  ConsentStatus,
+} from '../guests/entities/guest-consent.entity';
+import type { WhatsappStatusUpdate } from './whatsapp-webhook.controller';
 import { EmailProvider } from './providers/email.provider';
 import { WhatsappProvider } from './providers/whatsapp.provider';
+import { EmailTemplatesService } from './email-templates.service';
 import {
   BookingTemplateData,
   bookingConfirmationEmail,
@@ -22,7 +29,10 @@ import {
   bookingModifiedEmail,
   newBookingAlertEmail,
   paymentReceivedEmail,
+  invoiceEmail,
 } from './templates/email.templates';
+import { AlertsService } from '../alerts/alerts.service';
+import { AlertSeverity, AlertType } from '../alerts/entities/smart-alert.entity';
 import { escapeHtml } from './templates/html-escape.util';
 import {
   BOOKING_EVENTS,
@@ -34,6 +44,9 @@ import {
   PAYMENT_EVENTS,
   PaymentCompletedEvent,
 } from '../payments/events/payment.events';
+
+/** Delay between re-reads while waiting for the emitter's transaction to commit. */
+const BOOKING_VISIBILITY_RETRY_MS = 500;
 
 @Injectable()
 export class NotificationsService {
@@ -48,37 +61,205 @@ export class NotificationsService {
     private bookingsRepo: Repository<Booking>,
     @InjectRepository(Property)
     private propertiesRepo: Repository<Property>,
+    @InjectRepository(GuestConsent)
+    private consentRepo: Repository<GuestConsent>,
     private emailProvider: EmailProvider,
     private whatsappProvider: WhatsappProvider,
+    private emailTemplates: EmailTemplatesService,
+    private alerts: AlertsService,
   ) {}
+
+  /**
+   * POPIA consent gate for marketing-type WhatsApp messages. Transactional
+   * messages (booking confirmation, payment, check-in info) are operationally
+   * necessary and don't require marketing consent — only call this before
+   * sending a marketing message. Returns true only when the guest has an
+   * active MARKETING_WHATSAPP consent for the property.
+   */
+  async hasWhatsappMarketingConsent(propertyId: string, guestId?: string): Promise<boolean> {
+    if (!guestId) return false;
+    const consent = await this.consentRepo.findOne({
+      where: {
+        property_id: propertyId,
+        guest_id: guestId,
+        consent_type: ConsentType.MARKETING_WHATSAPP,
+        status: ConsentStatus.GRANTED,
+      },
+    });
+    return !!consent;
+  }
+
+  /**
+   * Apply WhatsApp delivery-status callbacks (from the Cloud API webhook) to
+   * the notifications they refer to, matched by provider_ref (the wamid).
+   */
+  async applyWhatsappStatuses(updates: WhatsappStatusUpdate[]): Promise<void> {
+    const map: Record<string, NotificationStatus> = {
+      sent: NotificationStatus.SENT,
+      delivered: NotificationStatus.DELIVERED,
+      read: NotificationStatus.DELIVERED,
+      failed: NotificationStatus.FAILED,
+    };
+
+    for (const update of updates) {
+      const notification = await this.notificationsRepo.findOne({
+        where: { provider_ref: update.id, channel: NotificationChannel.WHATSAPP },
+      });
+      if (!notification) continue;
+
+      const mapped = map[update.status];
+      if (!mapped) continue;
+
+      // Don't regress a DELIVERED notification back to SENT on out-of-order callbacks.
+      if (
+        notification.status === NotificationStatus.DELIVERED &&
+        mapped === NotificationStatus.SENT
+      ) {
+        continue;
+      }
+
+      notification.status = mapped;
+      if (mapped === NotificationStatus.FAILED && update.errorMessage) {
+        notification.error_message = update.errorMessage;
+      }
+      await this.notificationsRepo.save(notification);
+    }
+  }
 
   // -- Event listeners ---------------------------------------------------------
 
+  // Listeners only trust the booking id from the payload and always re-load the
+  // booking from the database, so they tolerate both the event-class shape
+  // ({ bookingId, ... }) and a legacy { booking } shape (UAT T08-F1).
+  private bookingIdOf(event: any): string | undefined {
+    return event?.bookingId ?? event?.booking?.id ?? event?.id;
+  }
+
+  /**
+   * Runs a notification trigger for an event. If the booking is not yet
+   * visible (event emitted before the emitter's transaction committed) it
+   * retries a couple of times, then logs instead of throwing from an async
+   * listener.
+   */
+  private async runForEvent(label: string, event: any, fn: (bookingId: string) => Promise<void>) {
+    const bookingId = this.bookingIdOf(event);
+    if (!bookingId) {
+      this.logger.warn(`${label} event without a booking id; ignoring`);
+      return;
+    }
+    this.logger.log(`Handling ${label} event for ${bookingId}`);
+    const attempts = 3;
+    for (let i = 1; i <= attempts; i++) {
+      try {
+        await fn(bookingId);
+        return;
+      } catch (err: any) {
+        if (err instanceof NotFoundException && i < attempts) {
+          await new Promise((r) => setTimeout(r, BOOKING_VISIBILITY_RETRY_MS));
+          continue;
+        }
+        this.logger.error(`${label} notification failed for ${bookingId}: ${err?.message ?? err}`);
+        return;
+      }
+    }
+  }
+
   @OnEvent(BOOKING_EVENTS.CREATED)
   async handleBookingCreated(event: BookingCreatedEvent) {
-    this.logger.log(`Handling booking.created event for ${event.bookingId}`);
-    await this.onBookingCreated(event.bookingId);
+    await this.runForEvent('booking.created', event, (id) => this.onBookingCreated(id));
   }
 
   @OnEvent(BOOKING_EVENTS.CANCELLED)
   async handleBookingCancelled(event: BookingCancelledEvent) {
-    this.logger.log(`Handling booking.cancelled event for ${event.bookingId}`);
-    await this.onBookingCancelled(event.bookingId, event.reason);
+    await this.runForEvent('booking.cancelled', event, (id) =>
+      this.onBookingCancelled(id, (event as any)?.reason),
+    );
   }
 
   @OnEvent(BOOKING_EVENTS.MODIFIED)
   async handleBookingModified(event: BookingModifiedEvent) {
-    this.logger.log(`Handling booking.modified event for ${event.bookingId}`);
-    await this.onBookingModified(event.bookingId, event.changes);
+    await this.runForEvent('booking.modified', event, (id) =>
+      this.onBookingModified(id, (event as any)?.changes ?? {}),
+    );
   }
 
   @OnEvent(PAYMENT_EVENTS.COMPLETED)
   async handlePaymentCompleted(event: PaymentCompletedEvent) {
-    this.logger.log(`Handling payment.completed event for booking ${event.bookingId}`);
-    await this.onPaymentReceived(event.bookingId, event.amount, event.method);
+    await this.runForEvent('payment.completed', event, (id) =>
+      this.onPaymentReceived(id, Number((event as any)?.amount ?? 0), String((event as any)?.method ?? '')),
+    );
+  }
+
+  @OnEvent(PAYMENT_EVENTS.INVOICE_SEND_REQUESTED)
+  async handleInvoiceSendRequested(event: any) {
+    try {
+      if (!event?.toEmail || !event?.propertyId) {
+        this.logger.warn('invoice.send_requested without recipient/property; ignoring');
+        return;
+      }
+      const data = {
+        guestName: event.guestName || 'Guest',
+        propertyName: event.propertyName || '',
+        invoiceNumber: event.invoiceNumber,
+        total: Number(event.total ?? 0).toFixed(2),
+        currency: event.currency || 'ZAR',
+        dueDate: event.dueDate ? String(event.dueDate).slice(0, 10) : '',
+      };
+      const { subject, html } = await this.renderEmail(
+        event.propertyId,
+        NotificationTemplate.INVOICE,
+        data,
+        invoiceEmail(data),
+      );
+      await this.sendEmail(
+        event.propertyId,
+        event.bookingId,
+        NotificationTemplate.INVOICE,
+        RecipientType.GUEST,
+        event.toEmail,
+        subject,
+        html,
+      );
+    } catch (err: any) {
+      this.logger.error(`Invoice email failed: ${err?.message ?? err}`);
+    }
+  }
+
+  @OnEvent(PAYMENT_EVENTS.INVOICE_FAILED)
+  async handleInvoiceFailed(event: any) {
+    if (!event?.propertyId) return;
+    try {
+      await this.alerts.raiseAlert(event.propertyId, AlertType.INVOICE_FAILED, {
+        title: 'Invoice generation failed',
+        message: `An invoice could not be generated${event.bookingId ? ` for booking ${event.bookingId}` : ''}: ${event.reason ?? 'unknown reason'}`,
+        severity: AlertSeverity.WARNING,
+        metadata: { bookingId: event.bookingId, invoiceId: event.invoiceId, reason: event.reason },
+        suggestedAction: 'Open the booking and generate the invoice manually.',
+      }, event.invoiceId ?? event.bookingId ?? null);
+    } catch (err: any) {
+      this.logger.error(`Invoice-failed alert error: ${err?.message ?? err}`);
+    }
   }
 
   // -- High-level event triggers ----------------------------------------------
+
+  /**
+   * B22: per-event toggles. With no settings row the entity defaults apply
+   * (emails on, WhatsApp off).
+   */
+  async getEventToggles(propertyId: string): Promise<Pick<NotificationSettings,
+    'email_booking_confirmation' | 'email_cancellation' | 'email_payment_received' |
+    'email_owner_new_booking' | 'whatsapp_booking_confirmation' | 'whatsapp_owner_new_booking'>> {
+    const s = await this.settingsRepo.findOne({ where: { property_id: propertyId } });
+    return {
+      email_booking_confirmation: s?.email_booking_confirmation ?? true,
+      email_cancellation: s?.email_cancellation ?? true,
+      email_payment_received: s?.email_payment_received ?? true,
+      email_owner_new_booking: s?.email_owner_new_booking ?? true,
+      whatsapp_booking_confirmation: s?.whatsapp_booking_confirmation ?? false,
+      whatsapp_owner_new_booking: s?.whatsapp_owner_new_booking ?? false,
+    };
+  }
 
   async onBookingCreated(bookingId: string) {
     const booking = await this.loadBooking(bookingId);
@@ -86,10 +267,16 @@ export class NotificationsService {
     if (!property) return;
 
     const templateData = this.buildTemplateData(booking, property);
+    const toggles = await this.getEventToggles(property.id);
 
     // Email to guest
-    if (booking.guest?.email) {
-      const { subject, html } = bookingConfirmationEmail(templateData);
+    if (booking.guest?.email && toggles.email_booking_confirmation) {
+      const { subject, html } = await this.renderEmail(
+        property.id,
+        NotificationTemplate.BOOKING_CONFIRMATION,
+        templateData,
+        bookingConfirmationEmail(templateData),
+      );
       await this.sendEmail(
         property.id,
         booking.id,
@@ -102,7 +289,7 @@ export class NotificationsService {
     }
 
     // WhatsApp to guest
-    if (booking.guest?.phone) {
+    if (booking.guest?.phone && toggles.whatsapp_booking_confirmation) {
       await this.sendWhatsapp(
         property.id,
         booking.id,
@@ -121,12 +308,18 @@ export class NotificationsService {
     }
 
     // Email alert to owner
-    if (property.email) {
-      const { subject, html } = newBookingAlertEmail({
+    if (property.email && toggles.email_owner_new_booking) {
+      const alertData = {
         ...templateData,
         guestEmail: booking.guest?.email,
         guestPhone: booking.guest?.phone,
-      });
+      };
+      const { subject, html } = await this.renderEmail(
+        property.id,
+        NotificationTemplate.NEW_BOOKING_ALERT,
+        alertData,
+        newBookingAlertEmail(alertData),
+      );
       await this.sendEmail(
         property.id,
         booking.id,
@@ -145,9 +338,16 @@ export class NotificationsService {
     if (!property) return;
 
     const templateData = this.buildTemplateData(booking, property);
+    const toggles = await this.getEventToggles(property.id);
 
-    if (booking.guest?.email) {
-      const { subject, html } = bookingCancellationEmail({ ...templateData, reason });
+    if (booking.guest?.email && toggles.email_cancellation) {
+      const cancelData = { ...templateData, reason };
+      const { subject, html } = await this.renderEmail(
+        property.id,
+        NotificationTemplate.BOOKING_CANCELLATION,
+        cancelData,
+        bookingCancellationEmail(cancelData),
+      );
       await this.sendEmail(
         property.id,
         booking.id,
@@ -199,8 +399,15 @@ export class NotificationsService {
       })
       .join('');
 
+    const modifiedData = { ...templateData, changes: changesHtml };
     if (booking.guest?.email) {
-      const { subject, html } = bookingModifiedEmail({ ...templateData, changes: changesHtml });
+      const { subject, html } = await this.renderEmail(
+        property.id,
+        NotificationTemplate.BOOKING_MODIFIED,
+        modifiedData,
+        bookingModifiedEmail(modifiedData),
+        ['changes'],
+      );
       await this.sendEmail(
         property.id,
         booking.id,
@@ -213,7 +420,13 @@ export class NotificationsService {
     }
 
     if (property.email) {
-      const { subject, html } = bookingModifiedEmail({ ...templateData, changes: changesHtml });
+      const { html } = await this.renderEmail(
+        property.id,
+        NotificationTemplate.BOOKING_MODIFIED,
+        modifiedData,
+        bookingModifiedEmail(modifiedData),
+        ['changes'],
+      );
       await this.sendEmail(
         property.id,
         booking.id,
@@ -232,13 +445,20 @@ export class NotificationsService {
     if (!property) return;
 
     const templateData = this.buildTemplateData(booking, property);
+    const toggles = await this.getEventToggles(property.id);
 
-    if (booking.guest?.email) {
-      const { subject, html } = paymentReceivedEmail({
+    if (booking.guest?.email && toggles.email_payment_received) {
+      const paymentData = {
         ...templateData,
         amountPaid: amount.toFixed(2),
         paymentMethod: method,
-      });
+      };
+      const { subject, html } = await this.renderEmail(
+        property.id,
+        NotificationTemplate.PAYMENT_RECEIVED,
+        paymentData,
+        paymentReceivedEmail(paymentData),
+      );
       await this.sendEmail(
         property.id,
         booking.id,
@@ -293,6 +513,32 @@ export class NotificationsService {
     });
     if (!notification) throw new NotFoundException('Notification not found');
 
+    if (notification.channel === NotificationChannel.WHATSAPP) {
+      if (!notification.recipient_phone) {
+        throw new BadRequestException('Cannot resend: this notification has no recipient phone number');
+      }
+      let templateParams: Record<string, string> = {};
+      try {
+        templateParams = JSON.parse(notification.body || '{}');
+      } catch {
+        throw new BadRequestException('Cannot resend: stored WhatsApp parameters are unreadable');
+      }
+      const result = await this.whatsappProvider.send({
+        to: notification.recipient_phone,
+        templateName: notification.subject || '',
+        templateParams,
+      });
+      notification.status = result.success ? NotificationStatus.SENT : NotificationStatus.FAILED;
+      notification.sent_at = result.success ? new Date() : notification.sent_at;
+      notification.error_message = result.error ?? (null as any);
+      notification.provider_ref = result.providerRef || notification.provider_ref;
+      return this.notificationsRepo.save(notification);
+    }
+
+    if (notification.channel !== NotificationChannel.EMAIL || !notification.recipient_email) {
+      throw new BadRequestException('Cannot resend: unsupported channel or no recipient');
+    }
+
     if (notification.channel === NotificationChannel.EMAIL && notification.recipient_email) {
       const result = await this.emailProvider.send({
         to: notification.recipient_email,
@@ -310,9 +556,39 @@ export class NotificationsService {
 
   // -- Internal send helpers --------------------------------------------------
 
+  /** Booking-less email (notifications.booking_id is nullable). */
+  async sendStandaloneEmail(
+    propertyId: string,
+    template: NotificationTemplate,
+    recipientType: RecipientType,
+    to: string,
+    subject: string,
+    html: string,
+  ) {
+    return this.sendEmail(propertyId, null, template, recipientType, to, subject, html);
+  }
+
+  /**
+   * True when a guest of the property with this email has withdrawn
+   * marketing-email consent (used to suppress recovery/marketing mail).
+   */
+  async hasOptedOutOfMarketingEmail(propertyId: string, email: string): Promise<boolean> {
+    const rows = await this.consentRepo.query(
+      `SELECT 1 FROM guest_consents c
+         JOIN guests g ON g.id = c.guest_id
+        WHERE c.property_id = $1
+          AND lower(g.email) = lower($2)
+          AND c.consent_type = $3
+          AND c.status = $4
+        LIMIT 1`,
+      [propertyId, email, ConsentType.MARKETING_EMAIL, ConsentStatus.WITHDRAWN],
+    );
+    return Array.isArray(rows) && rows.length > 0;
+  }
+
   private async sendEmail(
     propertyId: string,
-    bookingId: string,
+    bookingId: string | null,
     template: NotificationTemplate,
     recipientType: RecipientType,
     to: string,
@@ -321,7 +597,7 @@ export class NotificationsService {
   ) {
     const notification = this.notificationsRepo.create({
       property_id: propertyId,
-      booking_id: bookingId,
+      booking_id: bookingId as any,
       channel: NotificationChannel.EMAIL,
       template,
       recipient_type: recipientType,
@@ -407,7 +683,33 @@ export class NotificationsService {
   ): Promise<NotificationSettings> {
     let settings = await this.getSettings(propertyId);
     Object.assign(settings, dto);
-    return this.settingsRepo.save(settings);
+    await this.settingsRepo.save(settings);
+    // Re-read so the response reflects every stored column (UAT T08-F10).
+    return this.getSettings(propertyId);
+  }
+
+  /**
+   * Render an email for a property: uses the property's active custom template
+   * for this type when one exists, otherwise the built-in template
+   * (UAT T08-F2 / H12).
+   */
+  private async renderEmail(
+    propertyId: string,
+    type: NotificationTemplate,
+    data: Record<string, any>,
+    fallback: { subject: string; html: string },
+    rawVariables: string[] = [],
+  ): Promise<{ subject: string; html: string }> {
+    const variables: Record<string, string> = {};
+    for (const [k, v] of Object.entries(data)) {
+      variables[k] = v === null || v === undefined ? '' : String(v);
+    }
+    try {
+      return await this.emailTemplates.renderTemplate(propertyId, type, variables, fallback, rawVariables);
+    } catch (err: any) {
+      this.logger.warn(`Custom template render failed for ${type}: ${err?.message ?? err}`);
+      return fallback;
+    }
   }
 
   private async loadBooking(bookingId: string): Promise<Booking> {

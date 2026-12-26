@@ -26,6 +26,11 @@ export enum NotificationTemplate {
   PRE_ARRIVAL = 'pre_arrival',
   CHECK_IN_INSTRUCTIONS = 'check_in_instructions',
   POST_STAY_REVIEW = 'post_stay_review',
+  INVOICE = 'invoice',
+  /** Smart alert copied to the owner by email (B22, AlertSettings.email_alerts). */
+  SMART_ALERT = 'smart_alert',
+  /** "Complete your booking" mail for an abandoned widget session (B20). */
+  ABANDONED_BOOKING_RECOVERY = 'abandoned_booking_recovery',
 }
 
 export enum RecipientType {

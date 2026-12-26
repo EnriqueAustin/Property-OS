@@ -14,12 +14,13 @@ interface Refund {
   reason_details: string | null;
   created_at: string;
   completed_at: string | null;
+  requested_by?: string | null;
   booking: { reference_number: string } | null;
   original_payment: { amount: number; provider: string } | null;
 }
 
 export default function RefundsPage() {
-  const { property } = useAuth();
+  const { property, user } = useAuth();
   const [refunds, setRefunds] = useState<Refund[]>([]);
   const [meta, setMeta] = useState({ page: 1, totalPages: 1, total: 0 });
   const [loading, setLoading] = useState(true);
@@ -27,6 +28,7 @@ export default function RefundsPage() {
   const [page, setPage] = useState(1);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [fetchError, setFetchError] = useState('');
+  const [capability, setCapability] = useState<{ payfastApiEnabled: boolean; message: string } | null>(null);
 
   const fetchRefunds = () => {
     if (!property) return;
@@ -43,6 +45,13 @@ export default function RefundsPage() {
   };
 
   useEffect(() => { fetchRefunds(); }, [property, page, status]);
+
+  useEffect(() => {
+    if (!property) return;
+    api.get<{ payfastApiEnabled: boolean; message: string }>(`/properties/${property.id}/refunds/capability`)
+      .then(setCapability)
+      .catch(() => setCapability(null));
+  }, [property]);
 
   const handleAction = async (refundId: string, action: 'approve' | 'reject' | 'process') => {
     if (!property) return;
@@ -82,6 +91,13 @@ export default function RefundsPage() {
       </div>
 
       {fetchError && <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm">{fetchError}</div>}
+
+      {capability && (
+        <div className={`mb-6 p-3 rounded-lg text-sm border ${capability.payfastApiEnabled ? 'bg-accent/10 text-accent border-accent/20' : 'bg-warning/10 text-warning border-warning/20'}`}>
+          <span className="font-medium">{capability.payfastApiEnabled ? 'Automatic PayFast refunds enabled. ' : 'Manual refund mode. '}</span>
+          {capability.message}
+        </div>
+      )}
 
       <div className="mb-6">
         <select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }} className="px-3 py-2 border border-border rounded-lg text-sm">
@@ -136,9 +152,13 @@ export default function RefundsPage() {
                         <>
                           <button
                             onClick={() => handleAction(r.id, 'approve')}
-                            disabled={actionLoading === r.id}
+                            disabled={actionLoading === r.id || (!!user && r.requested_by === user.id)}
                             className="p-1.5 rounded text-accent hover:bg-accent/10 disabled:opacity-40"
-                            title="Approve"
+                            title={
+                              user && r.requested_by === user.id
+                                ? 'Another staff member must approve a refund you requested'
+                                : 'Approve'
+                            }
                           >
                             <CheckCircle size={16} />
                           </button>

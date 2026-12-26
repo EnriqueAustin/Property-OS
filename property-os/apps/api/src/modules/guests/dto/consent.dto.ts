@@ -1,4 +1,8 @@
 import {
+  ArrayNotEmpty,
+  IsArray,
+  IsUrl,
+  MaxLength,
   IsBoolean,
   IsEmail,
   IsEnum,
@@ -9,28 +13,18 @@ import {
 } from 'class-validator';
 import { ConsentType } from '../entities/guest-consent.entity';
 
+// The booking and email come from the guest session, not the body, and public
+// consent never accepts PII fields (UAT T07-F6).
 export class GrantConsentDto {
-  @IsString()
-  referenceNumber: string;
-
-  @IsEmail()
-  email: string;
-
+  @IsArray()
+  @ArrayNotEmpty()
   @IsEnum(ConsentType, { each: true })
   consentTypes: ConsentType[];
-
-  @IsOptional()
-  @IsString()
-  idNumber?: string;
 }
 
 export class WithdrawConsentDto {
-  @IsString()
-  referenceNumber: string;
-
-  @IsEmail()
-  email: string;
-
+  @IsArray()
+  @ArrayNotEmpty()
   @IsEnum(ConsentType, { each: true })
   consentTypes: ConsentType[];
 }
@@ -77,7 +71,8 @@ export class UpdateRetentionSettingsDto {
   autoAnonymizeExpired?: boolean;
 
   @IsOptional()
-  @IsString()
+  @IsUrl({ protocols: ['http', 'https'], require_protocol: true })
+  @MaxLength(2048)
   privacyPolicyUrl?: string;
 
   @IsOptional()

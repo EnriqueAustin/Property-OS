@@ -1,0 +1,82 @@
+# Production-ish compose for PropertyOS (audit P1).
+#
+# Postgres is intentionally NOT defined here: production uses a managed Postgres
+# with automated backups + PITR (see docs/DEPLOYMENT.md). Point DB_HOST at that
+# managed instance. There is no pgAdmin and there are NO default passwords —
+# every secret comes from an env file that is never committed:
+#
+#   cp apps/api/.env.example .env.prod   # then fill in real secrets
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+#
+# Run migrations as a one-off release step before/at deploy:
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod \
+#     run --rm api npm run migration:run:prod
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    image: propertyos-api:latest
+    restart: unless-stopped
+    env_file:
+      - .env.prod
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      # Redis runs in-compose; override to a managed Redis by changing these.
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+    ports:
+      - "3001:3001"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/health/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        # Public API URL baked into the client bundle at build time.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+    image: propertyos-web:latest
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Persist to disk. NOTE: no port is published, so Redis is only reachable on
+    # the internal compose network. For a managed Redis with AUTH/TLS instead,
+    # point REDIS_HOST/REDIS_PORT (and add REDIS_PASSWORD support in the client —
+    # see docs/DEPLOYMENT.md) at it and drop this service.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  redis_data:

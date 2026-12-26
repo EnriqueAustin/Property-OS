@@ -12,13 +12,14 @@ import { Property } from './property.entity';
 import { User } from '../../users/entities/user.entity';
 import {
   Permission,
-  DEFAULT_PERMISSIONS,
+  getRoleDefaultPermissions,
 } from '../../../common/permissions/permissions.enum';
 
 export enum PropertyUserRole {
   OWNER = 'owner',
   MANAGER = 'manager',
   STAFF = 'staff',
+  HOUSEKEEPING = 'housekeeping',
 }
 
 @Entity('property_users')
@@ -55,15 +56,22 @@ export class PropertyUser {
   @JoinColumn({ name: 'user_id' })
   user: User;
 
-  hasPermission(permission: Permission): boolean {
-    if (this.role === PropertyUserRole.OWNER) return true;
-    return Array.isArray(this.permissions) && this.permissions.includes(permission);
-  }
-
+  /**
+   * Effective permissions: the role's defaults when no explicit permissions
+   * are stored, otherwise the explicit list (override). Owners always get all.
+   */
   getEffectivePermissions(): Permission[] {
     if (this.role === PropertyUserRole.OWNER) {
-      return [...DEFAULT_PERMISSIONS.owner];
+      return getRoleDefaultPermissions(PropertyUserRole.OWNER);
     }
-    return Array.isArray(this.permissions) ? this.permissions : [];
+    if (Array.isArray(this.permissions) && this.permissions.length > 0) {
+      return [...this.permissions];
+    }
+    return getRoleDefaultPermissions(this.role);
+  }
+
+  hasPermission(permission: Permission): boolean {
+    if (this.role === PropertyUserRole.OWNER) return true;
+    return this.getEffectivePermissions().includes(permission);
   }
 }

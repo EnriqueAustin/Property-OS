@@ -14,6 +14,7 @@ import { RatePlansService } from './rate-plans.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
+import { CreateRatePlanDto, UpdateRatePlanDto } from './dto/rate-plan.dto';
 
 @Controller('properties/:propertyId/rate-plans')
 @UseGuards(PropertyGuard)
@@ -42,7 +43,7 @@ export class RatePlansController {
   @RequirePermission(Permission.INVENTORY_MANAGE)
   create(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
-    @Body() body: any,
+    @Body() body: CreateRatePlanDto,
   ) {
     return this.ratePlans.create(propertyId, body);
   }
@@ -52,7 +53,7 @@ export class RatePlansController {
   update(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Param('ratePlanId', new ParseUUIDPipe()) ratePlanId: string,
-    @Body() body: any,
+    @Body() body: UpdateRatePlanDto,
   ) {
     return this.ratePlans.update(propertyId, ratePlanId, body);
   }

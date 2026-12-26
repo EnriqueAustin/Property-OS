@@ -11,7 +11,6 @@ import { ChannelType } from '../entities/channel.entity';
 import { IsSafeUrl } from '../../../common/security/safe-fetch';
 
 export class CreateChannelDto {
-  propertyId: string;
 
   @IsEnum(ChannelType)
   type: ChannelType;

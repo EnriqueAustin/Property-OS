@@ -9,10 +9,8 @@ import {
   Post,
   Query,
   Req,
-  Res,
   UseGuards,
 } from '@nestjs/common';
-import type { Response } from 'express';
 import { ConfigService } from '@nestjs/config';
 import { AccountingService } from './accounting.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
@@ -36,6 +34,17 @@ export class AccountingController {
     return req.user?.userId ?? req.user?.sub;
   }
 
+  /**
+   * The provider sends the browser back to this web page (C5). The page reads
+   * code/state, calls the callback endpoint below with the session cookie and
+   * then routes to /dashboard/accounting with a status message. Must match the
+   * redirect URI registered with each provider.
+   */
+  private oauthRedirectUri(): string {
+    const frontendUrl = this.config.get<string>('FRONTEND_URL', 'http://localhost:3000');
+    return `${frontendUrl.replace(/\/+$/, '')}/dashboard/accounting/callback`;
+  }
+
   @Post('connections')
   @RequirePermission(Permission.ACCOUNTING_MANAGE)
   async connect(
@@ -43,12 +52,10 @@ export class AccountingController {
     @Body() dto: ConnectAccountingDto,
     @Req() req: any,
   ) {
-    const frontendUrl = this.config.get<string>('FRONTEND_URL', 'http://localhost:3000');
-    const redirectUri = `${frontendUrl}/settings/accounting/callback`;
     return this.accountingService.initiateConnection(
       propertyId,
       dto.providerType,
-      redirectUri,
+      this.oauthRedirectUri(),
       this.userId(req),
     );
   }
@@ -77,24 +84,23 @@ export class AccountingController {
     @Param('connectionId', new ParseUUIDPipe()) connectionId: string,
     @Query() query: OAuthCallbackDto,
     @Req() req: any,
-    @Res() res: Response,
   ) {
-    const frontendUrl = this.config.get<string>('FRONTEND_URL', 'http://localhost:3000');
-    const redirectUri = `${frontendUrl}/settings/accounting/callback`;
-
-    try {
-      await this.accountingService.handleOAuthCallback(
-        connectionId,
-        query.code,
-        redirectUri,
-        propertyId,
-        query.state,
-        this.userId(req),
-      );
-      res.redirect(`${frontendUrl}/settings/accounting?connected=true`);
-    } catch (err: any) {
-      res.redirect(`${frontendUrl}/settings/accounting?error=${encodeURIComponent(err.message)}`);
-    }
+    // Called by the web callback page (apps/web/app/dashboard/accounting/callback)
+    // via fetch; it returns JSON and the page does the final navigation.
+    const conn = await this.accountingService.handleOAuthCallback(
+      connectionId,
+      query.code,
+      this.oauthRedirectUri(),
+      propertyId,
+      query.state,
+      this.userId(req),
+    );
+    return {
+      connected: true,
+      connectionId: conn.id,
+      providerType: conn.provider_type,
+      organisationName: conn.organisation_name ?? null,
+    };
   }
 
   @Patch('connections/:connectionId/settings')
@@ -132,9 +138,9 @@ export class AccountingController {
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Param('connectionId', new ParseUUIDPipe()) connectionId: string,
   ) {
-    // Ensure the connection belongs to this property before acknowledging.
-    await this.accountingService.getConnectionDetail(connectionId, propertyId);
-    return { message: 'Manual sync triggered. Check sync logs for results.' };
+    // B21: actually push unsynced invoices/payments for this connection.
+    const result = await this.accountingService.manualSync(connectionId, propertyId);
+    return { message: 'Manual sync complete', ...result };
   }
 
   @Post('connections/:connectionId/sync/invoice/:invoiceId')

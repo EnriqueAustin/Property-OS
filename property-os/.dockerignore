@@ -1,0 +1,25 @@
+# Keep build contexts small and avoid leaking local state/secrets into images.
+**/node_modules
+**/dist
+**/.next
+**/.turbo
+**/coverage
+**/.git
+**/.github
+**/.gitignore
+**/.codex-logs
+
+# Local env / secrets — never copy into an image.
+**/.env
+**/.env.*
+!**/.env.example
+
+# Editor / OS cruft
+**/.DS_Store
+**/*.log
+**/npm-debug.log*
+
+# Docs and test artifacts not needed at runtime
+**/*.md
+**/.vscode
+**/.idea

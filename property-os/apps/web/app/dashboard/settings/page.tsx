@@ -91,7 +91,7 @@ export default function SettingsPage() {
           check_out_time: p.check_out_time || '10:00',
           min_stay_nights: p.min_stay_nights || 1,
           deposit_required: p.deposit_required || false,
-          deposit_percentage: p.deposit_percentage || 0,
+          deposit_percentage: Number(p.deposit_percentage) || 0,
           booking_mode: p.booking_mode || 'hotel',
           cancellation_policy: p.cancellation_policy || '',
           google_analytics_id: p.google_analytics_id || '',
@@ -154,7 +154,30 @@ export default function SettingsPage() {
     if (!property) return;
     setSaving(true);
     try {
-      await api.patch(`/properties/${property.id}`, propForm);
+      // Only send keys UpdatePropertyDto accepts (forbidNonWhitelisted), with
+      // types the validators expect. decimal columns come back as strings, and
+      // IsEmail/Matches reject '' — so coerce numbers and null out empties.
+      const f = propForm;
+      const payload = {
+        name: f.name.trim(),
+        description: f.description,
+        email: f.email.trim() || null,
+        phone: f.phone.trim() || null,
+        check_in_time: f.check_in_time || undefined,
+        check_out_time: f.check_out_time || undefined,
+        min_stay_nights: Math.max(1, Math.round(Number(f.min_stay_nights) || 1)),
+        deposit_required: !!f.deposit_required,
+        deposit_percentage: Number(f.deposit_percentage) || 0,
+        booking_mode: f.booking_mode,
+        cancellation_policy: f.cancellation_policy,
+        google_analytics_id: f.google_analytics_id.trim(),
+        wifi_name: f.wifi_name,
+        wifi_password: f.wifi_password,
+        house_rules: f.house_rules,
+        local_tips: f.local_tips,
+        emergency_contact: f.emergency_contact,
+      };
+      await api.patch(`/properties/${property.id}`, payload);
       setMessage('Property settings saved!');
     } catch (err: any) {
       setMessage(err.message);
@@ -208,7 +231,8 @@ export default function SettingsPage() {
       Array.from(files).forEach((f) => formData.append('files', f));
       const res = await fetch(`${API_BASE}/properties/${property.id}/photos`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${localStorage.getItem('pos_token')}` },
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'propertyos' },
         body: formData,
       });
       if (!res.ok) throw new Error('Upload failed');

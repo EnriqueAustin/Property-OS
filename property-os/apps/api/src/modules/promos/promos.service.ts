@@ -58,6 +58,15 @@ export class PromosService {
 
   async update(propertyId: string, promoId: string, dto: UpdatePromoCodeDto): Promise<PromoCode> {
     const promo = await this.getOne(propertyId, promoId);
+    // Re-check the merged type/value pair: a PATCH may change only one of them.
+    const nextType = dto.discountType ?? promo.discount_type;
+    const nextValue = Number(dto.discountValue ?? promo.discount_value);
+    if (nextType === DiscountType.PERCENTAGE && nextValue > 100) {
+      throw new BadRequestException('Percentage discount cannot exceed 100');
+    }
+    if (nextValue <= 0) {
+      throw new BadRequestException('Discount value must be greater than 0');
+    }
     if (dto.description !== undefined) promo.description = dto.description;
     if (dto.discountType !== undefined) promo.discount_type = dto.discountType;
     if (dto.discountValue !== undefined) promo.discount_value = dto.discountValue;
@@ -125,8 +134,10 @@ export class PromosService {
     if (promo.discount_type === DiscountType.PERCENTAGE) {
       discountAmount = Math.round(totalPrice * (Number(promo.discount_value) / 100) * 100) / 100;
     } else {
-      discountAmount = Math.min(Number(promo.discount_value), totalPrice);
+      discountAmount = Number(promo.discount_value);
     }
+    // Never discount below zero, whatever the stored value is.
+    discountAmount = Math.max(0, Math.min(discountAmount, totalPrice));
 
     promo.usage_count += 1;
     await this.promosRepo.save(promo);

@@ -6,6 +6,7 @@ import { Package, PackagePricingType } from './entities/package.entity';
 import { BookingPackage } from './entities/booking-package.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { Guest } from '../bookings/entities/guest.entity';
+import { FolioItem } from '../frontdesk/entities/folio-item.entity';
 
 const mockRepo = () => ({
   findOne: jest.fn(),
@@ -70,12 +71,14 @@ describe('PackagesService', () => {
   let bookingPackagesRepo: ReturnType<typeof mockRepo>;
   let bookingsRepo: ReturnType<typeof mockRepo>;
   let guestsRepo: ReturnType<typeof mockRepo>;
+  let folioRepo: ReturnType<typeof mockRepo>;
 
   beforeEach(async () => {
     packagesRepo = mockRepo();
     bookingPackagesRepo = mockRepo();
     bookingsRepo = mockRepo();
     guestsRepo = mockRepo();
+    folioRepo = mockRepo();
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -84,6 +87,7 @@ describe('PackagesService', () => {
         { provide: getRepositoryToken(BookingPackage), useValue: bookingPackagesRepo },
         { provide: getRepositoryToken(Booking), useValue: bookingsRepo },
         { provide: getRepositoryToken(Guest), useValue: guestsRepo },
+        { provide: getRepositoryToken(FolioItem), useValue: folioRepo },
       ],
     }).compile();
 
@@ -274,7 +278,7 @@ describe('PackagesService', () => {
 
   describe('addToBookingPublic', () => {
     it('should allow guest to add package by reference and email', async () => {
-      const booking = mockBooking({ guest: { email: 'jane@example.com' } });
+      const booking = mockBooking({ status: 'confirmed' as any, guest: { email: 'jane@example.com' } as any });
       bookingsRepo.findOne.mockResolvedValue(booking);
       packagesRepo.findOne.mockResolvedValue(mockPackage());
       bookingPackagesRepo.save.mockResolvedValue({ id: 'bp-1' });
@@ -282,6 +286,19 @@ describe('PackagesService', () => {
       const result = await service.addToBookingPublic('POS-001', 'jane@example.com', 'pkg-1', 1, 'checkin');
 
       expect(result).toBeDefined();
+      // B9: the add-on is charged through the folio (ledger), linked to the row.
+      expect(folioRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ booking_id: booking.id, notes: 'booking_package:bp-1', is_credit: false }),
+      );
+    });
+
+    it('rejects add-ons on a cancelled booking', async () => {
+      bookingsRepo.findOne.mockResolvedValue(
+        mockBooking({ status: 'cancelled' as any, guest: { email: 'jane@example.com' } as any }),
+      );
+      await expect(
+        service.addToBookingPublic('POS-001', 'jane@example.com', 'pkg-1', 1, 'checkin'),
+      ).rejects.toThrow('active booking');
     });
 
     it('should throw NotFoundException when reference not found', async () => {
@@ -316,6 +333,16 @@ describe('PackagesService', () => {
       await service.removeFromBooking('bp-1', 'prop-1');
 
       expect(bookingPackagesRepo.remove).toHaveBeenCalledWith(bp);
+    });
+
+    it('B9: voids the folio charge posted for the package', async () => {
+      const bp = { id: 'bp-1', booking_id: 'booking-1', property_id: 'prop-1' };
+      bookingPackagesRepo.findOne.mockResolvedValue(bp);
+      const line: any = { id: 'f-1', notes: 'booking_package:bp-1', voided_at: null };
+      folioRepo.findOne.mockResolvedValue(line);
+      await service.removeFromBooking('bp-1', 'prop-1');
+      expect(folioRepo.save).toHaveBeenCalledWith(expect.objectContaining({ id: 'f-1', voided_by: 'system' }));
+      expect(line.voided_at).toBeInstanceOf(Date);
     });
 
     it('should throw NotFoundException when booking package not found', async () => {

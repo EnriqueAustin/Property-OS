@@ -9,8 +9,18 @@ import { AuthService } from './auth.service';
 import { User } from '../users/entities/user.entity';
 import { RefreshToken } from '../users/entities/refresh-token.entity';
 import { EmailProvider } from '../notifications/providers/email.provider';
+import { verify as verifyOtp } from 'otplib';
+import { encrypt } from '../accounting/crypto.util';
 
 jest.mock('bcrypt');
+jest.mock('otplib', () => ({
+  generateSecret: () => 'JBSWY3DPEHPK3PXP',
+  generateURI: () => 'otpauth://totp/PropertyOS:test@example.com?secret=JBSWY3DPEHPK3PXP',
+  verify: jest.fn(),
+}));
+jest.mock('qrcode', () => ({
+  toDataURL: jest.fn().mockResolvedValue('data:image/png;base64,QR'),
+}));
 
 const mockUser = {
   id: 'user-1',
@@ -129,6 +139,7 @@ describe('AuthService', () => {
         password: 'Str0ngP@ss',
         first_name: 'Jane',
         last_name: 'Doe',
+        acceptTerms: true,
       });
 
       expect(result.user.email).toBe('new@example.com');
@@ -145,6 +156,7 @@ describe('AuthService', () => {
           password: 'Str0ngP@ss',
           first_name: 'John',
           last_name: 'Doe',
+          acceptTerms: true,
         }),
       ).rejects.toThrow(ConflictException);
     });
@@ -215,12 +227,11 @@ describe('AuthService', () => {
 
     it('should return existing user found by google_id', async () => {
       mockUsersRepo.findOne.mockResolvedValueOnce(mockUser);
-      mockUsersRepo.update.mockResolvedValue({});
 
       const result = await service.findOrCreateGoogleUser(googleProfile);
 
-      expect(result.user).toBeDefined();
-      expect(result.tokens).toBeDefined();
+      expect(result).toBeDefined();
+      expect(result.id).toBe('user-1');
     });
 
     it('should link google_id to existing email user', async () => {
@@ -228,11 +239,10 @@ describe('AuthService', () => {
         .mockResolvedValueOnce(null) // no google_id match
         .mockResolvedValueOnce({ ...mockUser, google_id: null }); // email match
       mockUsersRepo.save.mockResolvedValue({ ...mockUser, google_id: 'google-123' });
-      mockUsersRepo.update.mockResolvedValue({});
 
       const result = await service.findOrCreateGoogleUser(googleProfile);
 
-      expect(result.user).toBeDefined();
+      expect(result).toBeDefined();
       expect(mockUsersRepo.save).toHaveBeenCalled();
     });
 
@@ -243,16 +253,23 @@ describe('AuthService', () => {
       const newUser = { ...mockUser, id: 'google-user-1', google_id: 'google-123' };
       mockUsersRepo.create.mockReturnValue(newUser);
       mockUsersRepo.save.mockResolvedValue(newUser);
-      mockUsersRepo.update.mockResolvedValue({});
 
       const result = await service.findOrCreateGoogleUser(googleProfile);
 
-      expect(result.user).toBeDefined();
+      expect(result).toBeDefined();
       expect(mockUsersRepo.create).toHaveBeenCalledWith(
         expect.objectContaining({
           google_id: 'google-123',
           email_verified: true,
         }),
+      );
+    });
+
+    it('should reject a suspended user', async () => {
+      mockUsersRepo.findOne.mockResolvedValueOnce({ ...mockUser, suspended_at: new Date() });
+
+      await expect(service.findOrCreateGoogleUser(googleProfile)).rejects.toThrow(
+        UnauthorizedException,
       );
     });
   });
@@ -305,6 +322,181 @@ describe('AuthService', () => {
       expect(result.message).toContain('reset successfully');
       expect(bcrypt.hash).toHaveBeenCalledWith('NewP@ss123', 12);
       // all refresh sessions revoked
+      expect(mockRefreshRepo.update).toHaveBeenCalledWith(
+        expect.objectContaining({ user_id: 'user-1' }),
+        expect.objectContaining({ revoked_at: expect.any(Date) }),
+      );
+    });
+  });
+
+  describe('validateUser (suspension)', () => {
+    it('should reject a suspended account', async () => {
+      mockUsersRepo.findOne.mockResolvedValue({ ...mockUser, suspended_at: new Date() });
+      (bcrypt.compare as jest.Mock).mockResolvedValue(true);
+
+      await expect(service.validateUser('test@example.com', 'password')).rejects.toThrow(
+        UnauthorizedException,
+      );
+    });
+  });
+
+  describe('email verification', () => {
+    it('should verify with a valid, unexpired token', async () => {
+      const user = {
+        ...mockUser,
+        email_verified: false,
+        email_verification_token: 'hashed',
+        email_verification_expires: new Date(Date.now() + 3600_000),
+      };
+      mockUsersRepo.findOne.mockResolvedValue(user);
+      mockUsersRepo.save.mockResolvedValue(user);
+
+      const result = await service.verifyEmail('raw-token');
+
+      expect(result.message).toBe('Email verified');
+      expect(user.email_verified).toBe(true);
+      expect(user.email_verification_token).toBeNull();
+    });
+
+    it('should reject an expired token', async () => {
+      mockUsersRepo.findOne.mockResolvedValue({
+        ...mockUser,
+        email_verification_token: 'hashed',
+        email_verification_expires: new Date(Date.now() - 1000),
+      });
+
+      await expect(service.verifyEmail('raw-token')).rejects.toThrow(BadRequestException);
+    });
+
+    it('resendVerification is a no-op for already-verified users', async () => {
+      mockUsersRepo.findOne.mockResolvedValue({ ...mockUser, email_verified: true });
+
+      const result = await service.resendVerification('user-1');
+      expect(result.message).toContain('already verified');
+      expect(mockEmailProvider.send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('two-factor authentication', () => {
+    const key = 'test-refresh-secret'; // mockConfigService.get returns this for the encryption key
+    const encSecret = () => encrypt('JBSWY3DPEHPK3PXP', key);
+
+    it('setup stores an encrypted secret and returns a QR data URL', async () => {
+      const user = { ...mockUser, two_factor_secret: null };
+      mockUsersRepo.findOne.mockResolvedValue(user);
+      mockUsersRepo.save.mockResolvedValue(user);
+
+      const result = await service.setupTwoFactor('user-1');
+
+      expect(result.qrDataUrl).toContain('data:image');
+      expect(result.otpauthUrl).toContain('otpauth://');
+      expect(user.two_factor_secret).toBeTruthy();
+      expect(user.two_factor_secret).not.toBe('JBSWY3DPEHPK3PXP'); // stored encrypted
+    });
+
+    it('enable verifies the code, turns on 2FA and returns 10 recovery codes', async () => {
+      const user = { ...mockUser, two_factor_secret: encSecret(), two_factor_enabled: false };
+      mockUsersRepo.findOne.mockResolvedValue(user);
+      mockUsersRepo.save.mockResolvedValue(user);
+      (verifyOtp as jest.Mock).mockResolvedValue({ valid: true });
+
+      const result = await service.enableTwoFactor('user-1', '123456');
+
+      expect(result.recoveryCodes).toHaveLength(10);
+      expect(user.two_factor_enabled).toBe(true);
+      // codes are stored hashed, not in plaintext
+      expect(user.two_factor_recovery_codes[0]).toMatch(/^[a-f0-9]{64}$/);
+      expect(user.two_factor_recovery_codes).not.toContain(result.recoveryCodes[0]);
+    });
+
+    it('enable rejects an invalid code', async () => {
+      mockUsersRepo.findOne.mockResolvedValue({ ...mockUser, two_factor_secret: encSecret() });
+      (verifyOtp as jest.Mock).mockResolvedValue({ valid: false });
+
+      await expect(service.enableTwoFactor('user-1', '000000')).rejects.toThrow(BadRequestException);
+    });
+
+    it('verifyTwoFactor completes login with a valid TOTP code', async () => {
+      mockJwtService.verify.mockReturnValue({ sub: 'user-1', purpose: '2fa' });
+      mockUsersRepo.findOne.mockResolvedValue({
+        ...mockUser,
+        two_factor_enabled: true,
+        two_factor_secret: encSecret(),
+      });
+      (verifyOtp as jest.Mock).mockResolvedValue({ valid: true });
+
+      const result = await service.verifyTwoFactor('challenge', '123456');
+
+      expect(result.tokens.accessToken).toBe('mock-token');
+    });
+
+    it('verifyTwoFactor accepts and consumes a recovery code', async () => {
+      const recovery = 'abcde-12345';
+      const hashed = crypto
+        .createHash('sha256')
+        .update(recovery.replace(/[^a-z0-9]/gi, '').toLowerCase())
+        .digest('hex');
+      const user = {
+        ...mockUser,
+        two_factor_enabled: true,
+        two_factor_secret: encSecret(),
+        two_factor_recovery_codes: [hashed],
+      };
+      mockJwtService.verify.mockReturnValue({ sub: 'user-1', purpose: '2fa' });
+      mockUsersRepo.findOne.mockResolvedValue(user);
+      mockUsersRepo.save.mockResolvedValue(user);
+      (verifyOtp as jest.Mock).mockResolvedValue({ valid: false });
+
+      const result = await service.verifyTwoFactor('challenge', recovery);
+
+      expect(result.tokens).toBeDefined();
+      expect(user.two_factor_recovery_codes).toHaveLength(0); // consumed
+    });
+
+    it('verifyTwoFactor rejects a challenge with the wrong purpose', async () => {
+      mockJwtService.verify.mockReturnValue({ sub: 'user-1', purpose: 'login' });
+
+      await expect(service.verifyTwoFactor('challenge', '123456')).rejects.toThrow(
+        UnauthorizedException,
+      );
+    });
+
+    it('verifyTwoFactor rejects an invalid code with no recovery match', async () => {
+      mockJwtService.verify.mockReturnValue({ sub: 'user-1', purpose: '2fa' });
+      mockUsersRepo.findOne.mockResolvedValue({
+        ...mockUser,
+        two_factor_enabled: true,
+        two_factor_secret: encSecret(),
+        two_factor_recovery_codes: [],
+      });
+      (verifyOtp as jest.Mock).mockResolvedValue({ valid: false });
+
+      await expect(service.verifyTwoFactor('challenge', '999999')).rejects.toThrow(
+        UnauthorizedException,
+      );
+    });
+  });
+
+  describe('changePassword', () => {
+    it('rejects an incorrect current password', async () => {
+      mockUsersRepo.findOne.mockResolvedValue({ ...mockUser });
+      (bcrypt.compare as jest.Mock).mockResolvedValue(false);
+
+      await expect(
+        service.changePassword('user-1', 'wrong', 'NewP@ss123'),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('changes the password and revokes all other sessions', async () => {
+      const user = { ...mockUser };
+      mockUsersRepo.findOne.mockResolvedValue(user);
+      mockUsersRepo.save.mockResolvedValue(user);
+      (bcrypt.compare as jest.Mock).mockResolvedValue(true);
+      (bcrypt.hash as jest.Mock).mockResolvedValue('new-hash');
+
+      const result = await service.changePassword('user-1', 'Old@123a', 'NewP@ss123');
+
+      expect(result.tokens).toBeDefined();
       expect(mockRefreshRepo.update).toHaveBeenCalledWith(
         expect.objectContaining({ user_id: 'user-1' }),
         expect.objectContaining({ revoked_at: expect.any(Date) }),

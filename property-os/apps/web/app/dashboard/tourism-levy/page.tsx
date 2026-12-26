@@ -5,13 +5,15 @@ import { Landmark, Save } from 'lucide-react';
 import { useAuth } from '../../lib/auth-context';
 import { api } from '../../lib/api';
 
+// Mirrors TourismLevySettings entity / UpdateTourismLevySettingsDto.
 interface LevySettings {
-  id?: string;
-  is_enabled: boolean;
+  enabled: boolean;
   levy_type: 'per_night' | 'per_guest_per_night' | 'percentage';
   levy_amount: number;
-  child_exempt_age: number;
-  description: string;
+  levy_percent: number;
+  levy_name: string;
+  exempt_children_under: number | null;
+  include_in_total: boolean;
 }
 
 interface MonthlyReport {
@@ -24,11 +26,13 @@ interface MonthlyReport {
 export default function TourismLevyPage() {
   const { property } = useAuth();
   const [settings, setSettings] = useState<LevySettings>({
-    is_enabled: false,
+    enabled: false,
     levy_type: 'per_guest_per_night',
     levy_amount: 1,
-    child_exempt_age: 12,
-    description: 'Tourism levy',
+    levy_percent: 0,
+    levy_name: 'Tourism Levy',
+    exempt_children_under: 12,
+    include_in_total: true,
   });
   const [monthlyReport, setMonthlyReport] = useState<MonthlyReport[]>([]);
   const [loading, setLoading] = useState(true);
@@ -41,11 +45,23 @@ export default function TourismLevyPage() {
     if (!property) return;
     try {
       const [settingsData, reportData] = await Promise.all([
-        api.get<LevySettings>(`/properties/${property.id}/tourism-levy/settings`),
-        api.get<MonthlyReport[]>(`/properties/${property.id}/tourism-levy/report/monthly?year=${reportYear}`),
+        api.get<any>(`/properties/${property.id}/tourism-levy/settings`),
+        api.get<{ months?: MonthlyReport[] } | MonthlyReport[]>(`/properties/${property.id}/tourism-levy/report/monthly?year=${reportYear}`),
       ]);
-      if (settingsData) setSettings(settingsData);
-      setMonthlyReport(Array.isArray(reportData) ? reportData : []);
+      if (settingsData) {
+        // decimal columns arrive as strings
+        setSettings({
+          enabled: !!settingsData.enabled,
+          levy_type: settingsData.levy_type || 'per_night',
+          levy_amount: Number(settingsData.levy_amount) || 0,
+          levy_percent: Number(settingsData.levy_percent) || 0,
+          levy_name: settingsData.levy_name || 'Tourism Levy',
+          exempt_children_under: settingsData.exempt_children_under ?? null,
+          include_in_total: settingsData.include_in_total ?? true,
+        });
+      }
+      const months = Array.isArray(reportData) ? reportData : reportData?.months;
+      setMonthlyReport(Array.isArray(months) ? months : []);
     } catch (err: any) { setError(err.message || 'Failed to load tourism levy data'); } finally {
       setLoading(false);
     }
@@ -60,11 +76,15 @@ export default function TourismLevyPage() {
     setSuccess('');
     try {
       await api.patch(`/properties/${property.id}/tourism-levy/settings`, {
-        isEnabled: settings.is_enabled,
-        levyType: settings.levy_type,
-        levyAmount: Number(settings.levy_amount),
-        childExemptAge: Number(settings.child_exempt_age),
-        description: settings.description,
+        enabled: settings.enabled,
+        levy_type: settings.levy_type,
+        levy_amount: Number(settings.levy_amount) || 0,
+        levy_percent: Number(settings.levy_percent) || 0,
+        levy_name: settings.levy_name.trim() || 'Tourism Levy',
+        ...(settings.exempt_children_under != null
+          ? { exempt_children_under: Number(settings.exempt_children_under) || 0 }
+          : {}),
+        include_in_total: settings.include_in_total,
       });
       setSuccess('Tourism levy settings saved.');
       setTimeout(() => setSuccess(''), 3000);
@@ -98,8 +118,8 @@ export default function TourismLevyPage() {
           <label className="flex items-center gap-3">
             <input
               type="checkbox"
-              checked={settings.is_enabled}
-              onChange={(e) => setSettings({ ...settings, is_enabled: e.target.checked })}
+              checked={settings.enabled}
+              onChange={(e) => setSettings({ ...settings, enabled: e.target.checked })}
               className="rounded"
             />
             <span className="text-sm font-medium">Enable tourism levy on bookings</span>
@@ -118,37 +138,66 @@ export default function TourismLevyPage() {
                 <option value="percentage">Percentage of booking</option>
               </select>
             </div>
+            {settings.levy_type === 'percentage' ? (
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">Percentage (%)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min={0}
+                  max={100}
+                  value={settings.levy_percent}
+                  onChange={(e) => setSettings({ ...settings, levy_percent: Number(e.target.value) })}
+                  className="w-full px-3 py-2 border border-border rounded-lg text-sm"
+                />
+              </div>
+            ) : (
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">Amount (ZAR)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min={0}
+                  value={settings.levy_amount}
+                  onChange={(e) => setSettings({ ...settings, levy_amount: Number(e.target.value) })}
+                  className="w-full px-3 py-2 border border-border rounded-lg text-sm"
+                />
+              </div>
+            )}
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">
-                Amount {settings.levy_type === 'percentage' ? '(%)' : '(ZAR)'}
-              </label>
+              <label className="block text-sm font-medium text-slate-700 mb-1">Exempt children under (age)</label>
               <input
                 type="number"
-                step="0.01"
-                value={settings.levy_amount}
-                onChange={(e) => setSettings({ ...settings, levy_amount: Number(e.target.value) })}
-                className="w-full px-3 py-2 border border-border rounded-lg text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Child exempt age</label>
-              <input
-                type="number"
-                value={settings.child_exempt_age}
-                onChange={(e) => setSettings({ ...settings, child_exempt_age: Number(e.target.value) })}
+                min={0}
+                value={settings.exempt_children_under ?? ''}
+                onChange={(e) => setSettings({
+                  ...settings,
+                  exempt_children_under: e.target.value === '' ? null : Number(e.target.value),
+                })}
                 className="w-full px-3 py-2 border border-border rounded-lg text-sm"
               />
             </div>
           </div>
 
           <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">Description (shown on invoice)</label>
+            <label className="block text-sm font-medium text-slate-700 mb-1">Levy name (shown on invoice)</label>
             <input
-              value={settings.description}
-              onChange={(e) => setSettings({ ...settings, description: e.target.value })}
+              value={settings.levy_name}
+              maxLength={100}
+              onChange={(e) => setSettings({ ...settings, levy_name: e.target.value })}
               className="w-full px-3 py-2 border border-border rounded-lg text-sm"
             />
           </div>
+
+          <label className="flex items-center gap-3">
+            <input
+              type="checkbox"
+              checked={settings.include_in_total}
+              onChange={(e) => setSettings({ ...settings, include_in_total: e.target.checked })}
+              className="rounded"
+            />
+            <span className="text-sm font-medium">Include levy in the booking total</span>
+          </label>
 
           <button
             onClick={handleSave}

@@ -20,6 +20,7 @@ export enum ChannelType {
   LEKKESLAAP = 'lekkeslaap',
   SAFARINOW = 'safarinow',
   ICAL = 'ical',
+  CHANNEX = 'channex',
 }
 
 export enum ChannelStatus {
@@ -58,6 +59,10 @@ export class Channel {
 
   @Column({ type: 'jsonb', default: '{}' })
   credentials: Record<string, any>;
+
+  /** Linked Channex property id (set once the property is provisioned/linked). */
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  channex_property_id: string;
 
   @Column({ type: 'decimal', precision: 5, scale: 2, default: 0 })
   commission_percent: number;

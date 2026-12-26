@@ -28,7 +28,13 @@ npm run dev --workspace api
 npm run dev --workspace web
 ```
 
-The API runs migrations on startup, so you do not need a manual migration step for a normal local launch.
+The API does **not** run migrations on startup by default. Either run them once before launching:
+
+```powershell
+npm run migration:run --workspace api
+```
+
+or set `DB_MIGRATIONS_RUN=true` in `apps/api/.env` to have the API apply pending migrations when it boots. In production, run `npm run migration:run:prod --workspace api` as a release step (after `npm run build`).
 
 ## Optional Seed Data
 

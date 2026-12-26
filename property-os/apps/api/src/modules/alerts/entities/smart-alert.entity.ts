@@ -15,6 +15,7 @@ export enum AlertType {
   NO_BOOKINGS = 'no_bookings',
   HIGH_CANCELLATION = 'high_cancellation',
   REVENUE_DROP = 'revenue_drop',
+  INVOICE_FAILED = 'invoice_failed',
 }
 
 export enum AlertSeverity {
@@ -27,6 +28,7 @@ export enum AlertStatus {
   ACTIVE = 'active',
   ACKNOWLEDGED = 'acknowledged',
   DISMISSED = 'dismissed',
+  RESOLVED = 'resolved',
 }
 
 @Entity('smart_alerts')

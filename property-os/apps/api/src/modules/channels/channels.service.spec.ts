@@ -118,6 +118,20 @@ describe('ChannelsService', () => {
     });
   });
 
+  describe('toPublic (N9)', () => {
+    it('strips credentials and masks the iCal export token', () => {
+      const out: any = service.toPublic({
+        id: 'ch-1',
+        credentials: { api_key: 'secret' },
+        ical_export_token: 'abcdef1234567890',
+      } as any);
+      expect(out.credentials).toBeUndefined();
+      expect(out.has_credentials).toBe(true);
+      expect(out.ical_export_token).toBe('••••7890');
+      expect(JSON.stringify(out)).not.toContain('secret');
+    });
+  });
+
   describe('listChannels', () => {
     it('should return channels for a property', async () => {
       mockChannelsRepo.find.mockResolvedValue([mockChannel]);

@@ -87,6 +87,7 @@ export default function PricingPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+  const [fetchError, setFetchError] = useState('');
 
   const [ratePeriods, setRatePeriods] = useState<RatePeriod[]>([]);
   const [showRpForm, setShowRpForm] = useState(false);
@@ -107,7 +108,10 @@ export default function PricingPage() {
       setRules(Array.isArray(rulesRes) ? rulesRes : []);
       setRoomTypes(Array.isArray(rtRes) ? rtRes : []);
       setRatePeriods(Array.isArray(rpRes) ? rpRes : []);
-    } catch { /* ignore */ }
+      setFetchError('');
+    } catch (err: any) {
+      setFetchError(err?.message || 'Failed to load pricing data');
+    }
     setLoading(false);
   };
 
@@ -206,6 +210,13 @@ export default function PricingPage() {
       </div>
 
       {message && <div className="mb-4 p-3 rounded-lg bg-accent/10 text-accent text-sm">{message}</div>}
+
+      {fetchError && (
+        <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm flex items-center justify-between gap-3">
+          <span>{fetchError}</span>
+          <button onClick={() => fetchData()} className="shrink-0 px-3 py-1 rounded border border-danger/30 text-xs font-medium hover:bg-danger/10">Retry</button>
+        </div>
+      )}
 
       {loading ? (
         <div className="p-8 text-center text-muted">Loading...</div>
@@ -398,8 +409,8 @@ export default function PricingPage() {
                 <input type="number" value={rpForm.price_override} onChange={(e) => setRpForm({ ...rpForm, price_override: e.target.value })} placeholder="Leave blank to use modifier" className={inputClass} />
               </div>
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Price Modifier (%)</label>
-                <input type="number" value={rpForm.price_modifier} onChange={(e) => setRpForm({ ...rpForm, price_modifier: e.target.value })} placeholder="+10 or -15" className={inputClass} />
+                <label className="block text-sm font-medium text-slate-700 mb-1">% adjustment (e.g. 40 = +40%)</label>
+                <input type="number" value={rpForm.price_modifier} onChange={(e) => setRpForm({ ...rpForm, price_modifier: e.target.value })} placeholder="e.g. 40 for +40%, -15 for -15%" className={inputClass} />
               </div>
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1">Min Stay (nights)</label>

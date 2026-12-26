@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { runExclusive } from '../../common/locks/lock.service';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Booking, BookingStatus } from '../bookings/entities/booking.entity';
@@ -14,6 +15,7 @@ import {
 import { NotificationSettings } from './entities/notification-settings.entity';
 import { EmailProvider } from './providers/email.provider';
 import { WhatsappProvider } from './providers/whatsapp.provider';
+import { EmailTemplatesService } from './email-templates.service';
 import {
   BookingTemplateData,
   preArrivalEmail,
@@ -36,10 +38,18 @@ export class NotificationsAutomationService {
     private settingsRepo: Repository<NotificationSettings>,
     private emailProvider: EmailProvider,
     private whatsappProvider: WhatsappProvider,
+    private emailTemplates: EmailTemplatesService,
   ) {}
 
   @Cron(CronExpression.EVERY_HOUR)
   async processAutomatedNotifications() {
+    // Distributed lock so only one instance runs this tick (audit P1).
+    await runExclusive('cron:notifications-automation', 55 * 60 * 1000, () =>
+      this.processAutomatedNotificationsImpl(),
+    );
+  }
+
+  private async processAutomatedNotificationsImpl() {
     this.logger.log('Processing automated notifications...');
     await this.sendPreArrivalNotifications();
     await this.sendPostStayNotifications();
@@ -94,7 +104,12 @@ export class NotificationsAutomationService {
             directions: settings.directions || undefined,
           };
 
-          const { subject, html } = preArrivalEmail(preArrivalData);
+          const { subject, html } = await this.renderEmail(
+            property.id,
+            NotificationTemplate.PRE_ARRIVAL,
+            preArrivalData,
+            preArrivalEmail(preArrivalData),
+          );
           await this.sendEmail(
             property.id,
             booking.id,
@@ -164,8 +179,16 @@ export class NotificationsAutomationService {
         });
         if (alreadySent) continue;
 
-        const templateData = this.buildTemplateData(booking, property);
-        const { subject, html } = postStayReviewEmail(templateData);
+        const templateData = {
+          ...this.buildTemplateData(booking, property),
+          reviewUrl: this.reviewUrlFor(booking),
+        };
+        const { subject, html } = await this.renderEmail(
+          property.id,
+          NotificationTemplate.POST_STAY_REVIEW,
+          templateData,
+          postStayReviewEmail(templateData),
+        );
 
         await this.sendEmail(
           property.id,
@@ -177,6 +200,34 @@ export class NotificationsAutomationService {
           html,
         );
       }
+    }
+  }
+
+  /** Deep link into the guest portal where the review form lives (T08-F5). */
+  private reviewUrlFor(booking: Booking): string {
+    const base = (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '');
+    return `${base}/guest?ref=${encodeURIComponent(booking.reference_number)}&review=1`;
+  }
+
+  /**
+   * Use the property's active custom template for this type when present,
+   * otherwise the built-in one (UAT T08-F2 / H12).
+   */
+  private async renderEmail(
+    propertyId: string,
+    type: NotificationTemplate,
+    data: Record<string, any>,
+    fallback: { subject: string; html: string },
+  ): Promise<{ subject: string; html: string }> {
+    const variables: Record<string, string> = {};
+    for (const [k, v] of Object.entries(data)) {
+      variables[k] = v === null || v === undefined ? '' : String(v);
+    }
+    try {
+      return await this.emailTemplates.renderTemplate(propertyId, type, variables, fallback);
+    } catch (err: any) {
+      this.logger.warn(`Custom template render failed for ${type}: ${err?.message ?? err}`);
+      return fallback;
     }
   }
 

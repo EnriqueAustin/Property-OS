@@ -6,59 +6,50 @@ import {
   ChannelRateUpdate,
 } from './channel-provider.interface';
 
+/**
+ * Booking.com is reached through the Channex channel manager, not a direct
+ * Booking.com XML Connectivity integration (which requires months of per-OTA
+ * certification). Create a `channex` channel, link the Channex property, and
+ * connect Booking.com from the Channex dashboard. See docs/CHANNEX.md.
+ *
+ * This provider stays only so a legacy `booking_com` channel keeps compiling;
+ * it performs no network calls and tells operators to migrate to Channex.
+ */
 @Injectable()
 export class BookingComProvider implements ChannelProvider {
   private readonly logger = new Logger(BookingComProvider.name);
   readonly type = 'booking_com';
 
-  async validateCredentials(credentials: Record<string, any>): Promise<boolean> {
-    const { hotelId, username, password } = credentials;
-    if (!hotelId || !username || !password) {
-      this.logger.warn('Missing Booking.com credentials');
-      return false;
-    }
-    // TODO: Call Booking.com Connectivity API to validate
-    this.logger.log(`Booking.com credentials validation — hotel ${hotelId} (API integration pending partner approval)`);
-    return true;
+  private readonly notice =
+    'Booking.com connects through the Channex channel manager. ' +
+    'Add a "Channex" channel and connect Booking.com there.';
+
+  async validateCredentials(_credentials: Record<string, any>): Promise<boolean> {
+    this.logger.warn(this.notice);
+    return false;
   }
 
   async pushAvailability(
-    credentials: Record<string, any>,
-    updates: ChannelAvailabilityUpdate[],
+    _credentials: Record<string, any>,
+    _updates: ChannelAvailabilityUpdate[],
   ) {
-    const { hotelId } = credentials;
-    this.logger.log(
-      `Would push ${updates.length} availability updates to Booking.com hotel ${hotelId}`,
-    );
-    // TODO: Implement OTA_HotelAvailNotif via Booking.com XML API
-    // Endpoint: https://supply-xml.booking.com/hotels/xml/availability
-    // Format: OTA_HotelAvailNotifRQ with AvailStatusMessage per room/date
+    this.logger.log(this.notice);
     return { success: true, updatedCount: 0 };
   }
 
   async pushRates(
-    credentials: Record<string, any>,
-    updates: ChannelRateUpdate[],
+    _credentials: Record<string, any>,
+    _updates: ChannelRateUpdate[],
   ) {
-    const { hotelId } = credentials;
-    this.logger.log(
-      `Would push ${updates.length} rate updates to Booking.com hotel ${hotelId}`,
-    );
-    // TODO: Implement OTA_HotelRatePlanNotif via Booking.com XML API
-    // Endpoint: https://supply-xml.booking.com/hotels/xml/rateplan
+    this.logger.log(this.notice);
     return { success: true, updatedCount: 0 };
   }
 
   async fetchBookings(
-    credentials: Record<string, any>,
-    since: Date,
+    _credentials: Record<string, any>,
+    _since: Date,
   ): Promise<ChannelBooking[]> {
-    const { hotelId } = credentials;
-    this.logger.log(
-      `Would fetch bookings from Booking.com hotel ${hotelId} since ${since.toISOString()}`,
-    );
-    // TODO: Implement OTA_HotelResNotif pull via Booking.com XML API
-    // Endpoint: https://supply-xml.booking.com/hotels/xml/reservations
+    this.logger.log(this.notice);
     return [];
   }
 }

@@ -1,14 +1,25 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { RatePlan } from './entities/rate-plan.entity';
+import { RoomType } from './entities/room-type.entity';
+import { CreateRatePlanDto, UpdateRatePlanDto } from './dto/rate-plan.dto';
 
 @Injectable()
 export class RatePlansService {
   constructor(
     @InjectRepository(RatePlan)
     private ratePlansRepo: Repository<RatePlan>,
+    @InjectRepository(RoomType)
+    private roomTypesRepo: Repository<RoomType>,
   ) {}
+
+  private async assertRoomTypeInProperty(propertyId: string, roomTypeId: string) {
+    const rt = await this.roomTypesRepo.findOne({
+      where: { id: roomTypeId, property_id: propertyId },
+    });
+    if (!rt) throw new BadRequestException('Room type does not belong to this property');
+  }
 
   async list(propertyId: string, roomTypeId?: string): Promise<RatePlan[]> {
     const where: any = { property_id: propertyId };
@@ -22,13 +33,16 @@ export class RatePlansService {
     return rp;
   }
 
-  async create(propertyId: string, dto: Partial<RatePlan>): Promise<RatePlan> {
+  async create(propertyId: string, dto: CreateRatePlanDto): Promise<RatePlan> {
+    await this.assertRoomTypeInProperty(propertyId, dto.room_type_id);
+    // The DTO whitelist already strips id/property_id; the explicit property_id wins anyway.
     const rp = this.ratePlansRepo.create({ ...dto, property_id: propertyId });
     return this.ratePlansRepo.save(rp);
   }
 
-  async update(propertyId: string, ratePlanId: string, dto: Partial<RatePlan>): Promise<RatePlan> {
+  async update(propertyId: string, ratePlanId: string, dto: UpdateRatePlanDto): Promise<RatePlan> {
     const rp = await this.getOne(propertyId, ratePlanId);
+    if (dto.room_type_id) await this.assertRoomTypeInProperty(propertyId, dto.room_type_id);
     Object.assign(rp, dto);
     return this.ratePlansRepo.save(rp);
   }

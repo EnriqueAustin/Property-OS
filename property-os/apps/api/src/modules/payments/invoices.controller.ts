@@ -11,6 +11,8 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { InvoicesService } from './invoices.service';
+import { Throttle } from '@nestjs/throttler';
+import { CreateCreditNoteDto, GenerateInvoiceDto, PublicInvoiceLookupQueryDto } from './dto/invoice.dto';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { Public } from '../../common/decorators/public.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
@@ -23,12 +25,14 @@ export class InvoicesController {
   @Post('properties/:propertyId/bookings/:bookingId/invoice')
   @UseGuards(PropertyGuard)
   @RequirePermission(Permission.PAYMENTS_MANAGE)
-  generate(
+  async generate(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Param('bookingId', new ParseUUIDPipe()) bookingId: string,
-    @Body() body: { type?: string; includeVat?: boolean; vatRate?: number },
+    @Body() body: GenerateInvoiceDto,
   ) {
-    return this.invoices.generateInvoice(propertyId, bookingId, body as any);
+    const invoice = await this.invoices.generateInvoice(propertyId, bookingId, body as any);
+    // camelCase alias kept for the dashboard's "Generate invoice" result banner
+    return { ...invoice, invoiceNumber: invoice.invoice_number };
   }
 
   @Get('properties/:propertyId/invoices')
@@ -41,6 +45,16 @@ export class InvoicesController {
     return this.invoices.listInvoices(propertyId, query);
   }
 
+  @Get('properties/:propertyId/invoices/by-number/:invoiceNumber')
+  @UseGuards(PropertyGuard)
+  @RequirePermission(Permission.PAYMENTS_VIEW)
+  getByNumberForProperty(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+    @Param('invoiceNumber') invoiceNumber: string,
+  ) {
+    return this.invoices.getInvoiceByNumberForProperty(invoiceNumber, propertyId);
+  }
+
   @Get('properties/:propertyId/invoices/:invoiceId')
   @UseGuards(PropertyGuard)
   @RequirePermission(Permission.PAYMENTS_VIEW)
@@ -51,16 +65,18 @@ export class InvoicesController {
     return this.invoices.getInvoice(invoiceId, propertyId);
   }
 
+  /** Public guest lookup: ?propertySlug=&email= required; minimal guest-safe DTO (B2). */
   @Public()
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   @Get('invoices/by-number/:invoiceNumber')
   async getByNumber(
     @Param('invoiceNumber') invoiceNumber: string,
-    @Query('email') email?: string,
+    @Query() query: PublicInvoiceLookupQueryDto,
   ) {
-    if (!email) {
-      throw new BadRequestException('Email is required for invoice lookup');
+    if (!invoiceNumber || invoiceNumber.length > 30) {
+      throw new BadRequestException('Invalid invoice number');
     }
-    return this.invoices.getInvoiceByNumber(invoiceNumber, email);
+    return this.invoices.getInvoiceByNumber(invoiceNumber, query.email, query.propertySlug);
   }
 
   @Patch('properties/:propertyId/invoices/:invoiceId/cancel')
@@ -99,8 +115,8 @@ export class InvoicesController {
   creditNote(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Param('bookingId', new ParseUUIDPipe()) bookingId: string,
-    @Body() body: { refundAmount: number },
+    @Body() body: CreateCreditNoteDto,
   ) {
-    return this.invoices.generateCreditNote(propertyId, bookingId, body.refundAmount);
+    return this.invoices.generateCreditNote(propertyId, bookingId, body.refundAmount, body.invoiceId);
   }
 }

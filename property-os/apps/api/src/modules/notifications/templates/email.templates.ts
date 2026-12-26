@@ -1,4 +1,4 @@
-import { escapeHtml } from './html-escape.util';
+import { escapeHtml, safeUrl } from './html-escape.util';
 
 export interface BookingTemplateData {
   guestName: string;
@@ -13,6 +13,8 @@ export interface BookingTemplateData {
   specialRequests?: string;
   checkInTime?: string;
   checkOutTime?: string;
+  /** Deep link to the guest-portal review form (post-stay email). */
+  reviewUrl?: string;
 }
 
 export function bookingConfirmationEmail(data: BookingTemplateData): {
@@ -189,7 +191,8 @@ export function postStayReviewEmail(data: BookingTemplateData): {
           <p style="color: #475569; font-size: 14px;">How would you rate your stay?</p>
           <div style="font-size: 32px; letter-spacing: 8px;">&#9733;&#9733;&#9733;&#9733;&#9733;</div>
         </div>
-        <p style="color: #6b7280; font-size: 14px;">Simply reply to this email with your feedback, or rate us on the platform you booked through.</p>
+        ${data.reviewUrl ? `<div style="text-align: center; margin: 24px 0;"><a href="${safeUrl(data.reviewUrl)}" style="display: inline-block; background: #7c3aed; color: #ffffff; padding: 12px 28px; border-radius: 8px; text-decoration: none; font-weight: bold;">Leave a review</a></div>` : ''}
+        <p style="color: #6b7280; font-size: 14px;">${data.reviewUrl ? 'You can also reply to this email with your feedback.' : 'Simply reply to this email with your feedback, or rate us on the platform you booked through.'}</p>
         <p style="color: #6b7280; font-size: 14px;">Thank you for choosing ${e(data.propertyName)}!</p>
       </div>
     `,
@@ -228,6 +231,31 @@ export function erasureConfirmationEmail(data: ErasureConfirmationData): {
         <p style="color: #6b7280; font-size: 14px;">This confirmation link expires in 24 hours.</p>
         <p style="color: #6b7280; font-size: 14px;">Once confirmed, your data will be anonymised after a grace period of
         ${e(data.graceDays)} day${data.graceDays === 1 ? '' : 's'}, during which you may cancel the request by contacting the property.</p>
+      </div>
+    `,
+  };
+}
+
+export interface InvoiceEmailData {
+  guestName: string;
+  propertyName: string;
+  invoiceNumber: string;
+  total: string;
+  currency: string;
+  dueDate?: string;
+}
+
+export function invoiceEmail(data: InvoiceEmailData): { subject: string; html: string } {
+  const e = escapeHtml;
+  return {
+    subject: `Invoice ${data.invoiceNumber} from ${data.propertyName}`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+        <h2 style="color: #2563eb;">Invoice ${e(data.invoiceNumber)}</h2>
+        <p>Dear ${e(data.guestName)},</p>
+        <p>Please find your invoice from <strong>${e(data.propertyName)}</strong>.</p>
+        <p><strong>Total:</strong> ${e(data.currency)} ${e(data.total)}${data.dueDate ? ` &middot; <strong>Due:</strong> ${e(data.dueDate)}` : ''}</p>
+        <p style="color: #6b7280; font-size: 14px;">Thank you for your business.</p>
       </div>
     `,
   };

@@ -63,6 +63,7 @@ export default function GuestsPage() {
   const [editForm, setEditForm] = useState({ first_name: '', last_name: '', email: '', phone: '', country: '', notes: '' });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
+  const [fetchError, setFetchError] = useState('');
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -81,8 +82,10 @@ export default function GuestsPage() {
       const res = await api.get<{ data: Guest[]; meta: Meta }>(`/properties/${property.id}/guests?${params}`);
       setGuests(res.data || []);
       setMeta(res.meta || { page: 1, limit: 20, total: 0, totalPages: 0 });
-    } catch {
+      setFetchError('');
+    } catch (err: any) {
       setGuests([]);
+      setFetchError(err?.message || 'Failed to load guests');
     } finally {
       setLoading(false);
     }
@@ -106,8 +109,9 @@ export default function GuestsPage() {
         country: detail.country || '',
         notes: detail.notes || '',
       });
-    } catch {
+    } catch (err: any) {
       setSelectedGuest(null);
+      setFetchError(err?.message || 'Failed to load guest details');
     } finally {
       setLoadingDetail(false);
     }
@@ -118,7 +122,17 @@ export default function GuestsPage() {
     setSaving(true);
     setSaveError('');
     try {
-      await api.patch(`/properties/${property!.id}/guests/${selectedGuest.id}`, editForm);
+      // UpdateGuestDto: IsOptional only skips undefined/null, so '' would fail
+      // IsEmail. Send blanks as undefined (notes may be cleared with '').
+      const blank = (v: string) => (v.trim() === '' ? undefined : v.trim());
+      await api.patch(`/properties/${property!.id}/guests/${selectedGuest.id}`, {
+        first_name: blank(editForm.first_name),
+        last_name: blank(editForm.last_name),
+        email: blank(editForm.email),
+        phone: blank(editForm.phone),
+        country: blank(editForm.country),
+        notes: editForm.notes,
+      });
       setEditing(false);
       await openDetail(selectedGuest.id);
       await fetchGuests();
@@ -150,14 +164,20 @@ export default function GuestsPage() {
         <button
           onClick={() => {
             if (!property) return;
-            const token = typeof window !== 'undefined' ? localStorage.getItem('pos_token') : '';
-            window.open(`${API_URL}/properties/${property.id}/guests/export/marketing?token=${token}`, '_blank');
+            window.open(`${API_URL}/properties/${property.id}/guests/export/marketing`, '_blank');
           }}
           className="flex items-center gap-2 px-4 py-2 text-sm border border-border rounded-lg hover:bg-slate-50"
         >
           <Download size={16} /> Export Marketing List
         </button>
       </div>
+
+      {fetchError && (
+        <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm flex items-center justify-between gap-3">
+          <span>{fetchError}</span>
+          <button onClick={() => fetchGuests()} className="shrink-0 px-3 py-1 rounded border border-danger/30 text-xs font-medium hover:bg-danger/10">Retry</button>
+        </div>
+      )}
 
       <div className="relative mb-6 max-w-md">
         <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted" />

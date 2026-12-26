@@ -8,8 +8,13 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import {
+  GuestSessionGuard,
+  guestSessionOf,
+} from '../bookings/guest-access/guest-session.guard';
 import { Throttle } from '@nestjs/throttler';
 import { PackagesService } from './packages.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
@@ -19,6 +24,7 @@ import { Permission } from '../../common/permissions/permissions.enum';
 import {
   AddPackageToBookingDto,
   CreatePackageDto,
+  PublicAddPackageDto,
   UpdatePackageDto,
 } from './dto/package.dto';
 
@@ -136,24 +142,22 @@ export class PackagesController {
     return this.packages.getPublicPackages(slug, (stage as any) || 'booking');
   }
 
+  // Session-gated: the booking comes from the guest session (audit N5).
   @Public()
+  @UseGuards(GuestSessionGuard)
   @Throttle({ default: { ttl: 60000, limit: 10 } })
   @Post('public/bookings/packages')
   addPackagePublic(
-    @Body() body: {
-      referenceNumber: string;
-      email: string;
-      packageId: string;
-      quantity?: number;
-      stage?: string;
-    },
+    @Body() body: PublicAddPackageDto,
+    @Req() req: any,
   ) {
+    const session = guestSessionOf(req);
     return this.packages.addToBookingPublic(
-      body.referenceNumber,
-      body.email,
+      session.referenceNumber,
+      session.email,
       body.packageId,
       body.quantity ?? 1,
-      (body.stage as any) || 'booking',
+      body.stage || 'booking',
     );
   }
 }

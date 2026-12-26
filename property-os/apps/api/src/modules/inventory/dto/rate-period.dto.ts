@@ -4,13 +4,17 @@ import {
   IsInt,
   IsNumber,
   IsOptional,
+  IsPositive,
   IsString,
   IsUUID,
+  Max,
+  MaxLength,
   Min,
 } from 'class-validator';
 
 export class CreateRatePeriodDto {
   @IsString()
+  @MaxLength(100)
   name: string;
 
   @IsOptional()
@@ -25,21 +29,27 @@ export class CreateRatePeriodDto {
 
   @IsOptional()
   @IsNumber()
-  @Min(0)
+  @IsPositive()
+  @Max(10000000)
   price_override?: number;
 
   @IsOptional()
+  // Percentage adjustment, e.g. 40 = +40%, -20 = -20%. NOT a multiplier.
   @IsNumber()
+  @Min(-99)
+  @Max(500)
   price_modifier?: number;
 
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(365)
   min_stay?: number;
 
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(365)
   max_stay?: number;
 
   @IsOptional()
@@ -62,6 +72,7 @@ export class CreateRatePeriodDto {
 export class UpdateRatePeriodDto {
   @IsOptional()
   @IsString()
+  @MaxLength(100)
   name?: string;
 
   @IsOptional()
@@ -78,21 +89,27 @@ export class UpdateRatePeriodDto {
 
   @IsOptional()
   @IsNumber()
-  @Min(0)
+  @IsPositive()
+  @Max(10000000)
   price_override?: number;
 
   @IsOptional()
+  // Percentage adjustment, e.g. 40 = +40%, -20 = -20%. NOT a multiplier.
   @IsNumber()
+  @Min(-99)
+  @Max(500)
   price_modifier?: number;
 
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(365)
   min_stay?: number;
 
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(365)
   max_stay?: number;
 
   @IsOptional()

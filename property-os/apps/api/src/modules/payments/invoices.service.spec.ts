@@ -5,7 +5,7 @@ import { DataSource } from 'typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InvoicesService } from './invoices.service';
 import { Invoice, InvoiceStatus, InvoiceType } from './entities/invoice.entity';
-import { Payment, PaymentStatus, PaymentType } from './entities/payment.entity';
+import { Payment } from './entities/payment.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { Property } from '../properties/entities/property.entity';
 import { PAYMENT_EVENTS } from './events/payment.events';
@@ -28,7 +28,32 @@ const mockRepo = () => ({
 });
 
 const mockEventEmitter = { emit: jest.fn() };
-const mockDataSource = {};
+
+/**
+ * Fake DB for the invoice transaction: serves ledger inputs (folio rows, payments rows) and the
+ * invoice_sequences upsert (one counter per property/year/kind, like the real ON CONFLICT row).
+ */
+let folioRows: any[] = [];
+let paymentRows: any[] = [];
+let sequences: Record<string, number> = {};
+const fakeManager: any = {
+  query: jest.fn(async (sql: string, params: any[] = []) => {
+    if (sql.includes('invoice_sequences')) {
+      const key = params.join('|');
+      sequences[key] = (sequences[key] ?? 0) + 1;
+      return [{ last_value: sequences[key] }];
+    }
+    if (sql.includes('FROM folio_items')) return folioRows;
+    if (sql.includes('FROM payments')) return paymentRows;
+    return [];
+  }),
+  create: jest.fn((_e: any, data: any) => data),
+  save: jest.fn(async (_e: any, data: any) => ({ id: 'inv-' + data.invoice_number, ...data })),
+  getRepository: jest.fn(),
+};
+const mockDataSource = {
+  transaction: jest.fn(async (cb: any) => cb(fakeManager)),
+};
 
 const mockBooking = {
   id: 'booking-1',
@@ -38,6 +63,7 @@ const mockBooking = {
   nightly_rate: 1000,
   total_price: 3000,
   currency: 'ZAR',
+  status: 'confirmed',
   balance_due_date: '2026-05-28',
   check_in: '2026-06-01',
   guest: { first_name: 'John', last_name: 'Doe', email: 'john@test.com', phone: '+2782123' },
@@ -53,6 +79,7 @@ const mockProperty = {
   postal_code: '8000',
   email: 'info@seaside.co.za',
   phone: '+2721123',
+  timezone: 'Africa/Johannesburg',
 };
 
 describe('InvoicesService', () => {
@@ -85,110 +112,176 @@ describe('InvoicesService', () => {
   });
 
   describe('generateInvoice', () => {
-    it('should generate a tax invoice with VAT', async () => {
+    beforeEach(() => {
+      folioRows = [];
+      paymentRows = [];
+      sequences = {};
+      invoicesRepo.findOne.mockResolvedValue(null);
       bookingsRepo.findOne.mockResolvedValue(mockBooking);
       propertiesRepo.findOne.mockResolvedValue(mockProperty);
-      paymentsRepo.find.mockResolvedValue([]);
-      invoicesRepo.count.mockResolvedValue(0);
+    });
 
+    it('stores an ex-VAT subtotal, 15/115 VAT and a gross total', async () => {
       const result = await service.generateInvoice('prop-1', 'booking-1');
 
-      expect(result.invoice_number).toBe('INV-2026-0001');
+      expect(result.invoice_number).toMatch(/^INV-\d{4}-0001$/);
       expect(result.invoice_type).toBe(InvoiceType.TAX_INVOICE);
-      expect(result.subtotal).toBe(3000);
-      expect(result.vat_rate).toBe(15);
-      expect(result.vat_amount).toBeCloseTo(391.30, 1);
       expect(result.total).toBe(3000);
+      expect(result.vat_amount).toBe(391.3);
+      expect(result.subtotal).toBe(2608.7);
+      expect(result.subtotal + result.vat_amount).toBeCloseTo(result.total, 2);
       expect(result.status).toBe(InvoiceStatus.ISSUED);
       expect(result.guest_details.name).toBe('John Doe');
-      expect(result.property_details.name).toBe('Seaside Lodge');
       expect(mockEventEmitter.emit).toHaveBeenCalledWith(
         PAYMENT_EVENTS.INVOICE_GENERATED,
         expect.anything(),
       );
     });
 
-    it('should mark as PAID when full payment exists', async () => {
-      bookingsRepo.findOne.mockResolvedValue(mockBooking);
-      propertiesRepo.findOne.mockResolvedValue(mockProperty);
-      paymentsRepo.find.mockResolvedValue([
-        { amount: 3000, status: PaymentStatus.COMPLETED, payment_type: PaymentType.FULL },
-      ]);
-      invoicesRepo.count.mockResolvedValue(0);
+    it('includes folio charges and subtracts discounts', async () => {
+      folioRows = [
+        { booking_id: 'booking-1', category: 'minibar', is_credit: false, total: '70.00', description: 'Minibar', amount: '35', quantity: 2 },
+        { booking_id: 'booking-1', category: 'discount', is_credit: true, total: '100.00', description: 'Goodwill', amount: '100', quantity: 1 },
+      ];
+
+      const result = await service.generateInvoice('prop-1', 'booking-1');
+
+      expect(result.total).toBe(2970);
+      expect(result.line_items).toHaveLength(3);
+      expect(result.line_items[2].total).toBe(-100);
+    });
+
+    it('marks PAID when payments cover the total (folio payment mirrors are not double counted)', async () => {
+      paymentRows = [{ booking_id: 'booking-1', amount: '3000', status: 'completed', payment_type: 'full' }];
+      folioRows = [{ booking_id: 'booking-1', category: 'payment', is_credit: true, total: '3000.00' }];
 
       const result = await service.generateInvoice('prop-1', 'booking-1');
 
       expect(result.status).toBe(InvoiceStatus.PAID);
       expect(result.amount_paid).toBe(3000);
+      expect(result.total).toBe(3000);
     });
 
-    it('should mark as PARTIALLY_PAID when partial payment exists', async () => {
-      bookingsRepo.findOne.mockResolvedValue(mockBooking);
-      propertiesRepo.findOne.mockResolvedValue(mockProperty);
-      paymentsRepo.find.mockResolvedValue([
-        { amount: 1500, status: PaymentStatus.COMPLETED, payment_type: PaymentType.DEPOSIT },
-      ]);
-      invoicesRepo.count.mockResolvedValue(0);
+    it('marks PARTIALLY_PAID and excludes refund and voided rows from amount_paid', async () => {
+      paymentRows = [
+        { booking_id: 'booking-1', amount: '1500', status: 'completed', payment_type: 'deposit' },
+        { booking_id: 'booking-1', amount: '500', status: 'completed', payment_type: 'refund' },
+        { booking_id: 'booking-1', amount: '900', status: 'voided', payment_type: 'balance' },
+      ];
 
       const result = await service.generateInvoice('prop-1', 'booking-1');
 
       expect(result.status).toBe(InvoiceStatus.PARTIALLY_PAID);
+      expect(result.amount_paid).toBe(1500);
     });
 
-    it('should exclude refund payments from amount_paid', async () => {
-      bookingsRepo.findOne.mockResolvedValue(mockBooking);
-      propertiesRepo.findOne.mockResolvedValue(mockProperty);
-      paymentsRepo.find.mockResolvedValue([
-        { amount: 3000, status: PaymentStatus.COMPLETED, payment_type: PaymentType.FULL },
-        { amount: 500, status: PaymentStatus.COMPLETED, payment_type: PaymentType.REFUND },
-      ]);
-      invoicesRepo.count.mockResolvedValue(0);
-
-      const result = await service.generateInvoice('prop-1', 'booking-1');
-
-      expect(result.amount_paid).toBe(3000);
-    });
-
-    it('should generate without VAT when includeVat=false', async () => {
-      bookingsRepo.findOne.mockResolvedValue(mockBooking);
-      propertiesRepo.findOne.mockResolvedValue(mockProperty);
-      paymentsRepo.find.mockResolvedValue([]);
-      invoicesRepo.count.mockResolvedValue(0);
-
-      const result = await service.generateInvoice('prop-1', 'booking-1', {
-        includeVat: false,
-      });
+    it('generates without VAT when includeVat=false', async () => {
+      const result = await service.generateInvoice('prop-1', 'booking-1', { includeVat: false });
 
       expect(result.vat_rate).toBe(0);
       expect(result.vat_amount).toBe(0);
+      expect(result.subtotal).toBe(3000);
     });
 
-    it('should throw when booking not found', async () => {
-      bookingsRepo.findOne.mockResolvedValue(null);
-
-      await expect(
-        service.generateInvoice('prop-1', 'nope'),
-      ).rejects.toThrow(NotFoundException);
-    });
-
-    it('should throw when property not found', async () => {
-      bookingsRepo.findOne.mockResolvedValue(mockBooking);
-      propertiesRepo.findOne.mockResolvedValue(null);
-
-      await expect(
-        service.generateInvoice('prop-1', 'booking-1'),
-      ).rejects.toThrow(NotFoundException);
-    });
-
-    it('should increment invoice number based on count', async () => {
-      bookingsRepo.findOne.mockResolvedValue(mockBooking);
-      propertiesRepo.findOne.mockResolvedValue(mockProperty);
-      paymentsRepo.find.mockResolvedValue([]);
-      invoicesRepo.count.mockResolvedValue(42);
+    it('returns the existing active tax invoice instead of creating another', async () => {
+      invoicesRepo.findOne.mockResolvedValue({
+        id: 'inv-9',
+        invoice_number: 'INV-2026-0009',
+        status: InvoiceStatus.ISSUED,
+        invoice_type: InvoiceType.TAX_INVOICE,
+      });
 
       const result = await service.generateInvoice('prop-1', 'booking-1');
 
-      expect(result.invoice_number).toBe('INV-2026-0043');
+      expect(result.invoice_number).toBe('INV-2026-0009');
+      expect(mockDataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('issues a new invoice when the previous one was cancelled', async () => {
+      invoicesRepo.findOne.mockResolvedValue({ id: 'inv-9', status: InvoiceStatus.CANCELLED });
+      const result = await service.generateInvoice('prop-1', 'booking-1');
+      expect(result.invoice_number).toMatch(/^INV-/);
+    });
+
+    it('rejects cancelled bookings', async () => {
+      bookingsRepo.findOne.mockResolvedValue({ ...mockBooking, status: 'cancelled' });
+      await expect(service.generateInvoice('prop-1', 'booking-1')).rejects.toThrow(BadRequestException);
+    });
+
+    it('rejects bookings with no charges', async () => {
+      bookingsRepo.findOne.mockResolvedValue({ ...mockBooking, total_price: 0 });
+      await expect(service.generateInvoice('prop-1', 'booking-1')).rejects.toThrow(/no charges/);
+    });
+
+    it('allocates unique gap-free numbers under concurrent generation', async () => {
+      const results = await Promise.all(
+        [1, 2, 3, 4, 5].map((i) => service.generateInvoice('prop-1', 'booking-' + i)),
+      );
+      const seqs = results.map((r) => Number(r.invoice_number.split('-')[2])).sort((a, b) => a - b);
+      expect(seqs).toEqual([1, 2, 3, 4, 5]);
+      expect(new Set(results.map((r) => r.invoice_number)).size).toBe(5);
+    });
+
+    it('keeps sequences per property and never touches the CN counter', async () => {
+      const inv = await service.generateInvoice('prop-1', 'booking-1');
+      const other = await service.generateInvoice('prop-2', 'booking-2');
+      expect(inv.invoice_number.split('-')[2]).toBe('0001');
+      expect(other.invoice_number.split('-')[2]).toBe('0001');
+      expect(Object.keys(sequences).filter((k) => k.endsWith('|INV'))).toHaveLength(2);
+      expect(Object.keys(sequences).filter((k) => k.endsWith('|CN'))).toHaveLength(0);
+    });
+
+    it('throws when booking not found', async () => {
+      bookingsRepo.findOne.mockResolvedValue(null);
+      await expect(service.generateInvoice('prop-1', 'nope')).rejects.toThrow(NotFoundException);
+    });
+
+    it('throws when property not found', async () => {
+      propertiesRepo.findOne.mockResolvedValue(null);
+      await expect(service.generateInvoice('prop-1', 'booking-1')).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  describe('handleBookingCheckedOut', () => {
+    it('surfaces an invoice failure as an event instead of swallowing it', async () => {
+      bookingsRepo.findOne.mockResolvedValue(null);
+      await service.handleBookingCheckedOut({ bookingId: 'b1', propertyId: 'prop-1' });
+      expect(mockEventEmitter.emit).toHaveBeenCalledWith(
+        PAYMENT_EVENTS.INVOICE_FAILED,
+        expect.objectContaining({ bookingId: 'b1', propertyId: 'prop-1' }),
+      );
+    });
+  });
+
+  describe('sendInvoiceEmail', () => {
+    it('emits invoice.send_requested with the invoice details', async () => {
+      bookingsRepo.findOne.mockResolvedValue(mockBooking);
+      propertiesRepo.findOne.mockResolvedValue(mockProperty);
+      invoicesRepo.find.mockResolvedValue([
+        {
+          id: 'inv-1',
+          invoice_number: 'INV-2026-0001',
+          invoice_type: InvoiceType.TAX_INVOICE,
+          status: InvoiceStatus.ISSUED,
+          total: 3000,
+          currency: 'ZAR',
+          due_date: '2026-05-28',
+          guest_details: { name: 'John Doe' },
+        },
+      ]);
+
+      const result = await service.sendInvoiceEmail('prop-1', 'booking-1');
+
+      expect(result.success).toBe(true);
+      expect(mockEventEmitter.emit).toHaveBeenCalledWith(
+        PAYMENT_EVENTS.INVOICE_SEND_REQUESTED,
+        expect.objectContaining({ invoiceNumber: 'INV-2026-0001', toEmail: 'john@test.com' }),
+      );
+    });
+
+    it('rejects when the guest has no email', async () => {
+      bookingsRepo.findOne.mockResolvedValue({ ...mockBooking, guest: { first_name: 'A', last_name: 'B' } });
+      await expect(service.sendInvoiceEmail('prop-1', 'booking-1')).rejects.toThrow(BadRequestException);
     });
   });
 
@@ -207,33 +300,86 @@ describe('InvoicesService', () => {
     });
   });
 
-  describe('getInvoiceByNumber', () => {
-    it('should return invoice by number', async () => {
-      invoicesRepo.findOne.mockResolvedValue({
-        id: 'inv-1',
-        invoice_number: 'INV-2026-0001',
-        booking: { guest: { email: 'john@test.com' } },
-      });
+  describe('getInvoiceForBooking', () => {
+    it('prefers the active tax invoice over a newer credit note', async () => {
+      invoicesRepo.find.mockResolvedValue([
+        { id: 'cn', invoice_type: InvoiceType.CREDIT_NOTE, status: InvoiceStatus.ISSUED },
+        { id: 'inv', invoice_type: InvoiceType.TAX_INVOICE, status: InvoiceStatus.ISSUED },
+      ]);
+      const result = await service.getInvoiceForBooking('booking-1', 'prop-1');
+      expect(result.id).toBe('inv');
+    });
+  });
 
-      const result = await service.getInvoiceByNumber('INV-2026-0001', 'john@test.com');
-      expect(result.id).toBe('inv-1');
+  describe('getInvoiceByNumber (public, B2)', () => {
+    const fullInvoice = {
+      id: 'inv-1',
+      invoice_number: 'INV-2026-0001',
+      property_id: 'prop-1',
+      booking_id: 'booking-1',
+      invoice_type: InvoiceType.TAX_INVOICE,
+      status: InvoiceStatus.ISSUED,
+      subtotal: '2608.70',
+      vat_rate: '15',
+      vat_amount: '391.30',
+      total: '3000.00',
+      amount_paid: '0',
+      currency: 'ZAR',
+      notes: 'internal note',
+      line_items: [{ description: 'Room', quantity: 3, unit_price: 1000, total: 3000 }],
+      guest_details: { name: 'John Doe', email: 'john@test.com', phone: '+27' },
+      booking: {
+        id: 'booking-1',
+        reference_number: 'POS-2026-0001',
+        guest: { id: 'g1', email: 'John@Test.com', id_number: '8001015009087' },
+      },
+    };
+
+    it('scopes the lookup to the property slug and returns a minimal DTO', async () => {
+      propertiesRepo.findOne.mockResolvedValue({ id: 'prop-1', slug: 'seaside' });
+      invoicesRepo.findOne.mockResolvedValue(fullInvoice);
+
+      const result: any = await service.getInvoiceByNumber('INV-2026-0001', 'john@test.com', 'seaside');
+
+      expect(propertiesRepo.findOne).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { slug: 'seaside' } }),
+      );
+      expect(invoicesRepo.findOne).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { invoice_number: 'INV-2026-0001', property_id: 'prop-1' } }),
+      );
+      expect(result.invoiceNumber).toBe('INV-2026-0001');
+      expect(result.total).toBe(3000);
+      expect(result.bookingReference).toBe('POS-2026-0001');
+      const json = JSON.stringify(result);
+      expect(json).not.toContain('8001015009087');
+      expect(json).not.toContain('internal note');
+      expect(result.id).toBeUndefined();
+      expect(result.booking).toBeUndefined();
+      expect(result.guest).toEqual({ name: 'John Doe', email: 'john@test.com' });
     });
 
-    it('should throw when email does not match', async () => {
-      invoicesRepo.findOne.mockResolvedValue({
-        id: 'inv-1',
-        booking: { guest: { email: 'other@test.com' } },
-      });
-
+    it('404s for an unknown property slug', async () => {
+      propertiesRepo.findOne.mockResolvedValue(null);
       await expect(
-        service.getInvoiceByNumber('INV-2026-0001', 'john@test.com'),
+        service.getInvoiceByNumber('INV-2026-0001', 'john@test.com', 'nope'),
+      ).rejects.toThrow(NotFoundException);
+      expect(invoicesRepo.findOne).not.toHaveBeenCalled();
+    });
+
+    it('404s when the email does not match', async () => {
+      propertiesRepo.findOne.mockResolvedValue({ id: 'prop-1', slug: 'seaside' });
+      invoicesRepo.findOne.mockResolvedValue(fullInvoice);
+      await expect(
+        service.getInvoiceByNumber('INV-2026-0001', 'other@test.com', 'seaside'),
       ).rejects.toThrow(NotFoundException);
     });
 
-    it('should throw when invoice not found', async () => {
+    it('404s when the invoice is not in that property', async () => {
+      propertiesRepo.findOne.mockResolvedValue({ id: 'prop-2', slug: 'other' });
       invoicesRepo.findOne.mockResolvedValue(null);
-
-      await expect(service.getInvoiceByNumber('NOPE')).rejects.toThrow(NotFoundException);
+      await expect(
+        service.getInvoiceByNumber('INV-2026-0001', 'john@test.com', 'other'),
+      ).rejects.toThrow(NotFoundException);
     });
   });
 
@@ -250,32 +396,73 @@ describe('InvoicesService', () => {
     it('should throw when invoice is already cancelled', async () => {
       invoicesRepo.findOne.mockResolvedValue({ id: 'inv-1', status: InvoiceStatus.CANCELLED });
 
-      await expect(
-        service.cancelInvoice('inv-1', 'prop-1'),
-      ).rejects.toThrow(BadRequestException);
+      await expect(service.cancelInvoice('inv-1', 'prop-1')).rejects.toThrow(BadRequestException);
     });
   });
 
   describe('generateCreditNote', () => {
-    it('should generate a credit note for a refund', async () => {
+    let originals: any[];
+    let priorCredits: any[];
+    beforeEach(() => {
+      sequences = {};
+      originals = [
+        { id: 'inv-1', invoice_number: 'INV-2026-0001', total: 3000, status: InvoiceStatus.PAID, invoice_type: InvoiceType.TAX_INVOICE },
+      ];
+      priorCredits = [];
+      const qb: any = {
+        setLock: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        getMany: jest.fn(async () => originals),
+      };
+      fakeManager.getRepository.mockReturnValue({
+        createQueryBuilder: jest.fn(() => qb),
+        find: jest.fn(async () => priorCredits),
+      });
       bookingsRepo.findOne.mockResolvedValue(mockBooking);
       propertiesRepo.findOne.mockResolvedValue(mockProperty);
-      invoicesRepo.count.mockResolvedValue(5);
+    });
 
+    it('issues a CN number from its own sequence with an ex-VAT subtotal', async () => {
       const result = await service.generateCreditNote('prop-1', 'booking-1', 500);
 
-      expect(result.invoice_number).toBe('CN-2026-0006');
+      expect(result.invoice_number).toMatch(/^CN-\d{4}-0001$/);
       expect(result.invoice_type).toBe(InvoiceType.CREDIT_NOTE);
       expect(result.total).toBe(500);
+      expect(result.vat_amount).toBe(65.22);
+      expect(result.subtotal).toBe(434.78);
+      expect(Object.keys(sequences).every((k) => k.endsWith('|CN'))).toBe(true);
       expect(result.line_items[0].description).toContain('Refund');
     });
 
-    it('should throw when booking not found', async () => {
-      bookingsRepo.findOne.mockResolvedValue(null);
+    it.each([0, -500, NaN])('rejects amount %p', async (amt) => {
+      await expect(service.generateCreditNote('prop-1', 'booking-1', amt as number)).rejects.toThrow(
+        BadRequestException,
+      );
+    });
 
-      await expect(
-        service.generateCreditNote('prop-1', 'nope', 500),
-      ).rejects.toThrow(NotFoundException);
+    it('rejects a credit above invoice total minus prior credits', async () => {
+      priorCredits = [{ total: 2800, status: InvoiceStatus.ISSUED }];
+      await expect(service.generateCreditNote('prop-1', 'booking-1', 300)).rejects.toThrow(
+        /exceeds the creditable amount/,
+      );
+      await expect(service.generateCreditNote('prop-1', 'booking-1', 200)).resolves.toBeDefined();
+    });
+
+    it('ignores cancelled credit notes when computing the cap', async () => {
+      priorCredits = [{ total: 2800, status: InvoiceStatus.CANCELLED }];
+      await expect(service.generateCreditNote('prop-1', 'booking-1', 3000)).resolves.toBeDefined();
+    });
+
+    it('rejects when there is no invoice to credit', async () => {
+      originals = [];
+      await expect(service.generateCreditNote('prop-1', 'booking-1', 100)).rejects.toThrow(BadRequestException);
+    });
+
+    it('throws when booking not found', async () => {
+      bookingsRepo.findOne.mockResolvedValue(null);
+      await expect(service.generateCreditNote('prop-1', 'nope', 500)).rejects.toThrow(NotFoundException);
     });
   });
 

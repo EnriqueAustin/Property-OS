@@ -15,6 +15,7 @@ import { PricingModule } from '../pricing/pricing.module';
 import { PromosModule } from '../promos/promos.module';
 import { TourismLevyModule } from '../tourism-levy/tourism-levy.module';
 import { PaymentsModule } from '../payments/payments.module';
+import { AuditModule } from '../audit/audit.module';
 
 @Module({
   imports: [
@@ -25,6 +26,7 @@ import { PaymentsModule } from '../payments/payments.module';
     PromosModule,
     TourismLevyModule,
     forwardRef(() => PaymentsModule),
+    AuditModule,
   ],
   providers: [BookingsService, BookingsCleanupService, GuestsService, AbandonedBookingService],
   controllers: [BookingsController, GuestsController],

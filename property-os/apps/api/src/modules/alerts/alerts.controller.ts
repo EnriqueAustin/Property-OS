@@ -37,6 +37,23 @@ export class AlertsController {
     return this.alerts.getAlertCounts(propertyId);
   }
 
+  // Static 'settings' routes must be declared before the ':alertId' param route,
+  // otherwise Express captures 'settings' as an alert id (UAT T08-F4).
+  @Get('settings')
+  @RequirePermission(Permission.SETTINGS_VIEW)
+  getSettings(@Param('propertyId', new ParseUUIDPipe()) propertyId: string) {
+    return this.alerts.getSettings(propertyId);
+  }
+
+  @Patch('settings')
+  @RequirePermission(Permission.SETTINGS_MANAGE)
+  updateSettings(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+    @Body() dto: UpdateAlertSettingsDto,
+  ) {
+    return this.alerts.updateSettings(propertyId, dto);
+  }
+
   @Patch(':alertId')
   @RequirePermission(Permission.NOTIFICATIONS_MANAGE)
   update(
@@ -51,20 +68,5 @@ export class AlertsController {
   @RequirePermission(Permission.NOTIFICATIONS_MANAGE)
   scan(@Param('propertyId', new ParseUUIDPipe()) propertyId: string) {
     return this.alerts.scanProperty(propertyId);
-  }
-
-  @Get('settings')
-  @RequirePermission(Permission.SETTINGS_VIEW)
-  getSettings(@Param('propertyId', new ParseUUIDPipe()) propertyId: string) {
-    return this.alerts.getSettings(propertyId);
-  }
-
-  @Patch('settings')
-  @RequirePermission(Permission.SETTINGS_MANAGE)
-  updateSettings(
-    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
-    @Body() dto: UpdateAlertSettingsDto,
-  ) {
-    return this.alerts.updateSettings(propertyId, dto);
   }
 }

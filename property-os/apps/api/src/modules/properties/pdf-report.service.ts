@@ -1,6 +1,21 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import PDFDocument = require('pdfkit');
 import { ReportsService } from './reports.service';
+
+export const PDF_REPORT_TYPES = [
+  'occupancy',
+  'revenue',
+  'bookings-by-source',
+  'financial-summary',
+  'tax',
+  'refunds',
+  'outstanding-balances',
+  'payment-methods',
+] as const;
+export type PdfReportType = (typeof PDF_REPORT_TYPES)[number];
+
+/** Types supported by ReportsService.exportCsv (it has no 'refunds'). */
+export const CSV_REPORT_TYPES: readonly string[] = PDF_REPORT_TYPES.filter((t) => t !== 'refunds');
 
 @Injectable()
 export class PdfReportService {
@@ -14,47 +29,62 @@ export class PdfReportService {
     groupBy?: string,
     propertyName?: string,
   ): Promise<Buffer> {
+    if (!PDF_REPORT_TYPES.includes(type as PdfReportType)) {
+      throw new BadRequestException(`Unknown report type: ${type}`);
+    }
+
     const doc = new PDFDocument({ size: 'A4', margin: 50 });
     const chunks: Buffer[] = [];
 
-    return new Promise(async (resolve, reject) => {
+    // No async executor: errors thrown while rendering must reject this promise
+    // (an async executor turns them into unhandled rejections and crashes the
+    // process, UAT finding C1).
+    const finished = new Promise<Buffer>((resolve, reject) => {
       doc.on('data', (chunk: Buffer) => chunks.push(chunk));
       doc.on('end', () => resolve(Buffer.concat(chunks)));
       doc.on('error', reject);
-
-      this.addHeader(doc, type, startDate, endDate, propertyName);
-
-      switch (type) {
-        case 'occupancy':
-          await this.renderOccupancy(doc, propertyId, startDate, endDate, groupBy);
-          break;
-        case 'revenue':
-          await this.renderRevenue(doc, propertyId, startDate, endDate, groupBy);
-          break;
-        case 'bookings-by-source':
-          await this.renderBookingsBySource(doc, propertyId, startDate, endDate);
-          break;
-        case 'financial-summary':
-          await this.renderFinancialSummary(doc, propertyId, startDate, endDate);
-          break;
-        case 'tax':
-          await this.renderTax(doc, propertyId, startDate, endDate, groupBy);
-          break;
-        case 'refunds':
-          await this.renderRefunds(doc, propertyId, startDate, endDate);
-          break;
-        case 'outstanding-balances':
-          await this.renderOutstandingBalances(doc, propertyId);
-          break;
-        case 'payment-methods':
-          await this.renderPaymentMethods(doc, propertyId, startDate, endDate);
-          break;
-        default:
-          doc.fontSize(14).text(`Unknown report type: ${type}`);
-      }
-
-      doc.end();
     });
+
+    try {
+      this.addHeader(doc, type, startDate, endDate, propertyName);
+      await this.renderBody(doc, propertyId, type, startDate, endDate, groupBy);
+      doc.end();
+    } catch (err) {
+      doc.destroy();
+      finished.catch(() => undefined);
+      throw err;
+    }
+    return finished;
+  }
+
+  private async renderBody(
+    doc: PDFKit.PDFDocument,
+    propertyId: string,
+    type: string,
+    startDate: string,
+    endDate: string,
+    groupBy?: string,
+  ) {
+    switch (type) {
+      case 'occupancy':
+        return this.renderOccupancy(doc, propertyId, startDate, endDate, groupBy);
+      case 'revenue':
+        return this.renderRevenue(doc, propertyId, startDate, endDate, groupBy);
+      case 'bookings-by-source':
+        return this.renderBookingsBySource(doc, propertyId, startDate, endDate);
+      case 'financial-summary':
+        return this.renderFinancialSummary(doc, propertyId, startDate, endDate);
+      case 'tax':
+        return this.renderTax(doc, propertyId, startDate, endDate, groupBy);
+      case 'refunds':
+        return this.renderRefunds(doc, propertyId, startDate, endDate);
+      case 'outstanding-balances':
+        return this.renderOutstandingBalances(doc, propertyId);
+      case 'payment-methods':
+        return this.renderPaymentMethods(doc, propertyId, startDate, endDate);
+      default:
+        throw new BadRequestException(`Unknown report type: ${type}`);
+    }
   }
 
   private addHeader(

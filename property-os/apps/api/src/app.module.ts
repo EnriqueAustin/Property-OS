@@ -73,13 +73,37 @@ import { PropertyGuardModule } from './common/guards/property-guard.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { throttlerConfig } from './common/throttler/throttler.config';
+import { SentryModule } from '@sentry/nestjs/setup';
+import { LoggingModule } from './common/logging/logging.module';
+import { HealthModule } from './modules/health/health.module';
+import { AdminModule } from './modules/admin/admin.module';
+import { LocksModule } from './common/locks/locks.module';
+import { StorageModule } from './modules/storage/storage.module';
+import { QueueModule } from './modules/queue/queue.module';
+import { BillingModule } from './modules/billing/billing.module';
+import { CsrfGuard } from './modules/auth/guards/csrf.guard';
+import { GuestAccessModule } from './modules/bookings/guest-access/guest-access.module';
+import { DataExportModule } from './modules/data-export/data-export.module';
+import { envValidationSchema } from './config/env.validation';
 
 @Module({
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: '.env',
+      // Fail fast at boot if required env vars are missing/invalid (audit P1).
+      validationSchema: envValidationSchema,
+      validationOptions: {
+        // Report every problem at once rather than one at a time.
+        abortEarly: false,
+      },
     }),
+    // Structured JSON logging + request IDs (audit P1). Imported first so the
+    // app logger is available everywhere.
+    LoggingModule,
+    // Sentry request context + performance tracing (no-op unless SENTRY_DSN is
+    // set; Sentry.init runs in common/logging/instrument.ts, imported by main).
+    SentryModule.forRoot(),
     EventEmitterModule.forRoot(),
     ScheduleModule.forRoot(),
     ThrottlerModule.forRoot(throttlerConfig),
@@ -108,6 +132,11 @@ import { throttlerConfig } from './common/throttler/throttler.config';
         username: configService.get<string>('DB_USER'),
         password: configService.get<string>('DB_PASSWORD'),
         database: configService.get<string>('DB_NAME'),
+        // Pick up every entity registered via TypeOrmModule.forFeature across
+        // feature modules, so the hand-maintained list below can't drift out of
+        // sync (audit P1). The explicit list is retained as a safety net for
+        // any entity that isn't registered through forFeature.
+        autoLoadEntities: true,
         entities: [
           User,
           RefreshToken,
@@ -152,7 +181,10 @@ import { throttlerConfig } from './common/throttler/throttler.config';
           AbandonedBooking,
         ],
         synchronize: configService.get<string>('DB_SYNCHRONIZE') === 'true',
-        migrationsRun: true,
+        // Don't run migrations on every boot by default: with >1 API instance
+        // it races. Run them as a dedicated release step (`npm run migration:run`).
+        // Opt in per-environment with DB_MIGRATIONS_RUN=true (audit P1).
+        migrationsRun: configService.get<string>('DB_MIGRATIONS_RUN') === 'true',
         // Load every migration by glob so new files (AddRoomPhotos,
         // AddBookingMode, PII encryption, erasure requests, …) register
         // automatically instead of having to be hand-listed here (audit P1).
@@ -166,6 +198,10 @@ import { throttlerConfig } from './common/throttler/throttler.config';
       inject: [ConfigService],
     }),
     CacheModule,
+    LocksModule,
+    StorageModule,
+    QueueModule.forRoot(),
+    HealthModule,
     PropertyGuardModule,
     AuthModule,
     PropertiesModule,
@@ -185,6 +221,10 @@ import { throttlerConfig } from './common/throttler/throttler.config';
     PackagesModule,
     TourismLevyModule,
     AccountingModule,
+    AdminModule,
+    BillingModule,
+    GuestAccessModule,
+    DataExportModule,
   ],
   controllers: [AppController],
   providers: [
@@ -200,6 +240,10 @@ import { throttlerConfig } from './common/throttler/throttler.config';
     {
       provide: APP_GUARD,
       useClass: ThrottlerGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: CsrfGuard,
     },
   ],
 })

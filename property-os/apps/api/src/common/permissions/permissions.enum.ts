@@ -45,6 +45,9 @@ export enum Permission {
   // Audit log
   AUDIT_VIEW = 'audit:view',
 
+  // Tenant data export / offboarding (owner-only by default)
+  DATA_EXPORT = 'data:export',
+
   // Front desk / folio
   FRONTDESK_VIEW = 'frontdesk:view',
   FRONTDESK_MANAGE = 'frontdesk:manage',
@@ -56,41 +59,31 @@ export enum Permission {
 
 export const ALL_PERMISSIONS = Object.values(Permission);
 
+/**
+ * Role default permission sets. These apply whenever a membership's explicit
+ * `permissions` array is empty; a non-empty array is an explicit override.
+ *
+ * - owner: everything.
+ * - manager: everything except data export/erasure and settings management.
+ * - staff (front desk): bookings, guests, folio/payments/invoices, availability
+ *   blocking (via FRONTDESK_MANAGE), housekeeping, front desk.
+ * - housekeeping: housekeeping only, plus read of rooms/bookings for the task page.
+ */
 export const DEFAULT_PERMISSIONS: Record<string, Permission[]> = {
   owner: [...ALL_PERMISSIONS],
 
-  manager: [
-    Permission.BOOKINGS_VIEW,
-    Permission.BOOKINGS_MANAGE,
-    Permission.INVENTORY_VIEW,
-    Permission.INVENTORY_MANAGE,
-    Permission.GUESTS_VIEW,
-    Permission.GUESTS_MANAGE,
-    Permission.PAYMENTS_VIEW,
-    Permission.PAYMENTS_MANAGE,
-    Permission.ACCOUNTING_VIEW,
-    Permission.ACCOUNTING_MANAGE,
-    Permission.REPORTS_VIEW,
-    Permission.HOUSEKEEPING_VIEW,
-    Permission.HOUSEKEEPING_MANAGE,
-    Permission.CHANNELS_VIEW,
-    Permission.CHANNELS_MANAGE,
-    Permission.PRICING_VIEW,
-    Permission.PRICING_MANAGE,
-    Permission.SETTINGS_VIEW,
-    Permission.FRONTDESK_VIEW,
-    Permission.FRONTDESK_MANAGE,
-    Permission.NOTIFICATIONS_VIEW,
-    Permission.NOTIFICATIONS_MANAGE,
-    Permission.STAFF_VIEW,
-    Permission.AUDIT_VIEW,
-  ],
+  manager: ALL_PERMISSIONS.filter(
+    (p) => p !== Permission.DATA_EXPORT && p !== Permission.SETTINGS_MANAGE,
+  ),
 
   staff: [
     Permission.BOOKINGS_VIEW,
     Permission.BOOKINGS_MANAGE,
     Permission.INVENTORY_VIEW,
     Permission.GUESTS_VIEW,
+    Permission.GUESTS_MANAGE,
+    Permission.PAYMENTS_VIEW,
+    Permission.PAYMENTS_MANAGE,
     Permission.HOUSEKEEPING_VIEW,
     Permission.HOUSEKEEPING_MANAGE,
     Permission.FRONTDESK_VIEW,
@@ -101,8 +94,15 @@ export const DEFAULT_PERMISSIONS: Record<string, Permission[]> = {
   housekeeping: [
     Permission.HOUSEKEEPING_VIEW,
     Permission.HOUSEKEEPING_MANAGE,
+    Permission.INVENTORY_VIEW,
+    Permission.BOOKINGS_VIEW,
   ],
 };
+
+/** Default permissions for a role (copy), empty for unknown roles. */
+export function getRoleDefaultPermissions(role: string): Permission[] {
+  return [...(DEFAULT_PERMISSIONS[role] ?? [])];
+}
 
 export const PERMISSION_GROUPS = [
   {
@@ -152,6 +152,10 @@ export const PERMISSION_GROUPS = [
   {
     label: 'Audit Log',
     permissions: [Permission.AUDIT_VIEW],
+  },
+  {
+    label: 'Data Export',
+    permissions: [Permission.DATA_EXPORT],
   },
   {
     label: 'Front Desk & Folio',

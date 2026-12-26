@@ -32,6 +32,7 @@ export default function StaffPage() {
   const [showInvite, setShowInvite] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [message, setMessage] = useState('');
 
   const [form, setForm] = useState({
@@ -48,7 +49,10 @@ export default function StaffPage() {
     try {
       const res = await api.get<StaffMember[]>(`/properties/${property.id}/staff`);
       setMembers(Array.isArray(res) ? res : []);
-    } catch { /* ignore */ }
+      setLoadError('');
+    } catch (err: any) {
+      setLoadError(err?.message || 'Failed to load staff');
+    }
     setLoading(false);
   };
 
@@ -135,6 +139,13 @@ export default function StaffPage() {
       </div>
 
       {message && <div className="mb-4 p-3 rounded-lg bg-accent/10 text-accent text-sm">{message}</div>}
+
+      {loadError && (
+        <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm flex items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <button onClick={() => load()} className="shrink-0 px-3 py-1 rounded border border-danger/30 text-xs font-medium hover:bg-danger/10">Retry</button>
+        </div>
+      )}
 
       {/* Summary cards */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">

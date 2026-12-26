@@ -4,6 +4,8 @@ export const PAYMENT_EVENTS = {
   REFUNDED: 'payment.refunded',
   BALANCE_DUE: 'payment.balance_due',
   INVOICE_GENERATED: 'payment.invoice_generated',
+  INVOICE_SEND_REQUESTED: 'invoice.send_requested',
+  INVOICE_FAILED: 'payment.invoice_failed',
 } as const;
 
 export class PaymentCompletedEvent {
@@ -44,5 +46,30 @@ export class InvoiceGeneratedEvent {
     public readonly bookingId: string,
     public readonly invoiceId: string,
     public readonly invoiceNumber: string,
+  ) {}
+}
+
+/** Emitted when staff ask for an invoice to be emailed; the notifications module delivers it. */
+export class InvoiceSendRequestedEvent {
+  constructor(
+    public readonly propertyId: string,
+    public readonly bookingId: string,
+    public readonly invoiceId: string,
+    public readonly invoiceNumber: string,
+    public readonly toEmail: string,
+    public readonly guestName: string,
+    public readonly total: number,
+    public readonly currency: string,
+    public readonly dueDate: string,
+    public readonly propertyName: string,
+  ) {}
+}
+
+/** Emitted when invoice generation on checkout fails (so alerts/ops can surface it). */
+export class InvoiceFailedEvent {
+  constructor(
+    public readonly propertyId: string,
+    public readonly bookingId: string,
+    public readonly reason: string,
   ) {}
 }

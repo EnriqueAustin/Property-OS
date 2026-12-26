@@ -29,13 +29,13 @@ export enum InvoiceType {
 @Entity('invoices')
 @Index('idx_invoices_booking', ['booking_id'])
 @Index('idx_invoices_property', ['property_id'])
-@Index('idx_invoices_number', ['invoice_number'], { unique: true })
+@Index('idx_invoices_number', ['property_id', 'invoice_number'], { unique: true })
 @Index('idx_invoices_status', ['status'])
 export class Invoice {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
-  @Column({ type: 'varchar', length: 30, unique: true })
+  @Column({ type: 'varchar', length: 30, })
   invoice_number: string;
 
   @Column({ type: 'uuid' })

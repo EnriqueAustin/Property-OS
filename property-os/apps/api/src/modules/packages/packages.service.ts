@@ -4,7 +4,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { IsNull, Repository } from 'typeorm';
+import { FolioItem, FolioCategory } from '../frontdesk/entities/folio-item.entity';
 import { Package, PackagePricingType } from './entities/package.entity';
 import { BookingPackage } from './entities/booking-package.entity';
 import { Booking } from '../bookings/entities/booking.entity';
@@ -26,6 +27,8 @@ export class PackagesService {
     private bookingsRepo: Repository<Booking>,
     @InjectRepository(Guest)
     private guestsRepo: Repository<Guest>,
+    @InjectRepository(FolioItem)
+    private folioRepo: Repository<FolioItem>,
   ) {}
 
   async create(propertyId: string, dto: CreatePackageDto) {
@@ -123,6 +126,15 @@ export class PackagesService {
     if (!pkg) throw new NotFoundException('Package not found');
 
     const quantity = dto.quantity ?? 1;
+    if (!Number.isInteger(quantity) || quantity < 1) {
+      throw new BadRequestException('Quantity must be a whole number of at least 1');
+    }
+    if (stage === 'booking' && !pkg.available_at_booking) {
+      throw new BadRequestException('This package is not available at booking');
+    }
+    if (stage === 'checkin' && !pkg.available_at_checkin) {
+      throw new BadRequestException('This package is not available at check-in');
+    }
     const unitPrice = this.calculateUnitPrice(pkg, booking);
     const totalPrice = unitPrice * quantity;
 
@@ -136,7 +148,28 @@ export class PackagesService {
       added_at_stage: stage,
     });
 
-    return this.bookingPackagesRepo.save(bp);
+    const saved = await this.bookingPackagesRepo.save(bp);
+
+    // B9: a package added after booking is charged through the folio. Folio
+    // lines are part of the booking ledger, so the amount reaches the balance,
+    // payment summary and invoice. booking.total_price is NOT changed: the
+    // ledger already adds folio charges, so changing both would double-charge.
+    await this.folioRepo.save(
+      this.folioRepo.create({
+        booking_id: bookingId,
+        property_id: propertyId,
+        category: FolioCategory.OTHER,
+        description: `Package: ${pkg.name}`,
+        amount: unitPrice,
+        quantity,
+        total: totalPrice,
+        is_credit: false,
+        posted_by: stage === 'during_stay' ? 'staff' : 'guest',
+        notes: `booking_package:${saved.id}`,
+      }),
+    );
+
+    return saved;
   }
 
   async removeFromBooking(bookingPackageId: string, propertyId: string) {
@@ -144,6 +177,21 @@ export class PackagesService {
       where: { id: bookingPackageId, property_id: propertyId },
     });
     if (!bp) throw new NotFoundException('Booking package not found');
+    // Void the folio charge posted for it (if any) so the ledger drops it too.
+    const line = await this.folioRepo.findOne({
+      where: {
+        booking_id: bp.booking_id,
+        property_id: propertyId,
+        notes: `booking_package:${bp.id}`,
+        voided_at: IsNull(),
+      },
+    });
+    if (line) {
+      line.voided_at = new Date();
+      line.voided_by = 'system';
+      line.void_reason = 'Package removed from booking';
+      await this.folioRepo.save(line);
+    }
     return this.bookingPackagesRepo.remove(bp);
   }
 
@@ -169,6 +217,9 @@ export class PackagesService {
     if (!booking) throw new NotFoundException('Booking not found');
     if (booking.guest?.email?.toLowerCase() !== email.toLowerCase()) {
       throw new NotFoundException('Booking not found');
+    }
+    if (!['pending', 'confirmed', 'checked_in'].includes(String(booking.status))) {
+      throw new BadRequestException('Add-ons can only be added to an active booking');
     }
 
     return this.addToBooking(

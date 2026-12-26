@@ -1,4 +1,4 @@
-import { IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsEnum,IsNotEmpty, IsOptional, IsString } from 'class-validator';
 import { AccountingProviderType } from '../entities/accounting-connection.entity';
 
 export class ConnectAccountingDto {
@@ -25,15 +25,19 @@ export class UpdateConnectionSettingsDto {
   @IsOptional()
   defaultTaxType?: string;
 
+  @IsBoolean()
   @IsOptional()
   autoSyncEnabled?: boolean;
 
+  @IsBoolean()
   @IsOptional()
   syncInvoices?: boolean;
 
+  @IsBoolean()
   @IsOptional()
   syncPayments?: boolean;
 
+  @IsBoolean()
   @IsOptional()
   syncCreditNotes?: boolean;
 }

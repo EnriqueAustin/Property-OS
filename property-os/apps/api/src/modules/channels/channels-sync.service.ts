@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { runExclusive } from '../../common/locks/lock.service';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Not, Repository } from 'typeorm';
 import { Channel, ChannelStatus } from './entities/channel.entity';
@@ -25,6 +26,13 @@ export class ChannelsSyncService {
 
   @Cron(CronExpression.EVERY_5_MINUTES)
   async syncDueChannels() {
+    // Distributed lock so only one instance runs this tick (audit P1).
+    await runExclusive('cron:channels-sync-due', 4 * 60 * 1000, () =>
+      this.syncDueChannelsImpl(),
+    );
+  }
+
+  private async syncDueChannelsImpl() {
     const channels = await this.channelsRepo.find({
       where: {
         status: Not(ChannelStatus.DISCONNECTED),

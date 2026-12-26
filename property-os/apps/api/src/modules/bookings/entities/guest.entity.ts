@@ -48,6 +48,9 @@ export class Guest {
   })
   id_number: string;
 
+  @Column({ type: 'varchar', length: 30, nullable: true })
+  id_type: string | null;
+
   @Column({ type: 'text', nullable: true })
   notes: string;
 

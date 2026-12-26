@@ -29,19 +29,10 @@ function AcceptInviteForm() {
 
     setLoading(true);
     try {
-      const res = await api.post<{ tokens?: { accessToken: string; refreshToken: string } }>(
-        '/auth/accept-invite',
-        { token, password },
-      );
-      if (res.tokens?.accessToken) {
-        api.setToken(res.tokens.accessToken);
-        if (res.tokens.refreshToken) {
-          localStorage.setItem('pos_refresh_token', res.tokens.refreshToken);
-        }
-        window.location.href = '/dashboard';
-        return;
-      }
-      window.location.href = '/login';
+      // The API sets httpOnly session cookies on success.
+      await api.post('/auth/accept-invite', { token, password });
+      api.setToken('cookie');
+      window.location.href = '/dashboard';
     } catch (err: any) {
       setError(err.message || 'This invite link is invalid or has expired.');
       setLoading(false);

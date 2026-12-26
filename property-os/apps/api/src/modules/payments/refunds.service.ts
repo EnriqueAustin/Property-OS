@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
@@ -8,10 +9,20 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Repository } from 'typeorm';
 import { Refund, RefundStatus } from './entities/refund.entity';
-import { Payment, PaymentStatus, PaymentType } from './entities/payment.entity';
+import {
+  Payment,
+  PaymentProvider,
+  PaymentStatus,
+  PaymentType,
+} from './entities/payment.entity';
+import { PaymentSettings } from './entities/payment-settings.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CreateRefundDto, ApproveRefundDto, RejectRefundDto } from './dto/refund.dto';
 import { PAYMENT_EVENTS, PaymentRefundedEvent } from './events/payment.events';
+import { refundPayfastPayment } from './utils/payfast.util';
+
+/** How a given refund is actually settled. */
+export type RefundMode = 'payfast_api' | 'manual';
 
 @Injectable()
 export class RefundsService {
@@ -22,6 +33,8 @@ export class RefundsService {
     private refundsRepo: Repository<Refund>,
     @InjectRepository(Payment)
     private paymentsRepo: Repository<Payment>,
+    @InjectRepository(PaymentSettings)
+    private settingsRepo: Repository<PaymentSettings>,
     @InjectRepository(Booking)
     private bookingsRepo: Repository<Booking>,
     private eventEmitter: EventEmitter2,
@@ -34,7 +47,8 @@ export class RefundsService {
     if (!booking) throw new NotFoundException('Booking not found');
 
     const payment = await this.paymentsRepo.findOne({
-      where: { id: dto.originalPaymentId, property_id: propertyId },
+      // N10: the payment must belong to the refund's booking, not just the property.
+      where: { id: dto.originalPaymentId, property_id: propertyId, booking_id: dto.bookingId },
     });
     if (!payment) throw new NotFoundException('Original payment not found');
     if (payment.status !== PaymentStatus.COMPLETED) {
@@ -75,6 +89,13 @@ export class RefundsService {
     if (refund.status !== RefundStatus.REQUESTED) {
       throw new BadRequestException('Refund is not in requested state');
     }
+    // B15: separation of duties. The person who requested a refund can't approve it.
+    if (refund.requested_by && userId && refund.requested_by === userId) {
+      throw new ForbiddenException({
+        code: 'REFUND_SELF_APPROVAL',
+        message: 'A refund must be approved by someone other than the person who requested it',
+      });
+    }
 
     refund.status = RefundStatus.APPROVED;
     refund.approved_by = userId;
@@ -97,6 +118,63 @@ export class RefundsService {
     return this.refundsRepo.save(refund);
   }
 
+  /**
+   * Decide how a refund will be settled, without performing it. Used by the
+   * dashboard so it can tell the owner whether PayFast will be called
+   * automatically or whether they must transfer the money themselves.
+   */
+  async getRefundMode(refundId: string, propertyId: string): Promise<{
+    mode: RefundMode;
+    provider: string | null;
+    reason: string;
+  }> {
+    const refund = await this.getRefund(refundId, propertyId);
+    const originalPayment = await this.paymentsRepo.findOne({
+      where: { id: refund.original_payment_id },
+    });
+    return this.resolveRefundMode(originalPayment, propertyId);
+  }
+
+  private async resolveRefundMode(
+    originalPayment: Payment | null,
+    propertyId: string,
+  ): Promise<{ mode: RefundMode; provider: string | null; reason: string }> {
+    const provider = originalPayment?.provider ?? null;
+    if (provider !== PaymentProvider.PAYFAST) {
+      return {
+        mode: 'manual',
+        provider,
+        reason: 'Non-PayFast payment — the owner issues the refund manually.',
+      };
+    }
+
+    if (!originalPayment?.provider_ref) {
+      return {
+        mode: 'manual',
+        provider,
+        reason: 'No PayFast transaction id recorded — refund via the PayFast dashboard.',
+      };
+    }
+
+    const settings = await this.settingsRepo.findOne({
+      where: { property_id: propertyId },
+    });
+    if (!settings?.payfast_merchant_id || !settings?.payfast_passphrase) {
+      return {
+        mode: 'manual',
+        provider,
+        reason:
+          'PayFast merchant id / passphrase not configured — the refund API is unavailable.',
+      };
+    }
+
+    return {
+      mode: 'payfast_api',
+      provider,
+      reason: 'PayFast refund API is configured for this property.',
+    };
+  }
+
   async processRefund(refundId: string, propertyId: string, userId: string) {
     const refund = await this.getRefund(refundId, propertyId);
     if (refund.status !== RefundStatus.APPROVED) {
@@ -108,18 +186,53 @@ export class RefundsService {
     refund.processed_at = new Date();
     await this.refundsRepo.save(refund);
 
-    // For PayFast refunds, the actual refund would be processed via PayFast API.
-    // For EFT/manual, mark as completed immediately (owner handles the actual transfer).
     const originalPayment = await this.paymentsRepo.findOne({
       where: { id: refund.original_payment_id },
     });
+    const { mode } = await this.resolveRefundMode(originalPayment, propertyId);
 
-    if (originalPayment?.provider === 'payfast') {
-      // PayFast refund API integration would go here.
-      // For now, mark as completed — owner processes manually via PayFast dashboard.
-      this.logger.log(`PayFast refund for ${refund.id} — process via PayFast dashboard`);
+    if (mode === 'payfast_api') {
+      const settings = await this.settingsRepo.findOne({
+        where: { property_id: propertyId },
+      });
+
+      const result = await refundPayfastPayment({
+        pfPaymentId: originalPayment!.provider_ref,
+        merchantId: settings!.payfast_merchant_id,
+        passphrase: settings!.payfast_passphrase,
+        amount: Number(refund.amount),
+        reason: refund.reason_details || refund.reason,
+        sandbox: settings!.payfast_sandbox,
+      });
+
+      if (!result.success) {
+        // Leave it clearly FAILED so the owner can retry or refund manually.
+        refund.status = RefundStatus.FAILED;
+        refund.provider_data = { mode, error: result.error, response: result.data };
+        refund.notes =
+          (refund.notes ? refund.notes + '\n' : '') +
+          `PayFast refund API failed: ${result.error}`;
+        const saved = await this.refundsRepo.save(refund);
+        this.logger.warn(`PayFast refund ${refund.id} failed: ${result.error}`);
+        return saved;
+      }
+
+      if (result.providerRef) refund.provider_ref = result.providerRef;
+      refund.provider_data = { mode, response: result.data };
+      await this.refundsRepo.save(refund);
+      this.logger.log(`PayFast refund ${refund.id} accepted by PayFast`);
+      return this.completeRefund(refundId, propertyId);
     }
 
+    // Manual mode: there is no automated transfer — the owner settles the money
+    // (bank/EFT or the PayFast dashboard). We record it as completed so the
+    // booking balance reflects reality.
+    refund.provider_data = { mode };
+    refund.notes =
+      (refund.notes ? refund.notes + '\n' : '') +
+      'Manual refund — settle the payment outside PropertyOS, then it is recorded here.';
+    await this.refundsRepo.save(refund);
+    this.logger.log(`Manual refund ${refund.id} — owner settles the transfer`);
     return this.completeRefund(refundId, propertyId);
   }
 
@@ -182,6 +295,28 @@ export class RefundsService {
 
   async getRefundById(refundId: string, propertyId: string) {
     return this.getRefund(refundId, propertyId);
+  }
+
+  /**
+   * Whether this property can settle PayFast refunds automatically via the
+   * PayFast refund API, plus a human-readable explanation for the dashboard.
+   */
+  async getRefundCapability(propertyId: string) {
+    const settings = await this.settingsRepo.findOne({
+      where: { property_id: propertyId },
+    });
+    const payfastApiEnabled = !!(
+      settings?.payfast_enabled &&
+      settings?.payfast_merchant_id &&
+      settings?.payfast_passphrase
+    );
+
+    return {
+      payfastApiEnabled,
+      message: payfastApiEnabled
+        ? 'PayFast card payments are refunded automatically through the PayFast refund API when you process them. EFT, cash and card-machine payments are settled manually by you and only recorded here.'
+        : 'Refunds are manual: processing a refund records it here, but you transfer the money yourself via your bank or the PayFast dashboard. Add a PayFast merchant ID and passphrase in Payment Settings to enable automatic PayFast refunds.',
+    };
   }
 
   private async getRefund(refundId: string, propertyId: string): Promise<Refund> {

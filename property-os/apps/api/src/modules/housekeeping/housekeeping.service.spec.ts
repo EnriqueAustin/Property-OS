@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { HousekeepingService } from './housekeeping.service';
@@ -118,7 +118,7 @@ describe('HousekeepingService', () => {
 
     it('should block room availability when task is maintenance and blocks_room=true', async () => {
       tasksRepo.save.mockResolvedValue(mockTask({ task_type: TaskType.MAINTENANCE, blocks_room: true }));
-      mockDataSource.query.mockResolvedValue(undefined);
+      mockDataSource.query.mockResolvedValue([{ '?column?': 1 }]);
 
       await service.create('prop-1', {
         task_type: TaskType.MAINTENANCE,
@@ -130,9 +130,46 @@ describe('HousekeepingService', () => {
       } as any);
 
       expect(mockDataSource.query).toHaveBeenCalledWith(
-        expect.stringContaining("SET status = 'maintenance'"),
-        ['room-1', '2026-06-01'],
+        expect.stringContaining('FROM rooms WHERE id = $1 AND property_id = $2'),
+        ['room-1', 'prop-1'],
       );
+      expect(mockDataSource.query).toHaveBeenCalledWith(
+        expect.stringMatching(/SET status = 'maintenance'[\s\S]*property_id = \$3/),
+        ['room-1', '2026-06-01', 'prop-1'],
+      );
+    });
+
+    it('rejects a room_id from another property (N2)', async () => {
+      mockDataSource.query.mockResolvedValue([]);
+
+      await expect(
+        service.create('prop-1', {
+          task_type: TaskType.MAINTENANCE,
+          title: 'Fix AC',
+          due_date: '2026-06-01',
+          blocks_room: true,
+          room_id: 'foreign-room',
+        } as any),
+      ).rejects.toThrow(BadRequestException);
+      expect(tasksRepo.save).not.toHaveBeenCalled();
+      expect(mockDataSource.query).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a booking_id from another property (N2)', async () => {
+      bookingsRepo.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.create('prop-1', {
+          task_type: TaskType.CHECKOUT_CLEAN,
+          title: 'Clean',
+          due_date: '2026-06-01',
+          booking_id: 'foreign-booking',
+        } as any),
+      ).rejects.toThrow(BadRequestException);
+      expect(bookingsRepo.findOne).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: 'foreign-booking', property_id: 'prop-1' } }),
+      );
+      expect(tasksRepo.save).not.toHaveBeenCalled();
     });
 
     it('should NOT block room when blocks_room=false', async () => {

@@ -15,6 +15,7 @@ export enum FolioCategory {
   DEPOSIT = 'deposit',
   PAYMENT = 'payment',
   REFUND = 'refund',
+  DISCOUNT = 'discount',
   MINIBAR = 'minibar',
   RESTAURANT = 'restaurant',
   LAUNDRY = 'laundry',
@@ -60,6 +61,19 @@ export class FolioItem {
 
   @Column({ type: 'text', nullable: true })
   notes: string;
+
+  /** payments row mirrored by this line (payment / deposit / refund categories). */
+  @Column({ type: 'uuid', nullable: true })
+  payment_id: string | null;
+
+  @Column({ type: 'timestamp with time zone', nullable: true })
+  voided_at: Date | null;
+
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  voided_by: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  void_reason: string | null;
 
   @CreateDateColumn({ type: 'timestamp with time zone' })
   created_at: Date;

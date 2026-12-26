@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
 import { api } from '../../../lib/api';
+import { useAuth } from '../../../lib/auth-context';
 import { formatCurrency, formatDate } from '../../../lib/format';
 import { Printer } from 'lucide-react';
 
@@ -35,20 +36,27 @@ interface InvoiceData {
 export default function InvoicePrintPage() {
   const params = useParams();
   const searchParams = useSearchParams();
+  const { property } = useAuth();
   const [invoice, setInvoice] = useState<InvoiceData | null>(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    const propertyId = searchParams.get('propertyId');
+    const propertyId = searchParams.get('propertyId') || property?.id;
     const bookingId = searchParams.get('bookingId');
-    if (!propertyId || !bookingId) {
-      setError('Missing property or booking ID');
+    const number = decodeURIComponent(String(params?.number ?? ''));
+    if (!propertyId) return; // wait for the active property to load
+    if (!number && !bookingId) {
+      setError('Missing invoice number');
       return;
     }
-    api.get<InvoiceData>(`/properties/${propertyId}/bookings/${bookingId}/invoice`)
+    // Load by invoice number (numbers are unique per property); fall back to the booking's invoice.
+    const path = number && number !== 'undefined'
+      ? `/properties/${propertyId}/invoices/by-number/${encodeURIComponent(number)}`
+      : `/properties/${propertyId}/bookings/${bookingId}/invoice`;
+    api.get<InvoiceData>(path)
       .then((data) => setInvoice(data))
       .catch((err: any) => setError(err.message || 'Failed to load invoice'));
-  }, [params, searchParams]);
+  }, [params, searchParams, property]);
 
   if (error) {
     return <div className="flex items-center justify-center min-h-screen"><p className="text-danger">{error}</p></div>;
@@ -57,7 +65,13 @@ export default function InvoicePrintPage() {
     return <div className="flex items-center justify-center min-h-screen"><p className="text-slate-500">Loading invoice...</p></div>;
   }
 
-  const balanceDue = Number(invoice.total) - Number(invoice.amount_paid);
+  const balanceDue = Math.round((Number(invoice.total) - Number(invoice.amount_paid)) * 100) / 100;
+  // subtotal is stored ex VAT (subtotal + VAT = total). Older rows stored the gross figure, so
+  // derive ex VAT from the total when the parts do not add up.
+  const subtotalExVat =
+    Math.abs(Number(invoice.subtotal) + Number(invoice.vat_amount) - Number(invoice.total)) < 0.02
+      ? Number(invoice.subtotal)
+      : Math.round((Number(invoice.total) - Number(invoice.vat_amount)) * 100) / 100;
   const typeLabel = invoice.invoice_type === 'credit_note' ? 'CREDIT NOTE' : invoice.invoice_type === 'proforma' ? 'PROFORMA INVOICE' : 'TAX INVOICE';
   const statusColors: Record<string, string> = {
     paid: 'text-green-700 bg-green-50',
@@ -147,7 +161,7 @@ export default function InvoicePrintPage() {
           <div className="w-72 space-y-2">
             <div className="flex justify-between text-sm">
               <span className="text-slate-500">Subtotal (excl. VAT)</span>
-              <span className="text-slate-900">{formatCurrency(Number(invoice.subtotal) - Number(invoice.vat_amount), invoice.currency)}</span>
+              <span className="text-slate-900">{formatCurrency(subtotalExVat, invoice.currency)}</span>
             </div>
             {Number(invoice.vat_amount) > 0 && (
               <div className="flex justify-between text-sm">

@@ -1,8 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { EmailTemplate } from './entities/email-template.entity';
-import { escapeHtml } from './templates/html-escape.util';
+import { escapeHtml, sanitizeTemplateHtml } from './templates/html-escape.util';
 
 const AVAILABLE_VARIABLES = {
   booking_confirmation: ['guestName', 'propertyName', 'referenceNumber', 'checkIn', 'checkOut', 'nights', 'roomName', 'totalPrice', 'currency', 'specialRequests', 'checkInTime', 'checkOutTime'],
@@ -10,7 +10,8 @@ const AVAILABLE_VARIABLES = {
   new_booking_alert: ['guestName', 'propertyName', 'referenceNumber', 'checkIn', 'checkOut', 'nights', 'roomName', 'totalPrice', 'currency', 'guestEmail', 'guestPhone'],
   payment_received: ['guestName', 'propertyName', 'referenceNumber', 'amountPaid', 'paymentMethod', 'currency'],
   pre_arrival: ['guestName', 'propertyName', 'referenceNumber', 'checkIn', 'checkOut', 'roomName', 'wifiName', 'wifiPassword', 'directions', 'propertyAddress', 'propertyPhone'],
-  post_stay_review: ['guestName', 'propertyName', 'checkIn', 'checkOut'],
+  post_stay_review: ['guestName', 'propertyName', 'checkIn', 'checkOut', 'reviewUrl'],
+  invoice: ['guestName', 'propertyName', 'invoiceNumber', 'total', 'currency', 'dueDate'],
   booking_modified: ['guestName', 'propertyName', 'referenceNumber', 'checkIn', 'checkOut', 'nights', 'roomName', 'totalPrice', 'currency', 'changes'],
 };
 
@@ -35,6 +36,10 @@ export class EmailTemplatesService {
   }
 
   async upsert(propertyId: string, templateType: string, subject: string, bodyHtml: string): Promise<EmailTemplate> {
+    if (!this.getTemplateTypes().includes(templateType)) {
+      throw new BadRequestException(`Unknown template type. Allowed: ${this.getTemplateTypes().join(', ')}`);
+    }
+    bodyHtml = sanitizeTemplateHtml(bodyHtml);
     let t = await this.templatesRepo.findOne({ where: { property_id: propertyId, template_type: templateType } });
     if (t) {
       t.subject = subject;
@@ -55,6 +60,9 @@ export class EmailTemplatesService {
     templateType: string,
     variables: Record<string, string>,
     fallback: { subject: string; html: string },
+    // Variables whose value is already-trusted HTML (e.g. the booking_modified
+    // `changes` fragment, which is escaped upstream) and must not be re-escaped.
+    rawVariables: string[] = [],
   ): Promise<{ subject: string; html: string }> {
     const custom = await this.templatesRepo.findOne({
       where: { property_id: propertyId, template_type: templateType, is_active: true },
@@ -69,8 +77,9 @@ export class EmailTemplatesService {
       // Subject is plain text (not rendered as HTML); the body is HTML, so
       // escape interpolated values there to prevent HTML/script injection from
       // guest-supplied variables (audit S9).
-      subject = subject.replace(placeholder, value ?? '');
-      html = html.replace(placeholder, escapeHtml(value));
+      // Function replacers so `$&`/`$1` in guest-supplied values stay literal.
+      subject = subject.replace(placeholder, () => value ?? '');
+      html = html.replace(placeholder, () => (rawVariables.includes(key) ? (value ?? '') : escapeHtml(value)));
     }
 
     return { subject, html };

@@ -1,18 +1,24 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Param,
   ParseUUIDPipe,
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { BookingsService } from './bookings.service';
 import { AbandonedBookingService } from './abandoned-booking.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
+import {
+  GuestSessionGuard,
+  guestSessionOf,
+} from './guest-access/guest-session.guard';
 import { Public } from '../../common/decorators/public.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
@@ -24,12 +30,17 @@ import {
   UpdateStatusDto,
 } from './dto/update-booking.dto';
 import {
-  BookingLookupDto,
   PublicPaymentInitiateDto,
   GuestCancelBookingDto,
   GuestModifyBookingDto,
   TrackBookingProgressDto,
 } from './dto/guest-portal.dto';
+import { maskBookingResponse } from '../guests/pii-mask.util';
+
+/** Every staff/public booking response masks guest.id_number (B4). */
+async function masked<T>(p: Promise<T>): Promise<T> {
+  return maskBookingResponse(await p);
+}
 
 @Controller()
 export class BookingsController {
@@ -46,9 +57,20 @@ export class BookingsController {
   create(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Body() dto: CreateBookingDto,
+    @Req() req: any,
   ) {
     dto.propertyId = propertyId;
-    return this.bookings.createBooking(dto);
+    let totalOverride: number | undefined;
+    if (dto.totalOverride != null) {
+      if (!req.propertyUser?.hasPermission(Permission.PAYMENTS_MANAGE)) {
+        throw new ForbiddenException('Price overrides require the payments:manage permission');
+      }
+      totalOverride = dto.totalOverride;
+    }
+    return masked(this.bookings.createBooking(dto, {
+      totalOverride,
+      overrideBy: req.user?.userId ?? req.user?.sub,
+    }));
   }
 
   @Get('properties/:propertyId/bookings')
@@ -58,7 +80,7 @@ export class BookingsController {
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Query() query: any,
   ) {
-    return this.bookings.listBookings(propertyId, query);
+    return masked(this.bookings.listBookings(propertyId, query));
   }
 
   @Get('properties/:propertyId/bookings/:bookingId')
@@ -68,7 +90,7 @@ export class BookingsController {
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Param('bookingId', new ParseUUIDPipe()) bookingId: string,
   ) {
-    return this.bookings.getBooking(bookingId, propertyId);
+    return masked(this.bookings.getBooking(bookingId, propertyId));
   }
 
   @Get('properties/:propertyId/bookings/group/:groupId')
@@ -78,7 +100,7 @@ export class BookingsController {
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Param('groupId', new ParseUUIDPipe()) groupId: string,
   ) {
-    return this.bookings.getBookingGroup(groupId, propertyId);
+    return masked(this.bookings.getBookingGroup(groupId, propertyId));
   }
 
   @Patch('properties/:propertyId/bookings/:bookingId')
@@ -89,7 +111,7 @@ export class BookingsController {
     @Param('bookingId', new ParseUUIDPipe()) bookingId: string,
     @Body() dto: UpdateBookingDto,
   ) {
-    return this.bookings.updateBooking(bookingId, dto, propertyId);
+    return masked(this.bookings.updateBooking(bookingId, dto, propertyId));
   }
 
   @Patch('properties/:propertyId/bookings/:bookingId/status')
@@ -100,7 +122,7 @@ export class BookingsController {
     @Param('bookingId', new ParseUUIDPipe()) bookingId: string,
     @Body() dto: UpdateStatusDto,
   ) {
-    return this.bookings.updateStatus(bookingId, dto, propertyId);
+    return masked(this.bookings.updateStatus(bookingId, dto, propertyId));
   }
 
   @Post('properties/:propertyId/bookings/:bookingId/cancel')
@@ -111,7 +133,7 @@ export class BookingsController {
     @Param('bookingId', new ParseUUIDPipe()) bookingId: string,
     @Body() dto: CancelBookingDto,
   ) {
-    return this.bookings.cancelBooking(bookingId, dto, propertyId);
+    return masked(this.bookings.cancelBooking(bookingId, dto, propertyId));
   }
 
   @Post('properties/:propertyId/bookings/group/:groupId/cancel')
@@ -122,7 +144,7 @@ export class BookingsController {
     @Param('groupId', new ParseUUIDPipe()) groupId: string,
     @Body() dto: CancelBookingDto,
   ) {
-    return this.bookings.cancelBookingGroup(groupId, dto, propertyId);
+    return masked(this.bookings.cancelBookingGroup(groupId, dto, propertyId));
   }
 
   // --- Public endpoints (no auth) -----------------------------------------
@@ -137,8 +159,10 @@ export class BookingsController {
   @Public()
   @Throttle({ default: { ttl: 60000, limit: 30 } })
   @Get('public/properties/:slug/guestbook')
-  publicGuestbook(@Param('slug') slug: string) {
-    return this.bookings.getGuestbook(slug);
+  publicGuestbook(@Param('slug') slug: string, @Req() req: any) {
+    // Optional guest session: only unlocks the wifi password.
+    const session = new GuestSessionGuard().verifyOptional(req);
+    return this.bookings.getGuestbook(slug, session?.bookingId);
   }
 
   @Public()
@@ -167,51 +191,70 @@ export class BookingsController {
   @Throttle({ default: { ttl: 60000, limit: 30 } })
   @Post('public/bookings')
   publicBooking(@Body() dto: PublicBookingDto) {
-    return this.bookings.createPublicBooking(dto);
+    return masked(this.bookings.createPublicBooking(dto));
   }
 
+  // Full booking details require a redeemed magic-link guest session (audit S4).
+  // The booking is identified by the signed session, not the request body.
   @Public()
-  @Throttle({ default: { ttl: 60000, limit: 10 } })
-  @Post('public/bookings/lookup')
-  lookupBooking(@Body() body: BookingLookupDto) {
-    return this.bookings.lookupBooking(body.referenceNumber, body.email);
-  }
-
-  @Public()
-  @Throttle({ default: { ttl: 60000, limit: 5 } })
-  @Post('public/payments/initiate')
-  publicPaymentInitiate(@Body() body: PublicPaymentInitiateDto) {
-    return this.bookings.initiatePublicPayment(body.referenceNumber, body.email, body.paymentType);
-  }
-
-  @Public()
-  @Throttle({ default: { ttl: 60000, limit: 5 } })
-  @Post('public/bookings/cancel')
-  guestCancel(@Body() body: GuestCancelBookingDto) {
-    return this.bookings.guestCancelBooking(
-      body.referenceNumber,
-      body.email,
-      body.reason,
-      body.cancelGroup,
+  @UseGuards(GuestSessionGuard)
+  @Throttle({ default: { ttl: 60000, limit: 30 } })
+  @Get('public/bookings/details')
+  guestBookingDetails(@Req() req: any) {
+    const session = guestSessionOf(req);
+    return this.bookings.lookupBooking(
+      session.referenceNumber,
+      session.email,
     );
   }
 
   @Public()
+  @UseGuards(GuestSessionGuard)
   @Throttle({ default: { ttl: 60000, limit: 5 } })
-  @Post('public/bookings/check-in')
-  onlineCheckIn(@Body() dto: OnlineCheckInDto) {
-    return this.bookings.onlineCheckIn(dto);
+  @Post('public/payments/initiate')
+  publicPaymentInitiate(
+    @Body() body: PublicPaymentInitiateDto,
+    @Req() req: any,
+  ) {
+    const session = guestSessionOf(req);
+    return this.bookings.initiatePublicPayment(
+      session.referenceNumber,
+      session.email,
+      body.paymentType,
+    );
   }
 
   @Public()
+  @UseGuards(GuestSessionGuard)
   @Throttle({ default: { ttl: 60000, limit: 5 } })
+  @Post('public/bookings/cancel')
+  guestCancel(@Body() body: GuestCancelBookingDto, @Req() req: any) {
+    const session = guestSessionOf(req);
+    return masked(this.bookings.guestCancelBooking(
+      session.referenceNumber,
+      session.email,
+      body.reason,
+      body.cancelGroup,
+    ));
+  }
+
+  // Session-gated like the other portal mutations (audit N5).
+  @Public()
+  @UseGuards(GuestSessionGuard)
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
+  @Post('public/bookings/check-in')
+  onlineCheckIn(@Body() dto: OnlineCheckInDto, @Req() req: any) {
+    const session = guestSessionOf(req);
+    return this.bookings.onlineCheckIn(session.referenceNumber, session.email, dto);
+  }
+
   // --- Abandoned booking recovery ---
 
   @Public()
-  @Throttle({ default: { ttl: 60000, limit: 30 } })
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   @Post('public/bookings/track-progress')
   trackBookingProgress(@Body() body: TrackBookingProgressDto) {
-    return this.abandonedBookings.trackAbandonment(body);
+    return this.abandonedBookings.trackFromWidget(body);
   }
 
   @Get('properties/:propertyId/abandoned-bookings/stats')
@@ -234,12 +277,14 @@ export class BookingsController {
   }
 
   @Public()
+  @UseGuards(GuestSessionGuard)
   @Throttle({ default: { ttl: 60000, limit: 5 } })
   @Patch('public/bookings/modify')
-  guestModifyBooking(@Body() body: GuestModifyBookingDto) {
+  guestModifyBooking(@Body() body: GuestModifyBookingDto, @Req() req: any) {
+    const session = guestSessionOf(req);
     return this.bookings.guestModifyBooking(
-      body.referenceNumber,
-      body.email,
+      session.referenceNumber,
+      session.email,
       {
         checkIn: body.checkIn,
         checkOut: body.checkOut,

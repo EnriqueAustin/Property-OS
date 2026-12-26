@@ -13,13 +13,16 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import { PopiaService } from './popia.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
+import {
+  GuestSessionGuard,
+  guestSessionOf,
+} from '../bookings/guest-access/guest-session.guard';
 import { Public } from '../../common/decorators/public.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
 import {
   GrantConsentDto,
   WithdrawConsentDto,
-  ErasureRequestDto,
   ConfirmErasureDto,
   CancelErasureDto,
   UpdateRetentionSettingsDto,
@@ -31,43 +34,57 @@ export class PopiaController {
 
   // --- Public endpoints (guest-facing, no auth) ---
 
+  // Consent changes act on the guest's own record, so they need the magic-link
+  // guest session (UAT T07-F6). The booking is identified by the signed
+  // session, never by a request-body reference/email, and public consent
+  // never writes PII fields such as id_number.
   @Public()
+  @UseGuards(GuestSessionGuard)
   @Throttle({ default: { ttl: 60000, limit: 10 } })
   @Post('public/consent/grant')
   grantConsent(@Body() dto: GrantConsentDto, @Req() req: any) {
+    const session = guestSessionOf(req);
     return this.popia.grantConsent(
-      dto.referenceNumber,
-      dto.email,
+      session.referenceNumber,
+      session.email,
       dto.consentTypes,
       req.ip,
       req.headers['user-agent'],
-      dto.idNumber,
     );
   }
 
   @Public()
+  @UseGuards(GuestSessionGuard)
   @Throttle({ default: { ttl: 60000, limit: 10 } })
   @Post('public/consent/withdraw')
-  withdrawConsent(@Body() dto: WithdrawConsentDto) {
+  withdrawConsent(@Body() dto: WithdrawConsentDto, @Req() req: any) {
+    const session = guestSessionOf(req);
     return this.popia.withdrawConsent(
-      dto.referenceNumber,
-      dto.email,
+      session.referenceNumber,
+      session.email,
       dto.consentTypes,
     );
   }
 
+  // Data export and erasure act on the guest's own PII, so they require a
+  // redeemed magic-link guest session (audit S4/S5). The booking is identified
+  // by the signed session, not a request body.
   @Public()
+  @UseGuards(GuestSessionGuard)
   @Throttle({ default: { ttl: 60000, limit: 5 } })
   @Post('public/data/export')
-  exportData(@Body() body: { referenceNumber: string; email: string }) {
-    return this.popia.exportGuestData(body.referenceNumber, body.email);
+  exportData(@Req() req: any) {
+    const session = guestSessionOf(req);
+    return this.popia.exportGuestData(session.referenceNumber, session.email);
   }
 
   @Public()
+  @UseGuards(GuestSessionGuard)
   @Throttle({ default: { ttl: 60000, limit: 3 } })
   @Post('public/data/erasure')
-  requestErasure(@Body() dto: ErasureRequestDto) {
-    return this.popia.requestErasure(dto.referenceNumber, dto.email);
+  requestErasure(@Req() req: any) {
+    const session = guestSessionOf(req);
+    return this.popia.requestErasure(session.referenceNumber, session.email);
   }
 
   @Public()
@@ -101,9 +118,27 @@ export class PopiaController {
   @UseGuards(PropertyGuard)
   @RequirePermission(Permission.GUESTS_VIEW)
   guestConsents(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Param('guestId', new ParseUUIDPipe()) guestId: string,
   ) {
-    return this.popia.getGuestConsents(guestId);
+    return this.popia.getGuestConsents(guestId, propertyId);
+  }
+
+  // Explicit, audited reveal of a guest's full ID number. Every other staff
+  // response carries a masked value only (UAT T07-F1).
+  @Get('properties/:propertyId/guests/:guestId/id-number')
+  @UseGuards(PropertyGuard)
+  @RequirePermission(Permission.SETTINGS_MANAGE)
+  revealIdNumber(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+    @Param('guestId', new ParseUUIDPipe()) guestId: string,
+    @Req() req: any,
+  ) {
+    return this.popia.revealIdNumber(propertyId, guestId, {
+      userId: req.user?.userId ?? req.user?.sub,
+      ipAddress: req.ip,
+      userAgent: req.headers?.['user-agent'],
+    });
   }
 
   @Get('properties/:propertyId/data-retention')

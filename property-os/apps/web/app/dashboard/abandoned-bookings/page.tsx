@@ -50,8 +50,9 @@ export default function AbandonedBookingsPage() {
   const [bookings, setBookings] = useState<AbandonedBooking[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState('');
+  const [fetchError, setFetchError] = useState('');
 
-  useEffect(() => {
+  const load = () => {
     if (!property) return;
     setLoading(true);
     const statusParam = filter ? `?status=${filter}` : '';
@@ -61,11 +62,27 @@ export default function AbandonedBookingsPage() {
     ]).then(([s, b]) => {
       setStats(s);
       setBookings(Array.isArray(b) ? b : []);
-    }).catch(() => {}).finally(() => setLoading(false));
-  }, [property, filter]);
+      setFetchError('');
+    }).catch((err: any) => {
+      setFetchError(err?.message || 'Failed to load abandoned bookings');
+    }).finally(() => setLoading(false));
+  };
 
-  if (loading || !stats) {
+  useEffect(() => { load(); }, [property, filter]);
+
+  if (loading) {
     return <div className="flex items-center justify-center h-64 text-muted">Loading...</div>;
+  }
+
+  if (fetchError || !stats) {
+    return (
+      <div className="max-w-5xl mx-auto">
+        <div className="mt-8 p-4 rounded-lg bg-danger/10 text-danger text-sm flex items-center justify-between gap-3">
+          <span>{fetchError || 'Could not load abandoned bookings.'}</span>
+          <button onClick={() => load()} className="shrink-0 px-3 py-1 rounded border border-danger/30 text-xs font-medium hover:bg-danger/10">Retry</button>
+        </div>
+      </div>
+    );
   }
 
   return (

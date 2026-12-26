@@ -80,6 +80,7 @@ export default function HousekeepingPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+  const [fetchError, setFetchError] = useState('');
   const [tab, setTab] = useState<'tasks' | 'maintenance' | 'rooms'>('tasks');
   const [staffMembers, setStaffMembers] = useState<StaffMember[]>([]);
   const [assigningTaskId, setAssigningTaskId] = useState<string | null>(null);
@@ -133,7 +134,10 @@ export default function HousekeepingPage() {
       setStaffMembers(Array.isArray(staffRes) ? staffRes : []);
       setRooms(Array.isArray(roomsRes) ? roomsRes : []);
       api.get<any>(`/properties/${property.id}/housekeeping/performance`).then(setPerf).catch(() => {});
-    } catch { /* ignore */ }
+      setFetchError('');
+    } catch (err: any) {
+      setFetchError(err?.message || 'Failed to load housekeeping data');
+    }
     setLoading(false);
   };
 
@@ -253,6 +257,13 @@ export default function HousekeepingPage() {
       </div>
 
       {message && <div className="mb-4 p-3 rounded-lg bg-accent/10 text-accent text-sm">{message}</div>}
+
+      {fetchError && (
+        <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm flex items-center justify-between gap-3">
+          <span>{fetchError}</span>
+          <button onClick={() => fetchData()} className="shrink-0 px-3 py-1 rounded border border-danger/30 text-xs font-medium hover:bg-danger/10">Retry</button>
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex gap-1 mb-6 bg-slate-100 p-1 rounded-lg w-fit">

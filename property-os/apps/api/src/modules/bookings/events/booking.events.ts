@@ -12,6 +12,12 @@ export class BookingCreatedEvent {
     public readonly propertyId?: string,
     public readonly referenceNumber?: string,
     public readonly source?: string,
+    /** Fully loaded booking (committed state). Legacy listeners read `event.booking`. */
+    public readonly booking?: any,
+    public readonly roomId?: string,
+    public readonly guestId?: string,
+    public readonly checkIn?: string,
+    public readonly checkOut?: string,
   ) {}
 }
 

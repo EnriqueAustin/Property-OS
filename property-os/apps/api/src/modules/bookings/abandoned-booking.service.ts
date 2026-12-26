@@ -1,9 +1,20 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Cron } from '@nestjs/schedule';
-import { Repository, LessThan, MoreThan } from 'typeorm';
+import { runExclusive } from '../../common/locks/lock.service';
+import { Repository, LessThan, MoreThan, Not } from 'typeorm';
 import { AbandonedBooking } from './entities/abandoned-booking.entity';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { Property } from '../properties/entities/property.entity';
+import { RoomType } from '../inventory/entities/room-type.entity';
+
+export const ABANDONED_BOOKING_RECOVERY_EVENT = 'abandoned_booking.recovery';
+
+/** Conservative email check for recovery mail (single @, dotted domain, no spaces). */
+export function isValidRecoveryEmail(email: string | null | undefined): boolean {
+  if (!email || email.length > 254) return false;
+  return /^[^\s@<>()[\],;:"]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/.test(email);
+}
 
 @Injectable()
 export class AbandonedBookingService {
@@ -13,7 +24,57 @@ export class AbandonedBookingService {
     @InjectRepository(AbandonedBooking)
     private abandonedRepo: Repository<AbandonedBooking>,
     private events: EventEmitter2,
+    @InjectRepository(Property)
+    private propertiesRepo: Repository<Property>,
+    @InjectRepository(RoomType)
+    private roomTypesRepo: Repository<RoomType>,
   ) {}
+
+  /**
+   * Public widget entry point (audit N4): the property is resolved from its
+   * slug and must be active + published, and the room type must belong to it.
+   * At most one tracked row per (property, email) per 30 days, so the endpoint
+   * cannot be used to queue repeated recovery emails to arbitrary addresses.
+   */
+  async trackFromWidget(data: {
+    propertySlug: string;
+    email: string;
+    firstName?: string;
+    lastName?: string;
+    checkIn?: string;
+    checkOut?: string;
+    roomTypeId?: string;
+    guestCount?: number;
+    stepReached: number;
+    estimatedTotal?: number;
+  }): Promise<{ tracked: boolean }> {
+    const property = await this.propertiesRepo.findOne({
+      where: { slug: data.propertySlug, is_active: true, is_published: true },
+    });
+    if (!property) throw new NotFoundException('Property not found');
+    if (data.roomTypeId) {
+      const rt = await this.roomTypesRepo.findOne({
+        where: { id: data.roomTypeId, property_id: property.id },
+      });
+      if (!rt) throw new BadRequestException('Room type does not belong to this property');
+    }
+    const email = (data.email || '').trim().toLowerCase();
+    if (!isValidRecoveryEmail(email)) throw new BadRequestException('A valid email is required');
+
+    const recent = await this.abandonedRepo.findOne({
+      where: {
+        property_id: property.id,
+        email,
+        recovery_status: Not('abandoned'),
+        created_at: MoreThan(new Date(Date.now() - 30 * 86_400_000)),
+      },
+    });
+    if (recent) return { tracked: false };
+
+    await this.trackAbandonment({ ...data, propertyId: property.id, email });
+    // Minimal response: never echo stored rows to an unauthenticated caller.
+    return { tracked: true };
+  }
 
   async trackAbandonment(data: {
     propertyId: string;
@@ -90,6 +151,13 @@ export class AbandonedBookingService {
 
   @Cron('0 */30 * * * *')
   async sendRecoveryEmails() {
+    // Distributed lock so only one instance runs this tick (audit P1).
+    await runExclusive('cron:abandoned-recovery-emails', 25 * 60 * 1000, () =>
+      this.sendRecoveryEmailsImpl(),
+    );
+  }
+
+  private async sendRecoveryEmailsImpl() {
     const cutoff = new Date(Date.now() - 60 * 60 * 1000);
     const maxAge = new Date(Date.now() - 72 * 60 * 60 * 1000);
 
@@ -102,9 +170,23 @@ export class AbandonedBookingService {
       take: 50,
     });
 
+    // Without a listener nothing is sent, so rows stay 'abandoned' rather than
+    // being falsely marked email_sent (B20).
+    if (this.events.listenerCount(ABANDONED_BOOKING_RECOVERY_EVENT) === 0) {
+      if (abandonments.length) this.logger.warn('No recovery-email listener registered; skipping');
+      return;
+    }
+    const today = new Date().toISOString().slice(0, 10);
+
     for (const ab of abandonments) {
+      // Only rows from a real widget session: a valid email plus a selected
+      // stay (dates + room type) that has not started yet (audit N4).
+      const checkIn = ab.check_in ? String(ab.check_in).slice(0, 10) : null;
+      if (!isValidRecoveryEmail(ab.email) || !checkIn || !ab.check_out || !ab.room_type_id || checkIn < today) {
+        continue;
+      }
       try {
-        this.events.emit('abandoned_booking.recovery', {
+        this.events.emit(ABANDONED_BOOKING_RECOVERY_EVENT, {
           propertyId: ab.property_id,
           email: ab.email,
           firstName: ab.first_name,
@@ -130,6 +212,13 @@ export class AbandonedBookingService {
 
   @Cron('0 0 4 * * *')
   async expireOldAbandonments() {
+    // Distributed lock so only one instance runs this tick (audit P1).
+    await runExclusive('cron:abandoned-expire', 60 * 60 * 1000, () =>
+      this.expireOldAbandonmentsImpl(),
+    );
+  }
+
+  private async expireOldAbandonmentsImpl() {
     const expiryCutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
     await this.abandonedRepo

@@ -15,6 +15,7 @@ import { InventoryService } from './inventory.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
+import { PlanLimit } from '../billing/decorators/plan-limit.decorator';
 import {
   CreateRoomTypeDto,
   UpdateRoomTypeDto,
@@ -36,6 +37,7 @@ export class InventoryController {
   @Post('properties/:propertyId/room-types')
   @UseGuards(PropertyGuard)
   @RequirePermission(Permission.INVENTORY_MANAGE)
+  @PlanLimit('rooms')
   createRoomType(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Body() dto: CreateRoomTypeDto,
@@ -63,10 +65,22 @@ export class InventoryController {
     return this.inventory.updateRoomType(roomTypeId, propertyId, dto);
   }
 
+  /** Soft delete (is_active=false); 409 while rooms of this type have upcoming bookings. */
+  @Delete('properties/:propertyId/room-types/:roomTypeId')
+  @UseGuards(PropertyGuard)
+  @RequirePermission(Permission.INVENTORY_MANAGE)
+  deleteRoomType(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+    @Param('roomTypeId', new ParseUUIDPipe()) roomTypeId: string,
+  ) {
+    return this.inventory.deleteRoomType(roomTypeId, propertyId);
+  }
+
   // Rooms
   @Post('properties/:propertyId/rooms')
   @UseGuards(PropertyGuard)
   @RequirePermission(Permission.INVENTORY_MANAGE)
+  @PlanLimit('rooms')
   createRoom(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Body() dto: CreateRoomDto,
@@ -92,6 +106,17 @@ export class InventoryController {
     return this.inventory.updateRoom(roomId, propertyId, dto);
   }
 
+  /** Soft delete (is_active=false); 409 while the room has upcoming bookings. */
+  @Delete('properties/:propertyId/rooms/:roomId')
+  @UseGuards(PropertyGuard)
+  @RequirePermission(Permission.INVENTORY_MANAGE)
+  deleteRoom(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+    @Param('roomId', new ParseUUIDPipe()) roomId: string,
+  ) {
+    return this.inventory.deleteRoom(roomId, propertyId);
+  }
+
   // Availability
   @Get('properties/:propertyId/availability')
   @UseGuards(PropertyGuard)
@@ -105,7 +130,7 @@ export class InventoryController {
 
   @Post('properties/:propertyId/availability/block')
   @UseGuards(PropertyGuard)
-  @RequirePermission(Permission.INVENTORY_MANAGE)
+  @RequirePermission(Permission.FRONTDESK_MANAGE)
   block(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Body() dto: BlockDatesDto,
@@ -115,7 +140,7 @@ export class InventoryController {
 
   @Post('properties/:propertyId/availability/unblock')
   @UseGuards(PropertyGuard)
-  @RequirePermission(Permission.INVENTORY_MANAGE)
+  @RequirePermission(Permission.FRONTDESK_MANAGE)
   unblock(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
     @Body() dto: UnblockDatesDto,

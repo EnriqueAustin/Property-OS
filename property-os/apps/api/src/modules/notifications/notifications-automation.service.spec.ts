@@ -12,6 +12,7 @@ import {
 import { NotificationSettings } from './entities/notification-settings.entity';
 import { EmailProvider } from './providers/email.provider';
 import { WhatsappProvider } from './providers/whatsapp.provider';
+import { EmailTemplatesService } from './email-templates.service';
 
 const mockBookingsRepo = { find: jest.fn() };
 const mockPropertiesRepo = { find: jest.fn() };
@@ -101,6 +102,12 @@ describe('NotificationsAutomationService', () => {
         { provide: getRepositoryToken(NotificationSettings), useValue: mockSettingsRepo },
         { provide: EmailProvider, useValue: mockEmailProvider },
         { provide: WhatsappProvider, useValue: mockWhatsappProvider },
+        {
+          provide: EmailTemplatesService,
+          useValue: {
+            renderTemplate: jest.fn((_p: string, _t: string, _v: any, fallback: any) => Promise.resolve(fallback)),
+          },
+        },
       ],
     }).compile();
 

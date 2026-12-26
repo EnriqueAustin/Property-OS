@@ -113,7 +113,13 @@ export default function SetupPage() {
     setSaving(true);
     setError('');
     try {
-      const res = await api.post<{ id: string; name: string; slug: string }>('/properties', propertyForm);
+      // Drop blank optional fields: IsEmail / Length(2,2) etc. reject ''.
+      const payload = Object.fromEntries(
+        Object.entries(propertyForm)
+          .map(([k, v]) => [k, typeof v === 'string' ? v.trim() : v] as const)
+          .filter(([k, v]) => k === 'name' || k === 'property_type' || v !== ''),
+      );
+      const res = await api.post<{ id: string; name: string; slug: string }>('/properties', payload);
       setPropertyId(res.id);
       setPropertySlug(res.slug);
       setPropertyName(res.name);
@@ -159,8 +165,18 @@ export default function SetupPage() {
     setSaving(true);
     setError('');
     try {
+      // Explicit whitelist of UpdatePropertyDto keys (forbidNonWhitelisted).
+      const b = bookingSettings;
       await api.patch(`/properties/${propertyId}`, {
-        ...bookingSettings,
+        min_stay_nights: Math.max(1, Math.round(Number(b.min_stay_nights) || 1)),
+        max_stay_nights: Math.max(1, Math.round(Number(b.max_stay_nights) || 1)),
+        deposit_required: !!b.deposit_required,
+        deposit_percentage: Number(b.deposit_percentage) || 0,
+        cancellation_policy: b.cancellation_policy,
+        wifi_name: b.wifi_name,
+        wifi_password: b.wifi_password,
+        house_rules: b.house_rules,
+        local_tips: b.local_tips,
         is_published: true,
       });
       await refreshProperties();

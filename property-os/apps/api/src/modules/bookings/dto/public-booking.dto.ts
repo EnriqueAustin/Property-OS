@@ -9,7 +9,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
-import { GuestDto } from './create-booking.dto';
+import { BookingPackageSelectionDto, GuestDto } from './create-booking.dto';
 
 export class RoomSelectionDto {
   @IsUUID()
@@ -61,15 +61,23 @@ export class PublicBookingDto {
   @IsOptional()
   @IsString()
   promoCode?: string;
+
+  @IsOptional()
+  @IsUUID()
+  ratePlanId?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => BookingPackageSelectionDto)
+  packages?: BookingPackageSelectionDto[];
 }
 
+/**
+ * Online check-in body. The booking is identified by the guest session
+ * (GuestSessionGuard), never by reference + email in the body (audit N5).
+ */
 export class OnlineCheckInDto {
-  @IsString()
-  referenceNumber: string;
-
-  @IsString()
-  email: string;
-
   @IsOptional()
   @IsString()
   expectedArrivalTime?: string;

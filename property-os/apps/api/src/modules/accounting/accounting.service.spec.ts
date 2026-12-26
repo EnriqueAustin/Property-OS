@@ -136,3 +136,116 @@ describe('AccountingService OAuth state / scoping', () => {
     });
   });
 });
+
+describe('AccountingService tenant scoping + manual sync (B1, B21)', () => {
+  let service: AccountingService;
+  let connectionsRepo: ReturnType<typeof mockRepo>;
+  let mappingsRepo: ReturnType<typeof mockRepo>;
+  let invoicesRepo: ReturnType<typeof mockRepo>;
+  let paymentsRepo: ReturnType<typeof mockRepo>;
+  const provider = {
+    upsertContact: jest.fn().mockResolvedValue({ provider_ref: 'c-ref' }),
+    createInvoice: jest.fn().mockResolvedValue({ provider_ref: 'inv-ref' }),
+    recordPayment: jest.fn().mockResolvedValue({ provider_ref: 'pay-ref' }),
+  };
+
+  const activeConn = () =>
+    ({
+      id: 'conn-1',
+      property_id: 'prop-1',
+      provider_type: AccountingProviderType.XERO,
+      status: AccountingConnectionStatus.ACTIVE,
+      settings: { sync_invoices: true, sync_payments: true },
+    }) as AccountingConnection;
+
+  const invoice = (id: string) => ({
+    id,
+    property_id: 'prop-1',
+    booking_id: 'b-1',
+    invoice_number: `INV-${id}`,
+    line_items: [],
+    subtotal: 100,
+    vat_amount: 15,
+    total: 115,
+    booking: { guest: { id: 'g-1', first_name: 'A', last_name: 'B' } },
+  });
+
+  beforeEach(async () => {
+    connectionsRepo = mockRepo();
+    mappingsRepo = mockRepo();
+    invoicesRepo = mockRepo();
+    paymentsRepo = mockRepo();
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        AccountingService,
+        { provide: getRepositoryToken(AccountingConnection), useValue: connectionsRepo },
+        { provide: getRepositoryToken(AccountingMapping), useValue: mappingsRepo },
+        { provide: getRepositoryToken(AccountingSyncLog), useValue: mockRepo() },
+        { provide: getRepositoryToken(Invoice), useValue: invoicesRepo },
+        { provide: getRepositoryToken(Payment), useValue: paymentsRepo },
+        { provide: getRepositoryToken(Booking), useValue: mockRepo() },
+        { provide: getRepositoryToken(Guest), useValue: mockRepo() },
+        { provide: AccountingProviderRegistry, useValue: { getOrThrow: () => provider } },
+        { provide: ConfigService, useValue: mockConfig },
+      ],
+    }).compile();
+    service = module.get(AccountingService);
+    jest.clearAllMocks();
+    connectionsRepo.findOne.mockResolvedValue(activeConn());
+    mappingsRepo.findOne.mockResolvedValue(null);
+  });
+
+  it('syncInvoice only loads invoices of the connection property', async () => {
+    invoicesRepo.findOne.mockResolvedValue(null);
+    await expect(service.syncInvoice('conn-1', 'inv-x', 'prop-1')).rejects.toThrow(NotFoundException);
+    expect(invoicesRepo.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'inv-x', property_id: 'prop-1' } }),
+    );
+    expect(provider.createInvoice).not.toHaveBeenCalled();
+  });
+
+  it('syncPayment scopes the payment and fallback invoice lookups by property', async () => {
+    paymentsRepo.findOne.mockResolvedValue({
+      id: 'pay-1',
+      property_id: 'prop-1',
+      booking_id: 'b-1',
+      amount: 115,
+      created_at: new Date(),
+    });
+    invoicesRepo.findOne.mockResolvedValue(invoice('inv-1'));
+    await service.syncPayment('conn-1', 'pay-1', 'prop-1');
+    expect(paymentsRepo.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'pay-1', property_id: 'prop-1' } }),
+    );
+    expect(invoicesRepo.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { booking_id: 'b-1', property_id: 'prop-1' } }),
+    );
+    expect(invoicesRepo.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'inv-1', property_id: 'prop-1' } }),
+    );
+    expect(provider.recordPayment).toHaveBeenCalled();
+  });
+
+  it('manualSync pushes only unsynced invoices and payments and returns counts', async () => {
+    mappingsRepo.find.mockImplementation(({ where }: any) =>
+      where.entity_type === 'invoice' ? [{ internal_id: 'inv-1' }] : [],
+    );
+    invoicesRepo.find.mockResolvedValue([invoice('inv-1'), invoice('inv-2')]);
+    paymentsRepo.find.mockResolvedValue([]);
+    invoicesRepo.findOne.mockResolvedValue(invoice('inv-2'));
+
+    const res = await service.manualSync('conn-1', 'prop-1');
+
+    expect(res).toEqual({
+      invoices: { synced: 1, failed: 0 },
+      payments: { synced: 0, failed: 0 },
+    });
+    expect(invoicesRepo.find).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ property_id: 'prop-1' }) }),
+    );
+    expect(provider.createInvoice).toHaveBeenCalledTimes(1);
+    expect(connectionsRepo.findOne).toHaveBeenCalledWith({
+      where: { id: 'conn-1', property_id: 'prop-1' },
+    });
+  });
+});

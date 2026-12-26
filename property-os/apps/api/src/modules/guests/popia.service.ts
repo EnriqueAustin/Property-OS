@@ -7,8 +7,9 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
+import { runExclusive } from '../../common/locks/lock.service';
 import { createHash, randomBytes } from 'crypto';
-import { LessThanOrEqual, Repository } from 'typeorm';
+import { In, LessThanOrEqual, Repository } from 'typeorm';
 import {
   GuestConsent,
   ConsentStatus,
@@ -24,6 +25,13 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { EmailProvider } from '../notifications/providers/email.provider';
 import { erasureConfirmationEmail } from '../notifications/templates/email.templates';
 import { safeUrl } from '../notifications/templates/html-escape.util';
+import { AuditService } from '../audit/audit.service';
+import { maskIdNumber } from './pii-mask.util';
+
+/** Booking statuses that block erasure and retention anonymisation. */
+const ACTIVE_BOOKING_STATUSES = ['pending', 'confirmed', 'checked_in'];
+
+const ERASED_EMAIL_SUFFIX = '@anonymised.local';
 
 @Injectable()
 export class PopiaService {
@@ -42,6 +50,7 @@ export class PopiaService {
     private erasureRepo: Repository<ErasureRequest>,
     private readonly emailProvider: EmailProvider,
     private readonly config: ConfigService,
+    private readonly audit: AuditService,
   ) {}
 
   private hashToken(token: string): string {
@@ -55,20 +64,19 @@ export class PopiaService {
     );
   }
 
+  /**
+   * Public consent grant. The caller is identified by the guest session
+   * (reference + email from the signed JWT). This path never writes guest PII
+   * fields such as id_number (UAT T07-F6).
+   */
   async grantConsent(
     referenceNumber: string,
     email: string,
     consentTypes: ConsentType[],
     ip?: string,
     userAgent?: string,
-    idNumber?: string,
   ) {
     const { guest, booking } = await this.resolveGuestFromBooking(referenceNumber, email);
-
-    if (idNumber) {
-      guest.id_number = idNumber;
-      await this.guestsRepo.save(guest);
-    }
 
     const results: GuestConsent[] = [];
     for (const type of consentTypes) {
@@ -147,10 +155,7 @@ export class PopiaService {
   async requestErasure(referenceNumber: string, email: string) {
     const { guest, booking } = await this.resolveGuestFromBooking(referenceNumber, email);
 
-    const activeBookings = await this.bookingsRepo.count({
-      where: { guest_id: guest.id, status: 'confirmed' as any },
-    });
-    if (activeBookings > 0) {
+    if (await this.hasActiveBookings(guest.id)) {
       throw new BadRequestException(
         'Cannot process erasure request while active bookings exist. Please cancel all bookings first.',
       );
@@ -234,39 +239,44 @@ export class PopiaService {
   }
 
   /**
-   * Step 2b: cancel a confirmed-but-not-yet-executed request. Verifies the
-   * requester owns the booking before cancelling.
+   * Step 2b: cancel a confirmed-but-not-yet-executed request. The response is
+   * identical whether or not the reference/email pair or a pending request
+   * exists, so this cannot be used as an oracle (UAT T07-F10).
    */
   async cancelErasure(referenceNumber: string, email: string) {
-    const { guest } = await this.resolveGuestFromBooking(referenceNumber, email);
-
-    const result = await this.erasureRepo.update(
-      {
-        guest_id: guest.id,
-        status: ErasureRequestStatus.CONFIRMED,
-      },
-      { status: ErasureRequestStatus.CANCELLED, cancelled_at: new Date() },
-    );
-
-    if (!result.affected) {
-      throw new NotFoundException('No pending erasure request found to cancel');
+    const message =
+      'If an erasure request was pending for those details, it has been cancelled and your data will be retained.';
+    try {
+      const { guest } = await this.resolveGuestFromBooking(referenceNumber, email);
+      const result = await this.erasureRepo.update(
+        { guest_id: guest.id, status: ErasureRequestStatus.CONFIRMED },
+        { status: ErasureRequestStatus.CANCELLED, cancelled_at: new Date() },
+      );
+      if (result.affected) {
+        this.logger.log(`Erasure cancelled for guest ${guest.id}`);
+      }
+    } catch (err) {
+      if (!(err instanceof NotFoundException)) throw err;
     }
-
-    this.logger.log(`Erasure cancelled for guest ${guest.id}`);
-    return { message: 'Your erasure request has been cancelled. Your data will be retained.' };
+    return { message };
   }
 
   /**
    * Step 3: scheduled sweep that anonymises guests whose grace period has
    * elapsed. Runs hourly via the app's ScheduleModule.
    *
-   * NOTE: like the other @Cron jobs in this codebase, this is not yet
-   * multi-instance-safe (audit P1 — scheduled jobs). With >1 API instance it
-   * could run on each; the per-row status guard keeps it idempotent, but a
-   * distributed lock / queue should be added platform-wide.
+   * Multi-instance-safe: wrapped in a Redis distributed lock so only one API
+   * instance runs the sweep per tick (audit P1 — scheduled jobs). The per-row
+   * status guard also keeps it idempotent if the lock is unavailable.
    */
   @Cron('0 15 * * * *')
   async processScheduledErasures() {
+    return runExclusive('cron:popia-erasures', 55 * 60 * 1000, () =>
+      this.processScheduledErasuresImpl(),
+    );
+  }
+
+  private async processScheduledErasuresImpl() {
     const due = await this.erasureRepo.find({
       where: {
         status: ErasureRequestStatus.CONFIRMED,
@@ -274,12 +284,25 @@ export class PopiaService {
       },
     });
 
+    let processed = 0;
     for (const request of due) {
       try {
+        // Re-check at execution time: the guest may have booked again during
+        // the grace period (UAT T07-F10).
+        if (await this.hasActiveBookings(request.guest_id)) {
+          request.status = ErasureRequestStatus.CANCELLED;
+          request.cancelled_at = new Date();
+          await this.erasureRepo.save(request);
+          this.logger.warn(
+            `Erasure for guest ${request.guest_id} cancelled: active bookings exist`,
+          );
+          continue;
+        }
         await this.performErasure(request.guest_id);
         request.status = ErasureRequestStatus.COMPLETED;
         request.completed_at = new Date();
         await this.erasureRepo.save(request);
+        processed++;
       } catch (err: any) {
         this.logger.error(
           `Failed to anonymise guest ${request.guest_id}: ${err?.message ?? err}`,
@@ -287,55 +310,233 @@ export class PopiaService {
       }
     }
     if (due.length) {
-      this.logger.log(`Processed ${due.length} scheduled erasure request(s)`);
+      this.logger.log(`Processed ${processed}/${due.length} scheduled erasure request(s)`);
     }
-    return { processed: due.length };
+    return { processed };
+  }
+
+  private async hasActiveBookings(guestId: string): Promise<boolean> {
+    const count = await this.bookingsRepo.count({
+      where: { guest_id: guestId, status: In(ACTIVE_BOOKING_STATUSES) as any },
+    });
+    return count > 0;
   }
 
   /**
-   * Irreversibly anonymise a guest's personal data. Internal — only reached via
-   * a confirmed request whose grace period has elapsed.
+   * Daily retention sweep (UAT T07-F5). For every property with
+   * auto_anonymize_expired on, anonymises guests whose record is older than
+   * guest_data_retention_days, who have no active booking, and whose latest
+   * check-out is outside the window. Already-anonymised guests are skipped.
    */
-  private async performErasure(guestId: string) {
+  @Cron('0 30 2 * * *')
+  async processDataRetention() {
+    return runExclusive('cron:popia-retention', 50 * 60 * 1000, () =>
+      this.processDataRetentionImpl(),
+    );
+  }
+
+  async processDataRetentionImpl() {
+    const settings = await this.retentionRepo.find({
+      where: { auto_anonymize_expired: true },
+    });
+    let anonymised = 0;
+    for (const setting of settings) {
+      const days = Number(setting.guest_data_retention_days);
+      if (!Number.isFinite(days) || days < 30) continue;
+      const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+      const cutoffDate = cutoff.toISOString().slice(0, 10);
+      try {
+        const rows: Array<{ id: string }> = await this.guestsRepo.query(
+          `SELECT g.id FROM guests g
+           WHERE g.property_id = $1
+             AND g.created_at < $2
+             AND g.email NOT LIKE $3
+             AND NOT EXISTS (
+               SELECT 1 FROM bookings b
+               WHERE b.guest_id = g.id
+                 AND (b.status IN ('pending','confirmed','checked_in') OR b.check_out >= $4)
+             )
+           LIMIT 500`,
+          [setting.property_id, cutoff, `%${ERASED_EMAIL_SUFFIX}`, cutoffDate],
+        );
+        for (const row of rows) {
+          try {
+            await this.performErasure(row.id);
+            anonymised++;
+          } catch (err: any) {
+            this.logger.error(
+              `Retention anonymisation failed for guest ${row.id}: ${err?.message ?? err}`,
+            );
+          }
+        }
+      } catch (err: any) {
+        this.logger.error(
+          `Retention sweep failed for property ${setting.property_id}: ${err?.message ?? err}`,
+        );
+      }
+    }
+    if (anonymised) {
+      this.logger.log(`Retention sweep anonymised ${anonymised} guest(s)`);
+    }
+    return { anonymised };
+  }
+
+  /**
+   * Irreversibly anonymise a guest's personal data across every table that
+   * holds it, in one transaction (UAT T07-F4). Financial amounts on bookings,
+   * payments and invoices are retained; only identifying data is scrubbed.
+   */
+  async performErasure(guestId: string) {
     const guest = await this.guestsRepo.findOne({ where: { id: guestId } });
     if (!guest) return;
 
-    guest.first_name = 'Anonymised';
-    guest.last_name = 'Guest';
-    guest.email = `erased-${guest.id.slice(0, 8)}@anonymised.local`;
-    guest.phone = null as any;
-    guest.id_number = null as any;
-    guest.notes = null as any;
-    guest.country = null as any;
-    await this.guestsRepo.save(guest);
+    const originalEmail = guest.email ?? null;
+    const erasedEmail = `erased-${guest.id.slice(0, 8)}${ERASED_EMAIL_SUFFIX}`;
 
-    await this.consentRepo.update(
-      { guest_id: guest.id },
-      { status: ConsentStatus.WITHDRAWN, withdrawn_at: new Date() },
-    );
+    await this.guestsRepo.manager.transaction(async (tx) => {
+      // Bookings: free-text PII only. Prices, dates and status are kept.
+      await tx.query(
+        `UPDATE bookings
+         SET special_requests = NULL,
+             internal_notes = NULL,
+             dietary_requirements = NULL,
+             vehicle_registration = NULL,
+             cancellation_reason = NULL
+         WHERE guest_id = $1`,
+        [guest.id],
+      );
+
+      // Notifications about the guest's bookings, or sent to their address.
+      await tx.query(
+        `UPDATE notifications
+         SET recipient_email = NULL,
+             recipient_phone = NULL,
+             subject = '[erased]',
+             body = '[erased]'
+         WHERE booking_id IN (SELECT id FROM bookings WHERE guest_id = $1)
+            OR ($2::text IS NOT NULL AND property_id = $3
+                AND lower(recipient_email) = lower($2))`,
+        [guest.id, originalEmail, guest.property_id],
+      );
+
+      // Abandoned-booking recovery records and magic-link tokens.
+      if (originalEmail) {
+        await tx.query(
+          `UPDATE abandoned_bookings
+           SET email = $3, first_name = NULL, last_name = NULL
+           WHERE property_id = $1 AND lower(email) = lower($2)`,
+          [guest.property_id, originalEmail, erasedEmail],
+        );
+      }
+      await tx.query(
+        `DELETE FROM guest_access_tokens
+         WHERE booking_id IN (SELECT id FROM bookings WHERE guest_id = $1)
+            OR ($2::text IS NOT NULL AND property_id = $3
+                AND lower(email) = lower($2))`,
+        [guest.id, originalEmail, guest.property_id],
+      );
+
+      // Invoices (B5): amounts/line items kept for tax records; the guest
+      // snapshot is replaced with the anonymised identity.
+      await tx.query(
+        `UPDATE invoices
+         SET guest_details = jsonb_build_object('name', 'Anonymised Guest', 'email', $3::text)
+         WHERE guest_details IS NOT NULL
+           AND property_id = $2
+           AND booking_id IN (SELECT id FROM bookings WHERE guest_id = $1)`,
+        [guest.id, guest.property_id, erasedEmail],
+      );
+
+      // Consent evidence: keep the status trail, drop network identifiers.
+      await tx.query(
+        `UPDATE guest_consents
+         SET status = 'withdrawn',
+             withdrawn_at = COALESCE(withdrawn_at, now()),
+             ip_address = NULL,
+             user_agent = NULL
+         WHERE guest_id = $1`,
+        [guest.id],
+      );
+
+      // Review text may identify the guest; ratings are kept.
+      await tx.query(`UPDATE reviews SET comment = NULL WHERE guest_id = $1`, [guest.id]);
+
+      await tx.query(
+        `UPDATE guests
+         SET first_name = 'Anonymised',
+             last_name = 'Guest',
+             email = $2,
+             phone = NULL,
+             id_number = NULL,
+             notes = NULL,
+             country = NULL
+         WHERE id = $1`,
+        [guest.id, erasedEmail],
+      );
+    });
 
     this.logger.log(`Erasure completed for guest ${guest.id}`);
   }
 
-  async getGuestConsents(guestId: string) {
+  /** Consents for a guest, scoped to the guarded property (UAT T07-F2). */
+  async getGuestConsents(guestId: string, propertyId: string) {
+    const guest = await this.guestsRepo.findOne({
+      where: { id: guestId, property_id: propertyId },
+    });
+    if (!guest) throw new NotFoundException('Guest not found');
     return this.consentRepo.find({
-      where: { guest_id: guestId },
+      where: { guest_id: guestId, property_id: propertyId },
       order: { granted_at: 'DESC' },
     });
   }
 
   async getPropertyConsents(propertyId: string, page = 1, limit = 20) {
-    const [data, total] = await this.consentRepo.findAndCount({
+    page = Number(page) || 1;
+    limit = Math.min(Number(limit) || 20, 100);
+    const [rows, total] = await this.consentRepo.findAndCount({
       where: { property_id: propertyId },
       relations: ['guest'],
       order: { granted_at: 'DESC' },
       skip: (page - 1) * limit,
       take: limit,
     });
+    // Never expose the decrypted ID number in the embedded guest.
+    const data = rows.map((c) =>
+      c.guest
+        ? { ...c, guest: { ...c.guest, id_number: maskIdNumber(c.guest.id_number) } }
+        : c,
+    );
     return {
       data,
       meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
+  }
+
+  /**
+   * Explicit reveal of the full ID number. Property-scoped, and every call is
+   * written to the audit log (UAT T07-F1).
+   */
+  async revealIdNumber(
+    propertyId: string,
+    guestId: string,
+    actor: { userId?: string; ipAddress?: string; userAgent?: string },
+  ) {
+    const guest = await this.guestsRepo.findOne({
+      where: { id: guestId, property_id: propertyId },
+    });
+    if (!guest) throw new NotFoundException('Guest not found');
+
+    await this.audit.log({
+      propertyId,
+      userId: actor.userId,
+      action: 'guest.id_number_revealed',
+      entityType: 'guest',
+      entityId: guest.id,
+      ipAddress: actor.ipAddress,
+      userAgent: actor.userAgent,
+    });
+
+    return { guestId: guest.id, idNumber: guest.id_number ?? null };
   }
 
   async getRetentionSettings(propertyId: string) {
@@ -366,21 +567,68 @@ export class PopiaService {
     return this.retentionRepo.save(settings);
   }
 
+  /**
+   * POPIA s23 subject-access export (UAT T07-F11): profile, every booking with
+   * its free-text fields and check-in details, payments, invoices,
+   * notifications sent, reviews and consents. Scoped to the one guest row
+   * resolved from the guest session (never across tenants).
+   */
   async exportGuestData(referenceNumber: string, email: string) {
     const { guest } = await this.resolveGuestFromBooking(referenceNumber, email);
 
     const bookings = await this.bookingsRepo.find({
       where: { guest_id: guest.id },
       select: [
-        'reference_number', 'check_in', 'check_out', 'nights',
+        'id', 'reference_number', 'check_in', 'check_out', 'nights',
         'status', 'source', 'guest_count', 'total_price', 'currency',
-        'created_at',
-      ],
+        'special_requests', 'dietary_requirements', 'vehicle_registration',
+        'num_vehicles', 'expected_arrival_time', 'online_check_in_completed',
+        'online_check_in_at', 'created_at',
+      ] as any,
     });
+    const bookingIds = bookings.map((b: any) => b.id).filter(Boolean);
 
     const consents = await this.consentRepo.find({
       where: { guest_id: guest.id },
     });
+
+    const manager = this.guestsRepo.manager;
+    const safeQuery = async (sql: string, params: any[]) => {
+      try {
+        return (await manager.query(sql, params)) ?? [];
+      } catch (err: any) {
+        this.logger.warn(`Export sub-query failed: ${err?.message ?? err}`);
+        return [];
+      }
+    };
+
+    const payments = bookingIds.length
+      ? await safeQuery(
+          `SELECT booking_id, amount, currency, payment_type, status, provider, paid_at, created_at
+           FROM payments WHERE booking_id = ANY($1::uuid[])`,
+          [bookingIds],
+        )
+      : [];
+    const invoices = bookingIds.length
+      ? await safeQuery(
+          `SELECT booking_id, invoice_number, invoice_type, status, issue_date, due_date,
+                  subtotal, vat_amount, total, currency, amount_paid
+           FROM invoices WHERE booking_id = ANY($1::uuid[])`,
+          [bookingIds],
+        )
+      : [];
+    const notifications = bookingIds.length
+      ? await safeQuery(
+          `SELECT booking_id, channel, template, subject, status, sent_at
+           FROM notifications WHERE booking_id = ANY($1::uuid[])`,
+          [bookingIds],
+        )
+      : [];
+    const reviews = await safeQuery(
+      `SELECT booking_id, overall_rating, comment, status, created_at
+       FROM reviews WHERE guest_id = $1`,
+      [guest.id],
+    );
 
     return {
       personalData: {
@@ -389,22 +637,39 @@ export class PopiaService {
         email: guest.email,
         phone: guest.phone,
         country: guest.country,
-        idNumber: guest.id_number ? '***' + guest.id_number.slice(-4) : null,
+        idNumber: maskIdNumber(guest.id_number),
+        notes: guest.notes ?? null,
         createdAt: guest.created_at,
       },
-      bookings: bookings.map((b) => ({
+      bookings: bookings.map((b: any) => ({
         reference: b.reference_number,
         checkIn: b.check_in,
         checkOut: b.check_out,
+        nights: b.nights,
+        guests: b.guest_count,
         status: b.status,
+        source: b.source,
         total: Number(b.total_price),
         currency: b.currency,
+        specialRequests: b.special_requests ?? null,
+        dietaryRequirements: b.dietary_requirements ?? null,
+        vehicleRegistration: b.vehicle_registration ?? null,
+        expectedArrivalTime: b.expected_arrival_time ?? null,
+        onlineCheckInCompleted: b.online_check_in_completed ?? false,
+        onlineCheckInAt: b.online_check_in_at ?? null,
+        createdAt: b.created_at,
       })),
+      payments,
+      invoices,
+      notifications,
+      reviews,
       consents: consents.map((c) => ({
         type: c.consent_type,
         status: c.status,
         grantedAt: c.granted_at,
         withdrawnAt: c.withdrawn_at,
+        ipAddress: c.ip_address ?? null,
+        userAgent: c.user_agent ?? null,
       })),
       exportedAt: new Date().toISOString(),
     };

@@ -1,20 +1,27 @@
 import {
   BadRequestException,
   ConflictException,
+  Inject,
   Injectable,
   Logger,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
+import { generateSecret, generateURI, verify as verifyOtp } from 'otplib';
+import * as QRCode from 'qrcode';
+import type { Redis } from 'ioredis';
 import { InjectRepository } from '@nestjs/typeorm';
 import { LessThan, Repository } from 'typeorm';
 import { User } from '../users/entities/user.entity';
 import { RefreshToken } from '../users/entities/refresh-token.entity';
 import { RegisterDto } from './dto/register.dto';
 import { EmailProvider } from '../notifications/providers/email.provider';
+import { encrypt, decrypt } from '../accounting/crypto.util';
+import { REDIS_CLIENT } from '../../common/cache/cache.service';
 
 export interface Tokens {
   accessToken: string;
@@ -26,14 +33,16 @@ const REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const RESET_TTL_MS = 60 * 60 * 1000; // 1 hour
 const INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 3 days
 const GOOGLE_CODE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+const VERIFY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const TWO_FACTOR_CHALLENGE_TTL = '5m';
+const RECOVERY_CODE_COUNT = 10;
 
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
 
-  // Short-lived one-time codes for the Google OAuth redirect → POST exchange.
-  // NOTE: in-memory only; see follow-ups for a multi-instance-safe store.
-  private readonly googleCodes = new Map<string, { tokens: Tokens; expires: number }>();
+  // In-memory fallback for the Google OAuth one-time code when Redis is absent.
+  private readonly googleCodes = new Map<string, { userId: string; expires: number }>();
 
   constructor(
     @InjectRepository(User)
@@ -43,7 +52,16 @@ export class AuthService {
     private jwtService: JwtService,
     private config: ConfigService,
     private emailProvider: EmailProvider,
+    @Optional() @Inject(REDIS_CLIENT) private readonly redis?: Redis,
   ) {}
+
+  private getEncryptionKey(): string {
+    return (
+      this.config.get<string>('AUTH_ENCRYPTION_KEY') ||
+      this.config.get<string>('ACCOUNTING_ENCRYPTION_KEY') ||
+      'dev-key-change-in-production'
+    );
+  }
 
   private normalizeEmail(email: string): string {
     return (email ?? '').trim().toLowerCase();
@@ -58,10 +76,29 @@ export class AuthService {
       where: { email: this.normalizeEmail(email) },
     });
     if (user && user.password_hash && (await bcrypt.compare(pass, user.password_hash))) {
-      const { password_hash, password_reset_token, password_reset_expires, invite_token, invite_expires, ...result } = user;
-      return result;
+      if (user.suspended_at) {
+        throw new UnauthorizedException('Account suspended');
+      }
+      return this.sanitizeUser(user);
     }
     return null;
+  }
+
+  /** Strip secrets before returning a user object to a caller. */
+  private sanitizeUser(user: User) {
+    const {
+      password_hash,
+      password_reset_token,
+      password_reset_expires,
+      invite_token,
+      invite_expires,
+      email_verification_token,
+      email_verification_expires,
+      two_factor_secret,
+      two_factor_recovery_codes,
+      ...result
+    } = user;
+    return result;
   }
 
   async login(user: any) {
@@ -155,8 +192,14 @@ export class AuthService {
   async getUser(id: string) {
     const user = await this.usersRepository.findOne({ where: { id } });
     if (!user) throw new UnauthorizedException('User not found');
-    const { password_hash, password_reset_token, password_reset_expires, invite_token, invite_expires, ...result } = user;
-    return result;
+    const sanitized = this.sanitizeUser(user);
+    // Expose derived flags the UI needs without leaking secrets.
+    return {
+      ...sanitized,
+      two_factor_enabled: user.two_factor_enabled,
+      email_verified: user.email_verified,
+      platform_role: user.platform_role ?? null,
+    };
   }
 
   async register(dto: RegisterDto) {
@@ -173,8 +216,12 @@ export class AuthService {
       first_name: dto.first_name,
       last_name: dto.last_name,
       phone: dto.phone,
+      accepted_terms_at: dto.acceptTerms ? new Date() : null,
     });
     const saved = await this.usersRepository.save(user);
+
+    // Fire-and-forget verification email (does not block signup).
+    await this.sendVerificationEmail(saved);
 
     const tokens = await this.issueTokens(saved);
 
@@ -187,6 +234,53 @@ export class AuthService {
       },
       tokens,
     };
+  }
+
+  // -- Email verification -----------------------------------------------------
+
+  /** Generate a hashed 24h verification token and email the link. */
+  async sendVerificationEmail(user: User): Promise<void> {
+    if (user.email_verified) return;
+    const token = crypto.randomBytes(32).toString('hex');
+    user.email_verification_token = this.sha256(token);
+    user.email_verification_expires = new Date(Date.now() + VERIFY_TTL_MS);
+    await this.usersRepository.save(user);
+
+    const link = `${this.getFrontendUrl()}/verify-email?token=${token}`;
+    await this.sendMail(
+      user.email,
+      'Verify your PropertyOS email',
+      this.verifyEmailTemplate(user.first_name, link),
+    );
+  }
+
+  async verifyEmail(token: string) {
+    const hashed = this.sha256(token ?? '');
+    const user = await this.usersRepository.findOne({
+      where: { email_verification_token: hashed },
+    });
+    if (
+      !user ||
+      !user.email_verification_expires ||
+      user.email_verification_expires.getTime() < Date.now()
+    ) {
+      throw new BadRequestException('Invalid or expired verification token');
+    }
+    user.email_verified = true;
+    user.email_verification_token = null;
+    user.email_verification_expires = null;
+    await this.usersRepository.save(user);
+    return { message: 'Email verified' };
+  }
+
+  async resendVerification(userId: string) {
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+    if (!user) throw new UnauthorizedException('User not found');
+    if (user.email_verified) {
+      return { message: 'Email already verified' };
+    }
+    await this.sendVerificationEmail(user);
+    return { message: 'Verification email sent' };
   }
 
   async findOrCreateGoogleUser(profile: {
@@ -222,28 +316,81 @@ export class AuthService {
       }
     }
 
-    return this.login(user);
+    if (user.suspended_at) {
+      throw new UnauthorizedException('Account suspended');
+    }
+
+    return user;
   }
 
   /**
-   * Store the Google login result behind a short-lived one-time code so the
+   * Store the authenticated user's id behind a short-lived one-time code so the
    * browser redirect carries only an opaque code (not tokens) in its URL.
+   * Uses Redis (atomic GETDEL, 2-min TTL) when configured, in-memory otherwise.
    */
-  createGoogleExchangeCode(tokens: Tokens): string {
-    this.pruneGoogleCodes();
+  async createGoogleExchangeCode(userId: string): Promise<string> {
     const code = crypto.randomBytes(32).toString('hex');
-    this.googleCodes.set(code, { tokens, expires: Date.now() + GOOGLE_CODE_TTL_MS });
+    const key = this.googleCodeKey(code);
+    if (this.redis) {
+      try {
+        await this.redis.set(key, userId, 'PX', GOOGLE_CODE_TTL_MS);
+        return code;
+      } catch (err: any) {
+        this.logger.warn(`Redis unavailable for Google code, using memory: ${err.message}`);
+      }
+    }
+    this.pruneGoogleCodes();
+    this.googleCodes.set(code, { userId, expires: Date.now() + GOOGLE_CODE_TTL_MS });
     return code;
   }
 
-  exchangeGoogleCode(code: string): Tokens {
-    this.pruneGoogleCodes();
-    const entry = code ? this.googleCodes.get(code) : undefined;
-    if (!entry || entry.expires < Date.now()) {
+  /** Atomically consume the one-time code and return the user id. */
+  private async takeGoogleCode(code: string): Promise<string | null> {
+    if (!code) return null;
+    const key = this.googleCodeKey(code);
+    if (this.redis) {
+      try {
+        const value = await this.redis.getdel(key);
+        if (value) return value;
+      } catch (err: any) {
+        this.logger.warn(`Redis unavailable for Google code lookup: ${err.message}`);
+      }
+    }
+    const entry = this.googleCodes.get(code);
+    this.googleCodes.delete(code);
+    if (entry && entry.expires >= Date.now()) return entry.userId;
+    return null;
+  }
+
+  /**
+   * Exchange the one-time Google code for tokens, honouring 2FA. Returns a
+   * two-factor challenge when the account has 2FA enabled.
+   */
+  async completeGoogleExchange(
+    code: string,
+  ): Promise<
+    | { twoFactorRequired: true; challengeToken: string }
+    | { user: any; tokens: Tokens }
+  > {
+    const userId = await this.takeGoogleCode(code);
+    if (!userId) {
       throw new BadRequestException('Invalid or expired code');
     }
-    this.googleCodes.delete(code);
-    return entry.tokens;
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+    if (!user || !user.is_active) {
+      throw new BadRequestException('Invalid or expired code');
+    }
+    if (user.suspended_at) {
+      throw new UnauthorizedException('Account suspended');
+    }
+    if (user.two_factor_enabled) {
+      return { twoFactorRequired: true, challengeToken: this.createTwoFactorChallenge(user.id) };
+    }
+    return this.login(user);
+  }
+
+  private googleCodeKey(code: string): string {
+    return `google_exchange:${code}`;
   }
 
   private pruneGoogleCodes() {
@@ -251,6 +398,164 @@ export class AuthService {
     for (const [code, entry] of this.googleCodes) {
       if (entry.expires < now) this.googleCodes.delete(code);
     }
+  }
+
+  // -- Two-factor authentication (TOTP) ---------------------------------------
+
+  /** Begin 2FA enrolment: create a secret, store it encrypted (not yet enabled). */
+  async setupTwoFactor(userId: string) {
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+    if (!user) throw new UnauthorizedException('User not found');
+
+    const secret = generateSecret();
+    user.two_factor_secret = encrypt(secret, this.getEncryptionKey());
+    await this.usersRepository.save(user);
+
+    const otpauthUrl = generateURI({ issuer: 'PropertyOS', label: user.email, secret });
+    const qrDataUrl = await QRCode.toDataURL(otpauthUrl);
+    return { otpauthUrl, qrDataUrl };
+  }
+
+  /** Confirm the enrolment code, enable 2FA and return one-time recovery codes. */
+  async enableTwoFactor(userId: string, code: string) {
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+    if (!user || !user.two_factor_secret) {
+      throw new BadRequestException('Start 2FA setup first');
+    }
+    const secret = decrypt(user.two_factor_secret, this.getEncryptionKey());
+    if (!(await this.verifyTotp(code, secret))) {
+      throw new BadRequestException('Invalid authentication code');
+    }
+
+    const recoveryCodes = this.generateRecoveryCodes();
+    user.two_factor_enabled = true;
+    user.two_factor_recovery_codes = recoveryCodes.map((c) => this.sha256(this.normalizeRecovery(c)));
+    await this.usersRepository.save(user);
+
+    // Returned once, in plaintext — never stored unhashed.
+    return { recoveryCodes };
+  }
+
+  /** Disable 2FA after verifying either a TOTP code or the account password. */
+  async disableTwoFactor(userId: string, opts: { code?: string; password?: string }) {
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+    if (!user) throw new UnauthorizedException('User not found');
+    if (!user.two_factor_enabled) {
+      return { message: '2FA is not enabled' };
+    }
+
+    const byCode =
+      opts.code && user.two_factor_secret
+        ? await this.verifyTotp(opts.code, decrypt(user.two_factor_secret, this.getEncryptionKey()))
+        : false;
+    const byPassword =
+      !byCode && opts.password && user.password_hash
+        ? await bcrypt.compare(opts.password, user.password_hash)
+        : false;
+
+    if (!byCode && !byPassword) {
+      throw new BadRequestException('Invalid code or password');
+    }
+
+    user.two_factor_enabled = false;
+    user.two_factor_secret = null;
+    user.two_factor_recovery_codes = null;
+    await this.usersRepository.save(user);
+    return { message: '2FA disabled' };
+  }
+
+  /** Issue a short-lived, purpose-scoped challenge token for the 2FA step. */
+  createTwoFactorChallenge(userId: string): string {
+    return this.jwtService.sign(
+      { sub: userId, purpose: '2fa' },
+      { secret: this.getRefreshSecret(), expiresIn: TWO_FACTOR_CHALLENGE_TTL },
+    );
+  }
+
+  /** Verify the challenge + TOTP/recovery code, then complete the login. */
+  async verifyTwoFactor(challengeToken: string, code: string) {
+    let payload: any;
+    try {
+      payload = this.jwtService.verify(challengeToken, { secret: this.getRefreshSecret() });
+    } catch {
+      throw new UnauthorizedException('Invalid or expired challenge');
+    }
+    if (payload?.purpose !== '2fa' || !payload?.sub) {
+      throw new UnauthorizedException('Invalid challenge');
+    }
+
+    const user = await this.usersRepository.findOne({ where: { id: payload.sub } });
+    if (!user || !user.is_active || !user.two_factor_enabled || !user.two_factor_secret) {
+      throw new UnauthorizedException('Invalid challenge');
+    }
+    if (user.suspended_at) {
+      throw new UnauthorizedException('Account suspended');
+    }
+
+    const secret = decrypt(user.two_factor_secret, this.getEncryptionKey());
+    if (await this.verifyTotp(code, secret)) {
+      return this.login(user);
+    }
+    if (await this.consumeRecoveryCode(user, code)) {
+      return this.login(user);
+    }
+    throw new UnauthorizedException('Invalid authentication code');
+  }
+
+  private async verifyTotp(code: string, secret: string): Promise<boolean> {
+    const token = (code ?? '').replace(/\s/g, '');
+    if (!/^\d{6}$/.test(token)) return false;
+    try {
+      // epochTolerance 30s allows ±1 time step for clock drift.
+      const result = await verifyOtp({ secret, token, epochTolerance: 30 });
+      return !!result?.valid;
+    } catch {
+      return false;
+    }
+  }
+
+  private generateRecoveryCodes(): string[] {
+    return Array.from({ length: RECOVERY_CODE_COUNT }, () => {
+      const raw = crypto.randomBytes(5).toString('hex'); // 10 hex chars
+      return `${raw.slice(0, 5)}-${raw.slice(5)}`;
+    });
+  }
+
+  private normalizeRecovery(code: string): string {
+    return (code ?? '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+  }
+
+  private async consumeRecoveryCode(user: User, code: string): Promise<boolean> {
+    const codes = user.two_factor_recovery_codes;
+    if (!codes || codes.length === 0) return false;
+    const hashed = this.sha256(this.normalizeRecovery(code));
+    const idx = codes.indexOf(hashed);
+    if (idx === -1) return false;
+    codes.splice(idx, 1);
+    user.two_factor_recovery_codes = codes;
+    await this.usersRepository.save(user);
+    return true;
+  }
+
+  // -- Change password --------------------------------------------------------
+
+  /** Change the password after verifying the current one; logs out other sessions. */
+  async changePassword(userId: string, currentPassword: string, newPassword: string) {
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+    if (!user || !user.password_hash) {
+      throw new BadRequestException('Password change not available for this account');
+    }
+    const ok = await bcrypt.compare(currentPassword, user.password_hash);
+    if (!ok) {
+      throw new BadRequestException('Current password is incorrect');
+    }
+    user.password_hash = await bcrypt.hash(newPassword, 12);
+    await this.usersRepository.save(user);
+
+    // Revoke every existing session, then mint a fresh one for this device.
+    await this.revokeAllForUser(user.id);
+    const tokens = await this.issueTokens(user);
+    return { message: 'Password changed', tokens };
   }
 
   async forgotPassword(email: string) {
@@ -412,6 +717,21 @@ export class AuthService {
           <a href="${link}" style="background:#2563eb;color:#ffffff;padding:10px 18px;border-radius:8px;text-decoration:none;">Reset password</a>
         </p>
         <p style="color:#475569;font-size:13px;">If you didn't request this, you can safely ignore this email.</p>
+      </div>
+    `;
+  }
+
+  private verifyEmailTemplate(firstName: string, link: string): string {
+    const name = firstName ? firstName : 'there';
+    return `
+      <div style="font-family: Arial, sans-serif; color: #0f172a;">
+        <h2 style="margin:0 0 16px;">Verify your email</h2>
+        <p>Hi ${name},</p>
+        <p>Welcome to PropertyOS. Please confirm your email address to unlock everything in your account. This link expires in 24 hours.</p>
+        <p style="margin:24px 0;">
+          <a href="${link}" style="background:#2563eb;color:#ffffff;padding:10px 18px;border-radius:8px;text-decoration:none;">Verify email</a>
+        </p>
+        <p style="color:#475569;font-size:13px;">If you didn't create this account, you can safely ignore this email.</p>
       </div>
     `;
   }

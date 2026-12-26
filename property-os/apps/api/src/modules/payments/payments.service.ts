@@ -2,12 +2,13 @@ import {
   BadRequestException,
   Injectable,
   Logger,
+  Optional,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { Payment, PaymentProvider, PaymentStatus, PaymentType } from './entities/payment.entity';
 import { PaymentSettings } from './entities/payment-settings.entity';
 import { Booking } from '../bookings/entities/booking.entity';
@@ -26,6 +27,11 @@ import {
   validatePayfastItn,
 } from './utils/payfast.util';
 import { PAYMENT_EVENTS, PaymentCompletedEvent, PaymentFailedEvent } from './events/payment.events';
+import { computeLedger, computeLedgers, ledgerToMoney } from './utils/ledger';
+import { fromCents, toCents } from './utils/money';
+import { apiPublicBaseUrl } from './utils/urls';
+import { EmailProvider } from '../notifications/providers/email.provider';
+import { escapeHtml, safeUrl } from '../notifications/templates/html-escape.util';
 
 @Injectable()
 export class PaymentsService {
@@ -42,11 +48,18 @@ export class PaymentsService {
     private propertiesRepo: Repository<Property>,
     private config: ConfigService,
     private eventEmitter: EventEmitter2,
+    private dataSource: DataSource,
+    @Optional() private readonly emailProvider?: EmailProvider,
   ) {}
 
   // -- PayFast: initiate redirect ---------------------------------------------
 
   async initiatePayfast(propertyId: string, dto: InitiatePayfastPaymentDto) {
+    // The public pay page sends paymentType 'snapscan' (C11): route it to SnapScan, which
+    // returns a clean 400 when SnapScan isn't enabled, and charge the balance.
+    if ((dto.paymentType as string) === 'snapscan') {
+      return this.initiateSnapscan(propertyId, { ...dto, paymentType: PaymentType.BALANCE });
+    }
     const booking = await this.getBookingForProperty(dto.bookingId, propertyId);
     const settings = await this.getSettings(propertyId);
 
@@ -54,7 +67,7 @@ export class PaymentsService {
       throw new BadRequestException('PayFast is not enabled for this property');
     }
 
-    const amount = dto.amount ?? this.calcAmount(booking, dto.paymentType);
+    const amount = dto.amount ?? (await this.calcAmount(propertyId, booking, dto.paymentType));
 
     const payment = this.paymentsRepo.create({
       booking_id: booking.id,
@@ -67,16 +80,11 @@ export class PaymentsService {
     });
     const saved = await this.paymentsRepo.save(payment);
 
-    const baseUrl = this.config.get<string>('APP_URL') || 'http://localhost:3000';
-    const apiUrl = this.config.get<string>('API_URL') || 'http://localhost:3001';
-
     const { url, signature } = buildPayfastRedirectUrl(
       {
         merchant_id: settings.payfast_merchant_id!,
         merchant_key: settings.payfast_merchant_key!,
-        return_url: `${baseUrl}/bookings/${booking.reference_number}/payment-complete`,
-        cancel_url: `${baseUrl}/bookings/${booking.reference_number}/payment-cancelled`,
-        notify_url: `${apiUrl}/payments/payfast/itn`,
+        ...this.payfastUrls(booking.reference_number),
         name_first: booking.guest?.first_name || 'Guest',
         name_last: booking.guest?.last_name || '',
         email_address: booking.guest?.email || '',
@@ -110,7 +118,7 @@ export class PaymentsService {
       throw new BadRequestException('SnapScan is not enabled for this property');
     }
 
-    const amount = dto.amount ?? this.calcAmount(booking, dto.paymentType);
+    const amount = dto.amount ?? (await this.calcAmount(propertyId, booking, dto.paymentType));
 
     const payment = this.paymentsRepo.create({
       booking_id: booking.id,
@@ -124,16 +132,11 @@ export class PaymentsService {
     });
     const saved = await this.paymentsRepo.save(payment);
 
-    const baseUrl = this.config.get<string>('APP_URL') || 'http://localhost:3000';
-    const apiUrl = this.config.get<string>('API_URL') || 'http://localhost:3001';
-
     const { url, signature } = buildPayfastRedirectUrl(
       {
         merchant_id: settings.payfast_merchant_id!,
         merchant_key: settings.payfast_merchant_key!,
-        return_url: `${baseUrl}/bookings/${booking.reference_number}/payment-complete`,
-        cancel_url: `${baseUrl}/bookings/${booking.reference_number}/payment-cancelled`,
-        notify_url: `${apiUrl}/payments/payfast/itn`,
+        ...this.payfastUrls(booking.reference_number),
         name_first: booking.guest?.first_name || 'Guest',
         name_last: booking.guest?.last_name || '',
         email_address: booking.guest?.email || '',
@@ -300,7 +303,7 @@ export class PaymentsService {
       throw new BadRequestException('EFT is not enabled for this property');
     }
 
-    const amount = dto.amount ?? this.calcAmount(booking, dto.paymentType);
+    const amount = dto.amount ?? (await this.calcAmount(propertyId, booking, dto.paymentType));
 
     const payment = this.paymentsRepo.create({
       booking_id: booking.id,
@@ -363,10 +366,27 @@ export class PaymentsService {
   async recordManualPayment(propertyId: string, userId: string, dto: RecordManualPaymentDto) {
     const booking = await this.getBookingForProperty(dto.bookingId, propertyId);
 
+    const amountCents = toCents(dto.amount);
+    if (!Number.isFinite(Number(dto.amount)) || amountCents <= 0) {
+      throw new BadRequestException('Payment amount must be greater than 0');
+    }
+    if (dto.paymentType === PaymentType.REFUND) {
+      throw new BadRequestException('Use the refunds endpoint to refund a payment');
+    }
+    // Bound the payment by the outstanding balance (room + folio charges - discounts - payments).
+    const ledger = await computeLedger(this.dataSource, propertyId, booking);
+    if (amountCents > ledger.balanceCents && !dto.allowOverpayment) {
+      throw new BadRequestException({
+        code: 'PAYMENT_EXCEEDS_BALANCE',
+        message: `Payment of ${fromCents(amountCents).toFixed(2)} exceeds the outstanding balance of ${fromCents(Math.max(ledger.balanceCents, 0)).toFixed(2)}. Set allowOverpayment to record it anyway.`,
+        balance: fromCents(ledger.balanceCents),
+      });
+    }
+
     const payment = this.paymentsRepo.create({
       booking_id: booking.id,
       property_id: propertyId,
-      amount: dto.amount,
+      amount: fromCents(amountCents),
       currency: booking.currency,
       payment_type: dto.paymentType,
       status: PaymentStatus.COMPLETED,
@@ -430,16 +450,9 @@ export class PaymentsService {
       where: { booking_id: bookingId, property_id: propertyId },
     });
 
-    const totalPaid = payments
-      .filter((p) => p.status === PaymentStatus.COMPLETED && p.payment_type !== PaymentType.REFUND)
-      .reduce((sum, p) => sum + Number(p.amount), 0);
-
-    const totalRefunded = payments
-      .filter((p) => p.payment_type === PaymentType.REFUND && p.status === PaymentStatus.COMPLETED)
-      .reduce((sum, p) => sum + Number(p.amount), 0);
-
-    const totalOwed = Number(booking.total_price);
-    const balance = totalOwed - totalPaid + totalRefunded;
+    // One ledger: room + folio charges - discounts, minus payments (see utils/ledger.ts).
+    const ledger = await computeLedger(this.dataSource, propertyId, booking);
+    const { totalOwed, totalPaid, totalRefunded, balance } = ledgerToMoney(ledger);
 
     return {
       bookingId,
@@ -447,7 +460,7 @@ export class PaymentsService {
       totalPaid,
       totalRefunded,
       balance,
-      fullyPaid: balance <= 0,
+      fullyPaid: ledger.balanceCents <= 0,
       payments,
     };
   }
@@ -491,7 +504,9 @@ export class PaymentsService {
     if (dto.eftBranchCode !== undefined) settings.eft_branch_code = dto.eftBranchCode;
     if (dto.eftAccountType !== undefined) settings.eft_account_type = dto.eftAccountType;
 
-    return this.settingsRepo.save(settings);
+    await this.settingsRepo.save(settings);
+    // B3: never echo decrypted secrets back to the client.
+    return this.getSettingsSafe(propertyId);
   }
 
   // -- Balance collection (charge remaining before arrival) --------------------
@@ -518,28 +533,18 @@ export class PaymentsService {
       balanceDueDate: string;
       daysUntilCheckIn: number;
     }> = [];
+    const ledgers = await computeLedgers(this.dataSource, propertyId, bookings);
     for (const booking of bookings) {
-      const payments = await this.paymentsRepo.find({
-        where: { booking_id: booking.id, property_id: propertyId },
-      });
+      const l = ledgers[booking.id];
+      const { totalPaid, totalRefunded, balance } = ledgerToMoney(l);
 
-      const totalPaid = payments
-        .filter((p) => p.status === PaymentStatus.COMPLETED && p.payment_type !== PaymentType.REFUND)
-        .reduce((sum, p) => sum + Number(p.amount), 0);
-
-      const totalRefunded = payments
-        .filter((p) => p.payment_type === PaymentType.REFUND && p.status === PaymentStatus.COMPLETED)
-        .reduce((sum, p) => sum + Number(p.amount), 0);
-
-      const balance = Number(booking.total_price) - totalPaid + totalRefunded;
-
-      if (balance > 0) {
+      if (l.balanceCents > 0) {
         results.push({
           bookingId: booking.id,
           referenceNumber: booking.reference_number,
           guestId: booking.guest_id,
           checkIn: booking.check_in,
-          totalPrice: Number(booking.total_price),
+          totalPrice: fromCents(l.totalCents),
           totalPaid,
           totalRefunded,
           balance,
@@ -561,15 +566,72 @@ export class PaymentsService {
       throw new BadRequestException('Booking is already fully paid');
     }
 
-    const baseUrl = this.config.get<string>('APP_URL') || 'http://localhost:3000';
     const booking = await this.getBookingForProperty(bookingId, propertyId);
+    const paymentUrl = `${this.frontendBaseUrl()}/pay/${encodeURIComponent(booking.reference_number)}`;
+
+    // C10: email the link to the guest. A send failure never fails the request: the
+    // dashboard still gets paymentUrl to copy, and `emailed` says whether it went out.
+    let emailed = false;
+    const to = booking.guest?.email;
+    if (to && this.emailProvider) {
+      try {
+        const property = await this.propertiesRepo.findOne({ where: { id: propertyId } });
+        await this.emailProvider.send({
+          to,
+          subject: `Payment link for booking ${booking.reference_number}`,
+          html: this.paymentLinkEmailHtml(
+            booking.guest?.first_name || 'there',
+            property?.name || 'your booking',
+            booking.reference_number,
+            `${booking.currency} ${summary.balance.toFixed(2)}`,
+            paymentUrl,
+          ),
+        });
+        emailed = true;
+      } catch (err: any) {
+        this.logger.error(`Payment link email failed for booking ${bookingId}: ${err?.message ?? err}`);
+      }
+    }
 
     return {
       bookingId,
       referenceNumber: booking.reference_number,
       balance: summary.balance,
       currency: booking.currency,
-      paymentUrl: `${baseUrl}/pay/${booking.reference_number}`,
+      paymentUrl,
+      emailed,
+      emailedTo: emailed ? to : null,
+    };
+  }
+
+  private paymentLinkEmailHtml(
+    firstName: string,
+    propertyName: string,
+    reference: string,
+    amount: string,
+    link: string,
+  ) {
+    return `
+      <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
+        <h2 style="color:#0f172a;">Balance due</h2>
+        <p>Hi ${escapeHtml(firstName)},</p>
+        <p>The outstanding balance on your booking <strong>${escapeHtml(reference)}</strong> at
+          <strong>${escapeHtml(propertyName)}</strong> is <strong>${escapeHtml(amount)}</strong>.</p>
+        <p style="margin:24px 0;">
+          <a href="${safeUrl(link)}" style="background:#2563eb;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;display:inline-block;">Pay now</a>
+        </p>
+        <p style="font-size:12px;color:#64748b;">For your security you'll be asked to confirm your email before paying.</p>
+      </div>
+    `;
+  }
+
+  /** Which online methods the guest pay page should offer (C11). */
+  async getPublicPaymentMethods(propertyId: string) {
+    const s = await this.getSettings(propertyId);
+    return {
+      payfast: !!s.payfast_enabled,
+      snapscan: !!s.payfast_enabled && !!s.snapscan_enabled,
+      eft: !!s.eft_enabled,
     };
   }
 
@@ -584,11 +646,56 @@ export class PaymentsService {
     return booking;
   }
 
-  private calcAmount(booking: Booking, paymentType: PaymentType): number {
-    const total = Number(booking.total_price);
+  /**
+   * Amount to charge for an online payment (C4):
+   *   deposit -> stored booking deposit (legacy fallback 50% of room total)
+   *   balance -> outstanding ledger balance (room + folio - discounts - payments + refunds)
+   *   full    -> ledger total (room + folio - discounts)
+   * Rejects a zero/negative balance and any other type (e.g. refund) with a 400.
+   */
+  private async calcAmount(
+    propertyId: string,
+    booking: Booking,
+    paymentType: PaymentType,
+  ): Promise<number> {
     if (paymentType === PaymentType.DEPOSIT) {
-      return Math.ceil(total * 0.5 * 100) / 100; // 50% default deposit
+      // Use the deposit stored at booking time (property deposit_percentage).
+      // Fall back to 50% only for legacy bookings created before it was persisted.
+      const stored = Number(booking.deposit_amount);
+      if (stored > 0) return stored;
+      return Math.ceil(Number(booking.total_price) * 0.5 * 100) / 100;
     }
-    return total;
+    if (paymentType !== PaymentType.BALANCE && paymentType !== PaymentType.FULL) {
+      throw new BadRequestException(`Unsupported payment type: ${paymentType}`);
+    }
+    const ledger = await computeLedger(this.dataSource, propertyId, booking);
+    if (paymentType === PaymentType.FULL) return fromCents(ledger.totalCents);
+    if (ledger.balanceCents <= 0) {
+      throw new BadRequestException('This booking has no outstanding balance');
+    }
+    return fromCents(ledger.balanceCents);
+  }
+
+  /**
+   * PayFast return/cancel/notify URLs (B16/C3). Guests land back on the web pay page
+   * (FRONTEND_URL); PayFast posts the ITN to the API's public base (API_URL) under the
+   * global /api prefix set in main.ts.
+   */
+  private payfastUrls(referenceNumber: string) {
+    const web = this.frontendBaseUrl();
+    const ref = encodeURIComponent(referenceNumber);
+    return {
+      return_url: `${web}/pay/${ref}?status=success`,
+      cancel_url: `${web}/pay/${ref}?status=cancelled`,
+      notify_url: `${apiPublicBaseUrl(this.config)}/payments/payfast/itn`,
+    };
+  }
+
+  private frontendBaseUrl(): string {
+    return (
+      this.config.get<string>('FRONTEND_URL') ||
+      this.config.get<string>('APP_URL') ||
+      'http://localhost:3000'
+    ).replace(/\/+$/, '');
   }
 }

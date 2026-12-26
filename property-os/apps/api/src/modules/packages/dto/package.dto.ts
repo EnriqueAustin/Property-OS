@@ -1,12 +1,17 @@
 import {
   IsBoolean,
+  IsEmail,
+  IsEnum,
+  IsIn,
   IsInt,
   IsNumber,
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   Min,
 } from 'class-validator';
+import { PackagePricingType } from '../entities/package.entity';
 
 export class CreatePackageDto {
   @IsString()
@@ -21,8 +26,8 @@ export class CreatePackageDto {
   price: number;
 
   @IsOptional()
-  @IsString()
-  pricingType?: string;
+  @IsEnum(PackagePricingType)
+  pricingType?: PackagePricingType;
 
   @IsOptional()
   @IsString()
@@ -60,8 +65,8 @@ export class UpdatePackageDto {
   price?: number;
 
   @IsOptional()
-  @IsString()
-  pricingType?: string;
+  @IsEnum(PackagePricingType)
+  pricingType?: PackagePricingType;
 
   @IsOptional()
   @IsString()
@@ -95,5 +100,22 @@ export class AddPackageToBookingDto {
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(100)
   quantity?: number;
+}
+
+/** Guest-portal add-on purchase; the booking comes from the guest session (audit N5). */
+export class PublicAddPackageDto {
+  @IsUUID()
+  packageId: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  quantity?: number;
+
+  @IsOptional()
+  @IsIn(['booking', 'checkin'])
+  stage?: 'booking' | 'checkin';
 }

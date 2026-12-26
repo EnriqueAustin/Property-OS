@@ -1,13 +1,18 @@
 'use client';
 
 import { useEffect } from 'react';
-import { useRouter } from 'next/navigation';
+import { useRouter, usePathname } from 'next/navigation';
+import Link from 'next/link';
+import { requiredPermissionFor } from '../lib/route-permissions';
 import { useAuth } from '../lib/auth-context';
 import { Sidebar } from '../components/sidebar';
 import { HelpPanel } from '../components/help-panel';
+import { ImpersonationBanner } from '../admin/components/impersonation-banner';
+import { EmailVerificationBanner } from '../components/email-verification-banner';
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
-  const { user, properties, loading } = useAuth();
+  const { user, properties, loading, can, permissionsLoading } = useAuth();
+  const pathname = usePathname();
   const router = useRouter();
 
   useEffect(() => {
@@ -30,11 +35,26 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   if (!user || properties.length === 0) return null;
 
+  const required = requiredPermissionFor(pathname || '');
+  const denied = !!required && !permissionsLoading && !can(required);
+
   return (
     <div className="min-h-screen bg-bg">
+      <ImpersonationBanner />
       <Sidebar />
       <main className="lg:ml-64 p-6 pt-6 sm:pt-16 lg:pt-6 pb-20 sm:pb-6">
-        {children}
+        <EmailVerificationBanner />
+        {permissionsLoading && required ? null : denied ? (
+          <div className="max-w-md mx-auto mt-24 text-center">
+            <h1 className="text-xl font-semibold mb-2">You don&apos;t have access</h1>
+            <p className="text-sm text-muted mb-6">
+              Your role doesn&apos;t include permission to view this page. Ask a property owner or manager if you need access.
+            </p>
+            <Link href="/dashboard" className="text-primary hover:underline text-sm">Back to dashboard</Link>
+          </div>
+        ) : (
+          children
+        )}
       </main>
       <HelpPanel />
     </div>

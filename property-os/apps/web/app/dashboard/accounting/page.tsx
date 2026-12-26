@@ -47,6 +47,19 @@ export default function AccountingPage() {
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState('');
   const [fetchError, setFetchError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  // Status handed back by /dashboard/accounting/callback after OAuth.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const qs = new URLSearchParams(window.location.search);
+    if (qs.get('connected') === 'true') setNotice('Accounting software connected.');
+    const cbError = qs.get('error');
+    if (cbError) setFetchError(`Connection failed: ${cbError}`);
+    if (qs.has('connected') || qs.has('error')) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  }, []);
 
   const fetchData = async () => {
     if (!property) return;
@@ -95,7 +108,18 @@ export default function AccountingPage() {
   const handleSync = async (connectionId: string) => {
     if (!property) return;
     try {
-      await api.post(`/properties/${property.id}/accounting/connections/${connectionId}/sync`);
+      const res = await api.post<{
+        invoices?: { synced: number; failed: number };
+        payments?: { synced: number; failed: number };
+      }>(`/properties/${property.id}/accounting/connections/${connectionId}/sync`);
+      const inv = res?.invoices;
+      const pay = res?.payments;
+      setNotice(
+        `Sync complete: ${inv?.synced ?? 0} invoice(s), ${pay?.synced ?? 0} payment(s) pushed` +
+          ((inv?.failed || 0) + (pay?.failed || 0) > 0
+            ? `, ${(inv?.failed || 0) + (pay?.failed || 0)} failed (see sync log).`
+            : '.'),
+      );
       fetchData();
     } catch (err: any) { setFetchError(err.message || 'Sync failed'); }
   };
@@ -134,6 +158,7 @@ export default function AccountingPage() {
         </button>
       </div>
 
+      {notice && <div className="mb-4 p-3 rounded-lg bg-green-50 text-green-700 text-sm">{notice}</div>}
       {fetchError && <div className="mb-4 p-3 rounded-lg bg-danger/10 text-danger text-sm">{fetchError}</div>}
 
       {showConnect && (
