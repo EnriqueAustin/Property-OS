@@ -36,3 +36,12 @@ yarn-error.log*
 # Misc
 .DS_Store
 *.pem
+
+# Real settings and secrets
+.env
+.env.*
+!.env.example
+
+# Backups hold guests' personal details
+/backups/
+*.dump

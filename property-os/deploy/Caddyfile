@@ -1,0 +1,9 @@
+{$FRONTEND_URL} {
+	encode zstd gzip
+	reverse_proxy web:3000
+}
+
+{$API_URL} {
+	encode zstd gzip
+	reverse_proxy api:3001
+}
