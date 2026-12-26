@@ -1,417 +1,192 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
-import { CreditCard, CheckCircle, AlertCircle, Building2, Mail, KeyRound } from 'lucide-react';
-import { formatDate } from '../../lib/format';
-import { formatCurrency } from '../../lib/format';
+import { Mail } from 'lucide-react';
+import { Button, Field, Input, LinkButton, Notice, Panel, Skeleton } from '../../components/ui';
+import { GuestShell } from '../../components/guest/guest-shell';
+import { HoldNotice } from '../../components/guest/hold-notice';
+import { PayActions } from '../../components/guest/pay-actions';
+import { Rows } from '../../components/guest/rows';
+import { focusFirstInvalid } from '../../components/guest/focus-error';
+import { clearGuestToken, errorMessage, guestRequest, readGuestToken, redeemAccessToken, requestAccessLink } from '../../components/guest/guest-api';
+import { formatCurrency, formatDate } from '../../lib/format';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
-// Shared with the guest portal (apps/web/app/guest/page.tsx) so a session
-// redeemed on either page is reused on the other.
-const GUEST_TOKEN_KEY = 'pos_guest_token';
-
-interface BookingInfo {
+interface PayBooking {
   referenceNumber: string;
-  guestName: string;
-  propertyName: string;
+  status: string;
+  holdExpiresAt: string | null;
+  depositAmount: number;
   checkIn: string;
   checkOut: string;
   nights: number;
   totalPrice: number;
-  totalPaid: number;
-  balance: number;
   currency: string;
-  fullyPaid: boolean;
+  guest: { firstName: string; lastName: string; email: string } | null;
+  room: { name: string } | null;
+  property: { name: string } | null;
+  paymentSummary: { totalPaid: number; balance: number; fullyPaid: boolean } | null;
 }
 
-interface EftDetails {
-  bankName: string;
-  accountHolder: string;
-  accountNumber: string;
-  branchCode: string;
-  reference: string;
-}
+type Phase = 'checking' | 'sign-in' | 'ready';
+
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function PaymentPage() {
   const { ref } = useParams<{ ref: string }>();
-  const [guestToken, setGuestToken] = useState<string | null>(null);
-  const [booking, setBooking] = useState<BookingInfo | null>(null);
-  const [email, setEmail] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [redeeming, setRedeeming] = useState(false);
-  const [error, setError] = useState('');
-  const [found, setFound] = useState(false);
-  const [linkSent, setLinkSent] = useState(false);
-  const [requestingLink, setRequestingLink] = useState(false);
-  const [paying, setPaying] = useState(false);
-  const [eftDetails, setEftDetails] = useState<EftDetails | null>(null);
-  // PayFast sends the guest back to /pay/{ref}?status=success|cancelled.
+  const [phase, setPhase] = useState<Phase>('checking');
+  const [token, setToken] = useState<string | null>(null);
+  const [booking, setBooking] = useState<PayBooking | null>(null);
+  const [holdOverride, setHoldOverride] = useState<string | null | undefined>(undefined);
   const [returnStatus, setReturnStatus] = useState<'success' | 'cancelled' | null>(null);
-  const [methods, setMethods] = useState<{ payfast: boolean; snapscan: boolean; eft: boolean } | null>(null);
+  const [notice, setNotice] = useState('');
+  const [email, setEmail] = useState('');
+  const [emailError, setEmailError] = useState('');
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState(false);
 
-  // Which online methods this property has enabled (hides SnapScan unless enabled).
-  const loadMethods = async (token: string) => {
-    try {
-      const res = await fetch(`${API_URL}/public/payments/methods`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) return;
-      const json = await res.json();
-      setMethods(json?.data || json);
-    } catch { /* fall back to the default buttons */ }
-  };
-
-  // Load the full booking (incl. amounts) using a redeemed guest session.
-  const loadDetails = async (token: string) => {
-    const res = await fetch(`${API_URL}/public/bookings/details`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(
-        body.error?.message ||
-          body.message ||
-          'Your secure session has expired. Please request a new link.',
-      );
-    }
-    const json = await res.json();
-    const data = json?.data || json;
-    const paymentSummary = data.paymentSummary;
-
-    setBooking({
-      referenceNumber: data.referenceNumber,
-      guestName: data.guest
-        ? `${data.guest.firstName || ''} ${data.guest.lastName || ''}`.trim()
-        : '',
-      propertyName: data.property?.name || '',
-      checkIn: data.checkIn,
-      checkOut: data.checkOut,
-      nights: data.nights,
-      totalPrice: Number(data.totalPrice),
-      totalPaid: paymentSummary ? Number(paymentSummary.totalPaid) : 0,
-      balance: paymentSummary ? Number(paymentSummary.balance) : Number(data.totalPrice),
-      currency: data.currency || 'ZAR',
-      fullyPaid: paymentSummary ? paymentSummary.fullyPaid : false,
-    });
+  const loadBooking = useCallback(async (sessionToken: string) => {
+    const data = await guestRequest<PayBooking>('/public/bookings/details', { token: sessionToken });
+    setBooking(data);
     if (data.guest?.email) setEmail(data.guest.email);
-    setFound(true);
-    loadMethods(token);
-  };
+    setToken(sessionToken);
+    setPhase('ready');
+  }, []);
 
-  // On load: redeem a magic-link token from the URL (?token=...), or restore an
-  // existing guest session from sessionStorage.
   useEffect(() => {
     const url = new URL(window.location.href);
-    const urlToken = url.searchParams.get('token');
     const status = url.searchParams.get('status');
     if (status === 'success' || status === 'cancelled') setReturnStatus(status);
 
-    const redeem = async (rawToken: string) => {
-      setRedeeming(true);
-      setError('');
+    const urlToken = url.searchParams.get('token');
+    const start = async () => {
       try {
-        const res = await fetch(`${API_URL}/public/bookings/access-link/redeem`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token: rawToken }),
-        });
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(body.error?.message || body.message || 'This link is invalid or has expired.');
+        if (urlToken) {
+          url.searchParams.delete('token');
+          window.history.replaceState({}, '', url.pathname + url.search);
+          await loadBooking(await redeemAccessToken(urlToken));
+          return;
         }
-        const json = await res.json();
-        const data = json?.data || json;
-        const sessionToken: string = data.token;
-        try { sessionStorage.setItem(GUEST_TOKEN_KEY, sessionToken); } catch { /* ignore */ }
-        setGuestToken(sessionToken);
-        await loadDetails(sessionToken);
-      } catch (err: any) {
-        setError(err.message || 'This link is invalid or has expired.');
-        try { sessionStorage.removeItem(GUEST_TOKEN_KEY); } catch { /* ignore */ }
-      } finally {
-        setRedeeming(false);
+        const stored = readGuestToken();
+        if (stored) {
+          await loadBooking(stored);
+          return;
+        }
+      } catch (err) {
+        clearGuestToken();
+        setNotice(urlToken ? errorMessage(err, 'This link is invalid or has expired.') : 'Your secure session has ended. Request a new link below.');
       }
+      setPhase('sign-in');
     };
+    void start();
+  }, [loadBooking]);
 
-    if (urlToken) {
-      // Strip the token from the address bar so it isn't leaked via history.
-      url.searchParams.delete('token');
-      window.history.replaceState({}, '', url.pathname + url.search);
-      redeem(urlToken);
+  const sendLink = async () => {
+    if (!EMAIL.test(email.trim())) {
+      setEmailError(email.trim() ? 'This email address does not look right.' : 'Enter the email address you booked with.');
+      focusFirstInvalid();
       return;
     }
-
-    let stored: string | null = null;
-    try { stored = sessionStorage.getItem(GUEST_TOKEN_KEY); } catch { /* ignore */ }
-    if (stored) {
-      setGuestToken(stored);
-      loadDetails(stored).catch(() => {
-        try { sessionStorage.removeItem(GUEST_TOKEN_KEY); } catch { /* ignore */ }
-        setGuestToken(null);
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // No session yet: email a one-time secure link. Always a generic 200 so the
-  // endpoint can't be used to enumerate bookings or email addresses.
-  const requestLink = async () => {
-    setRequestingLink(true);
-    setError('');
+    setEmailError('');
+    setSending(true);
     try {
-      const res = await fetch(`${API_URL}/public/bookings/access-link`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ referenceNumber: ref, email: email.trim() }),
-      });
-      if (!res.ok && res.status !== 200) {
-        throw new Error('Could not send the link. Please try again shortly.');
-      }
-      setLinkSent(true);
-    } catch (err: any) {
-      setError(err.message || 'Could not send the link.');
+      await requestAccessLink(ref, email.trim());
+      setSent(true);
+    } catch (err) {
+      setNotice(errorMessage(err, 'We could not send the link. Please try again shortly.'));
     }
-    setRequestingLink(false);
+    setSending(false);
   };
 
-  const payNow = async (paymentType: string = 'balance') => {
-    if (!guestToken) return;
-    setPaying(true);
-    setError('');
-    setEftDetails(null);
-    try {
-      const res = await fetch(`${API_URL}/public/payments/initiate`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${guestToken}`,
-        },
-        body: JSON.stringify({ paymentType }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error?.message || body.message || 'Payment initiation failed');
-      }
-      const json = await res.json();
-      const result = json?.data || json;
+  if (phase === 'checking') {
+    return (
+      <GuestShell fallbackTitle="Pay for your booking">
+        <div className="space-y-3" role="status" aria-label="Checking your link">
+          <Skeleton className="h-6 w-1/2" />
+          <Skeleton className="h-40 w-full" />
+        </div>
+      </GuestShell>
+    );
+  }
 
-      if (result.redirectUrl) {
-        window.location.href = result.redirectUrl;
-      } else if (result.eftDetails) {
-        setEftDetails(result.eftDetails);
-        setPaying(false);
-      }
-    } catch (err: any) {
-      setError(err.message);
-      setPaying(false);
-    }
-  };
+  if (phase === 'sign-in' || !booking || !token) {
+    return (
+      <GuestShell fallbackTitle="Pay for your booking">
+        <Panel title="Pay for your booking" description={`Booking reference ${ref}`}>
+          <div className="space-y-4">
+            {notice && <Notice tone="critical">{notice}</Notice>}
+            {sent ? (
+              <Notice tone="positive">
+                If a booking matches those details, a secure payment link has been emailed to the address on file. It expires in 30 minutes and can only be used
+                once. Open it to continue to payment.
+              </Notice>
+            ) : (
+              <>
+                <p className="text-sm text-muted">
+                  For your security, we email a one-time link to the address on your booking. Open it to see what you owe and to pay.
+                </p>
+                <Field label="Email address on the booking" error={emailError}>
+                  <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" inputMode="email" placeholder="you@example.com" />
+                </Field>
+                <Button className="w-full" onClick={sendLink} loading={sending} icon={<Mail size={18} aria-hidden />}>
+                  Email me a secure payment link
+                </Button>
+              </>
+            )}
+          </div>
+        </Panel>
+      </GuestShell>
+    );
+  }
+
+  const summary = booking.paymentSummary;
+  const paid = summary?.totalPaid ?? 0;
+  const balance = summary?.balance ?? Number(booking.totalPrice);
+  const deposit = Number(booking.depositAmount) || 0;
+  const depositDue = booking.status === 'pending' && deposit > 0 && paid === 0;
+  const due = depositDue ? deposit : balance;
+  const inactive = booking.status === 'cancelled' || booking.status === 'no_show';
+  const holdExpiresAt = holdOverride === undefined ? booking.holdExpiresAt : holdOverride;
+  const currency = booking.currency || 'ZAR';
+
+  const rows = [
+    { label: 'Booking reference', value: <span className="font-semibold tabular">{booking.referenceNumber}</span> },
+    ...(booking.guest ? [{ label: 'Guest', value: `${booking.guest.firstName} ${booking.guest.lastName}`.trim() }] : []),
+    ...(booking.room?.name ? [{ label: 'Room', value: booking.room.name }] : []),
+    { label: 'Stay', value: `${formatDate(booking.checkIn)} to ${formatDate(booking.checkOut)}` },
+    { label: 'Total for the stay', value: <span className="tabular">{formatCurrency(Number(booking.totalPrice), currency)}</span> },
+    ...(paid > 0 ? [{ label: 'Paid so far', value: <span className="tabular">{formatCurrency(paid, currency)}</span>, tone: 'positive' as const }] : []),
+    { label: depositDue ? 'Deposit due' : 'Balance due', value: <span className="tabular">{formatCurrency(due, currency)}</span>, strong: true },
+  ];
 
   return (
-    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
-      <div className="w-full max-w-md">
-        <div className="text-center mb-8">
-          <h1 className="text-2xl font-bold text-slate-900">PropertyOS</h1>
-          <p className="text-sm text-slate-500 mt-1">Secure Payment</p>
-        </div>
-
+    <GuestShell property={booking.property?.name ? { name: booking.property.name } : null} fallbackTitle="Pay for your booking">
+      <div className="space-y-4">
         {returnStatus === 'success' && (
-          <div className="mb-4 p-4 rounded-xl bg-green-50 border border-green-200 text-green-800 text-sm flex items-start gap-2">
-            <CheckCircle size={18} className="flex-shrink-0 mt-0.5" />
-            <span>
-              Thank you, your payment was submitted. It can take a few minutes to be confirmed;
-              you&apos;ll receive an email once it has been received.
-            </span>
-          </div>
+          <Notice tone="positive">Thank you, your payment was submitted. It can take a few minutes to be received. We email you once it has been.</Notice>
         )}
-        {returnStatus === 'cancelled' && (
-          <div className="mb-4 p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-sm flex items-start gap-2">
-            <AlertCircle size={18} className="flex-shrink-0 mt-0.5" />
-            <span>Payment was cancelled and you have not been charged. You can try again below.</span>
-          </div>
+        {returnStatus === 'cancelled' && <Notice tone="attention">The payment was cancelled and you have not been charged. You can try again below.</Notice>}
+
+        <HoldNotice status={booking.status} holdExpiresAt={holdExpiresAt} depositAmount={depositDue ? deposit : 0} currency={currency} />
+
+        <Panel title="Your booking">
+          <Rows rows={rows} />
+        </Panel>
+
+        {inactive ? (
+          <Notice tone="critical">This booking can no longer be paid. Please contact the property.</Notice>
+        ) : summary?.fullyPaid ? (
+          <Notice tone="positive">This booking is paid in full. There is nothing more to pay.</Notice>
+        ) : (
+          <Panel title={`Pay ${formatCurrency(due, currency)}`}>
+            <PayActions token={token} amount={due} paymentType={depositDue ? 'deposit' : 'balance'} currency={currency} onHoldChange={setHoldOverride} />
+          </Panel>
         )}
 
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-          {redeeming ? (
-            <div className="p-8 text-center">
-              <span className="inline-block animate-spin w-6 h-6 border-2 border-primary border-t-transparent rounded-full" />
-              <p className="text-sm text-slate-500 mt-3">Verifying your secure link…</p>
-            </div>
-          ) : !found ? (
-            <div className="p-6">
-              <div className="flex items-center justify-center w-12 h-12 rounded-full bg-primary/10 mx-auto mb-4">
-                <CreditCard size={24} className="text-primary" />
-              </div>
-              <h2 className="text-lg font-semibold text-center mb-1">Pay for Booking</h2>
-              <p className="text-sm text-slate-500 text-center mb-6">
-                Reference: <span className="font-mono font-semibold">{ref}</span>
-              </p>
-              {error && (
-                <div className="mb-4 p-3 bg-red-50 text-red-700 rounded-lg text-sm flex items-center gap-2">
-                  <AlertCircle size={16} /> {error}
-                </div>
-              )}
-              {linkSent ? (
-                <div className="p-4 rounded-lg bg-green-50 border border-green-200 text-green-800 text-sm flex items-start gap-2">
-                  <KeyRound size={16} className="flex-shrink-0 mt-0.5" />
-                  <span>
-                    If a booking matches those details, a secure payment link has been emailed to
-                    the address on file. It expires in 30 minutes and can only be used once. Open it
-                    to continue to payment.
-                  </span>
-                </div>
-              ) : (
-                <>
-                  <p className="text-sm text-slate-500 mb-4">
-                    For your security, we&apos;ll email a one-time secure link to the address on your
-                    booking. Open it to view your balance and pay.
-                  </p>
-                  <div className="mb-4">
-                    <label className="block text-sm font-medium text-slate-700 mb-1">
-                      Confirm your email address
-                    </label>
-                    <input
-                      type="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="your@email.com"
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-                    />
-                  </div>
-                  <button
-                    onClick={requestLink}
-                    disabled={!email || requestingLink}
-                    className="w-full flex items-center justify-center gap-2 py-2.5 text-sm font-medium text-white bg-primary rounded-lg hover:bg-primary/90 disabled:opacity-50"
-                  >
-                    {requestingLink ? (
-                      <span className="animate-spin w-4 h-4 border-2 border-white border-t-transparent rounded-full" />
-                    ) : (
-                      <Mail size={16} />
-                    )}
-                    Email me a secure payment link
-                  </button>
-                </>
-              )}
-            </div>
-          ) : booking?.fullyPaid ? (
-            <div className="p-8 text-center">
-              <CheckCircle size={48} className="mx-auto text-green-500 mb-4" />
-              <h2 className="text-lg font-semibold">Already Paid</h2>
-              <p className="text-sm text-slate-500 mt-1">This booking has been fully paid. No balance due.</p>
-            </div>
-          ) : booking ? (
-            <div className="p-6">
-              <h2 className="text-lg font-semibold mb-4">Booking Summary</h2>
-              {error && (
-                <div className="mb-4 p-3 bg-red-50 text-red-700 rounded-lg text-sm flex items-center gap-2">
-                  <AlertCircle size={16} /> {error}
-                </div>
-              )}
-              <div className="space-y-3 mb-6">
-                <div className="flex justify-between text-sm">
-                  <span className="text-slate-500">Property</span>
-                  <span className="font-medium">{booking.propertyName}</span>
-                </div>
-                <div className="flex justify-between text-sm">
-                  <span className="text-slate-500">Guest</span>
-                  <span>{booking.guestName}</span>
-                </div>
-                <div className="flex justify-between text-sm">
-                  <span className="text-slate-500">Dates</span>
-                  <span>{formatDate(booking.checkIn)} — {formatDate(booking.checkOut)}</span>
-                </div>
-                <div className="flex justify-between text-sm">
-                  <span className="text-slate-500">Nights</span>
-                  <span>{booking.nights}</span>
-                </div>
-                <div className="border-t border-slate-100 pt-3 flex justify-between text-sm">
-                  <span className="text-slate-500">Total</span>
-                  <span>{formatCurrency(booking.totalPrice, booking.currency)}</span>
-                </div>
-                {booking.totalPaid > 0 && (
-                  <div className="flex justify-between text-sm">
-                    <span className="text-slate-500">Paid</span>
-                    <span className="text-green-600">- {formatCurrency(booking.totalPaid, booking.currency)}</span>
-                  </div>
-                )}
-                <div className="border-t border-slate-100 pt-3 flex justify-between">
-                  <span className="font-semibold">Balance Due</span>
-                  <span className="font-bold text-lg">{formatCurrency(booking.balance, booking.currency)}</span>
-                </div>
-              </div>
-
-              {eftDetails ? (
-                <div className="bg-slate-50 rounded-lg p-4 mb-4">
-                  <h3 className="text-sm font-semibold mb-3 flex items-center gap-2">
-                    <Building2 size={16} /> EFT Bank Details
-                  </h3>
-                  <div className="space-y-2 text-sm">
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Bank</span>
-                      <span className="font-medium">{eftDetails.bankName}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Account Holder</span>
-                      <span className="font-medium">{eftDetails.accountHolder}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Account Number</span>
-                      <span className="font-mono font-medium">{eftDetails.accountNumber}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Branch Code</span>
-                      <span className="font-mono font-medium">{eftDetails.branchCode}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Reference</span>
-                      <span className="font-mono font-bold">{eftDetails.reference}</span>
-                    </div>
-                  </div>
-                  <p className="text-xs text-slate-400 mt-3">
-                    Please use your booking reference as payment reference.
-                  </p>
-                </div>
-              ) : (
-                <>
-                  {(!methods || methods.payfast) && (
-                    <>
-                      <button
-                        onClick={() => payNow('balance')}
-                        disabled={paying}
-                        className="w-full py-2.5 text-sm font-medium text-white bg-primary rounded-lg hover:bg-primary/90 disabled:opacity-50"
-                      >
-                        {paying ? 'Redirecting...' : `Pay ${formatCurrency(booking.balance, booking.currency)}`}
-                      </button>
-                      <p className="text-xs text-slate-400 text-center mt-2">
-                        Secure payment via PayFast
-                      </p>
-                    </>
-                  )}
-                  {methods?.snapscan && (
-                    <button
-                      onClick={() => payNow('snapscan')}
-                      disabled={paying}
-                      className="w-full mt-3 py-2.5 text-sm font-medium text-white bg-[#E8503A] rounded-lg hover:bg-[#D04530] disabled:opacity-50"
-                    >
-                      Pay with SnapScan
-                    </button>
-                  )}
-                  {(!methods || methods.eft) && (
-                  <button
-                    onClick={() => payNow('eft')}
-                    disabled={paying}
-                    className="w-full mt-3 py-2.5 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-50"
-                  >
-                    Pay via EFT (Bank Transfer)
-                  </button>
-                  )}
-                </>
-              )}
-            </div>
-          ) : null}
-        </div>
+        <LinkButton href={`/guest?ref=${encodeURIComponent(booking.referenceNumber)}`} variant="quiet" className="w-full">
+          Manage my booking
+        </LinkButton>
       </div>
-    </div>
+    </GuestShell>
   );
 }
