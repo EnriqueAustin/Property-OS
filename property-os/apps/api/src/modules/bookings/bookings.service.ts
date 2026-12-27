@@ -79,6 +79,7 @@ export interface CreateBookingOpts {
   /** Unauthenticated widget booking: no backdating, never mutates existing guests. */
   isPublic?: boolean;
   property?: Property;
+  requestId?: string;
   /** Per-room guest counts (same order as roomIds). */
   guestCounts?: number[];
   ratePlanId?: string;
@@ -373,6 +374,7 @@ export class BookingsService {
           promo_code: opts.promoCode && p.discount > 0 ? opts.promoCode.toUpperCase() : undefined,
           discount_amount: p.discount,
           deposit_amount: opts.quote?.deposit,
+          request_id: opts.requestId ?? null,
         });
         const saved = await manager.save(booking);
         if (overrideTotals) {
@@ -625,6 +627,52 @@ export class BookingsService {
     });
     if (!property) throw new NotFoundException('Property not found');
 
+    const earlier = await this.findByRequest(property.id, dto);
+    if (earlier) return this.publicBookingResult(property, earlier);
+    try {
+      return this.publicBookingResult(property, await this.bookPublic(property, dto, client));
+    } catch (err) {
+      // Two copies of one request can arrive together. The one that loses finds the winner's booking.
+      const winner = await this.findByRequest(property.id, dto);
+      if (winner) return this.publicBookingResult(property, winner);
+      throw err;
+    }
+  }
+
+  private async findByRequest(propertyId: string, dto: PublicBookingDto): Promise<Booking[] | null> {
+    if (!dto.requestId) return null;
+    const bookings = await this.bookingsRepo.find({
+      where: { property_id: propertyId, request_id: dto.requestId },
+      relations: ['guest', 'room', 'room.room_type'],
+      order: { group_index: 'ASC' },
+    });
+    if (!bookings.length) return null;
+    const sameGuest = bookings[0].guest?.email?.toLowerCase() === dto.guest.email?.trim().toLowerCase();
+    if (!sameGuest || bookings.some((b) => b.status === BookingStatus.CANCELLED)) {
+      throw new ConflictException('This booking request was already used. Please try again.');
+    }
+    const levies: Array<{ booking_id: string; total: string }> = await this.dataSource.query(
+      'SELECT booking_id, SUM(total_levy) AS total FROM tourism_levy_records WHERE booking_id = ANY($1) GROUP BY booking_id',
+      [bookings.map((b) => b.id)],
+    );
+    if (levies.length) {
+      const settings = await this.tourismLevyService.getSettings(propertyId);
+      for (const booking of bookings) {
+        Object.assign(booking, {
+          tourism_levy: Number(levies.find((l) => l.booking_id === booking.id)?.total ?? 0),
+          tourism_levy_included: settings?.include_in_total !== false,
+        });
+      }
+    }
+    return bookings;
+  }
+
+  private async bookPublic(
+    property: Property,
+    dto: PublicBookingDto,
+    client: { ip?: string; userAgent?: string },
+  ): Promise<Booking[]> {
+
     // Guesthouse mode: guest picked a specific room
     // Hotel mode: guest picked a room type, system auto-assigns
     const resolvedRooms: { roomId: string; roomTypeId: string; guestCount?: number }[] = [];
@@ -667,7 +715,6 @@ export class BookingsService {
       }
     }
 
-    const isMultiRoom = resolvedRooms.length > 1;
     const needsDeposit = property.deposit_required && Number(property.deposit_percentage) > 0;
 
     // Single transaction: availability, restrictions, price, promo, packages.
@@ -686,6 +733,7 @@ export class BookingsService {
         isPublic: true,
         property,
         guestCounts: resolvedRooms.map((r) => r.guestCount ?? dto.guestCount ?? 1),
+        requestId: dto.requestId,
         ratePlanId: dto.ratePlanId,
         packages: dto.packages,
         promoCode: dto.promoCode?.trim() || undefined,
@@ -697,7 +745,12 @@ export class BookingsService {
       },
     );
 
-    const bookings = Array.isArray(bookingResult) ? bookingResult : [bookingResult];
+    return Array.isArray(bookingResult) ? bookingResult : [bookingResult];
+  }
+
+  private async publicBookingResult(property: Property, bookings: Booking[]) {
+    const isMultiRoom = bookings.length > 1;
+    const needsDeposit = property.deposit_required && Number(property.deposit_percentage) > 0;
     const totalDiscountAmount = this.round2(
       bookings.reduce((sum, b) => sum + Number(b.discount_amount || 0), 0),
     );

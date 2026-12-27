@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import axios from 'axios';
-import { createHash, randomBytes } from 'crypto';
+import { createHash, randomBytes, randomUUID } from 'crypto';
 import { DataSource } from 'typeorm';
 import { payfastEncode } from '../src/modules/payments/utils/payfast.util';
 import { createE2eApp, describeWithDb } from './support/app';
@@ -220,6 +220,30 @@ describeWithDb('Payments', () => {
     const registered = await summary();
     expect(registered.vatRate).toBe(15);
     expect(registered.vatAmount).toBeGreaterThan(0);
+  });
+
+  it('makes one booking when the same request is sent twice', async () => {
+    const from = (nextDay += 2);
+    const body = {
+      propertySlug: house.slug, roomTypeId: house.typeId, requestId: randomUUID(),
+      checkIn: day(from), checkOut: day(from + 1), guestCount: 1,
+      guest: { firstName: 'Twice', lastName: 'Sent', email: `twice-${randomBytes(4).toString('hex')}@example.com` },
+    };
+    const send = (over: Json = {}) => http(app).post('/api/public/bookings').send({ ...body, ...over });
+    const together = await Promise.all([send(), send(), send()]);
+    const later = await send();
+    const all = [...together, later];
+    expect(all.map((r) => [r.status, r.body.error])).toEqual(all.map(() => [201, undefined]));
+    expect(new Set(all.map((r) => r.body.data.reference_number)).size).toBe(1);
+    expect(new Set(all.map((r) => r.body.data.depositAmount)).size).toBe(1);
+    expect(later.body.data.guestSession?.token).toBeTruthy();
+    expect(await rows('Booking', { request_id: body.requestId })).toHaveLength(1);
+
+    const stranger = await send({ guest: { ...body.guest, email: 'someone-else@example.com' } });
+    expect(stranger.status).toBe(409);
+    expect(JSON.stringify(stranger.body)).not.toContain(later.body.data.reference_number);
+
+    expect((await send({ requestId: randomUUID() })).body.data?.reference_number).not.toBe(later.body.data.reference_number);
   });
 
   it('stores the consent a guest gives when booking online', async () => {

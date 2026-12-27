@@ -77,6 +77,11 @@ export class PublicBookingDto {
   @IsOptional()
   @IsBoolean()
   consent?: boolean;
+
+  /** The same for every attempt at one booking. A repeat returns the first booking. */
+  @IsOptional()
+  @IsUUID()
+  requestId?: string;
 }
 
 /**
