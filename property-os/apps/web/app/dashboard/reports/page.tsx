@@ -8,8 +8,8 @@ import { api } from '../../lib/api';
 import { todayYmd } from '../../lib/dates';
 import { PeriodPicker, periodLabel, periodName, thisMonth, type Period } from '../financial/period';
 import { Bars, Fact } from './parts';
+import { API_URL } from '../../lib/api-url';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
 
 interface OccupancyData {
   overall: { occupancyRate: number; totalNightsAvailable: number; totalNightsSold: number };

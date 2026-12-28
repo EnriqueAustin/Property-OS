@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { COMPANY } from '../../../lib/company';
 import Link from 'next/link';
 import LegalShell from '../../../components/marketing/legal-shell';
 
@@ -12,9 +13,9 @@ const h2 = 'text-lg font-semibold text-ink pt-2';
 
 export default function PrivacyPage() {
   return (
-    <LegalShell title="Privacy Policy" updated="[Insert date]">
+    <LegalShell title="Privacy Policy" updated={COMPANY.legalPagesUpdated}>
       <p>
-        This Privacy Policy explains how [Company Name] (Pty) Ltd (&ldquo;Property OS&rdquo;, &ldquo;we&rdquo;) handles
+        This Privacy Policy explains how {COMPANY.name} (&ldquo;Property OS&rdquo;, &ldquo;we&rdquo;) handles
         personal information in line with the Protection of Personal Information Act, 2013 (POPIA). It covers the personal
         information of the account holders and staff who use our platform (where we are the{' '}
         <strong>responsible party</strong>).
@@ -28,10 +29,9 @@ export default function PrivacyPage() {
 
       <h2 className={h2}>1. Information Officer</h2>
       <p>
-        Our Information Officer is [Information Officer name], contactable at [privacy@yourdomain.co.za],
-        [telephone number], [postal address]. You may contact the Information Officer about any privacy matter or to
-        exercise your rights. [Our Information Officer is / will be registered with the Information Regulator of South
-        Africa.]
+        Our Information Officer is {COMPANY.informationOfficer}, contactable at {COMPANY.privacyEmail},
+        {COMPANY.phone}, {COMPANY.address}. You may contact the Information Officer about any privacy matter or to
+        exercise your rights.
       </p>
 
       <h2 className={h2}>2. Information we collect</h2>
@@ -61,11 +61,11 @@ export default function PrivacyPage() {
         safeguards, including:
       </p>
       <ul className="list-disc pl-5 space-y-1">
-        <li>[Hosting / cloud infrastructure provider]</li>
+        <li>{COMPANY.hostingProvider}</li>
         <li>Resend (transactional email delivery)</li>
         <li>PayFast and other payment providers (payment processing)</li>
-        <li>[Accounting integration providers, e.g. Xero / Sage / QuickBooks]</li>
-        <li>[Error monitoring / analytics provider]</li>
+        <li>The accounting service a Property chooses to connect, if any</li>
+        <li>{COMPANY.monitoringProvider}</li>
       </ul>
       <p>We do not sell personal information.</p>
 
@@ -74,13 +74,13 @@ export default function PrivacyPage() {
         We aim to host data in South Africa. Where a service provider processes data outside South Africa, we only do so
         where POPIA permits — for example where the recipient is subject to laws or binding agreements providing an
         adequate level of protection, or where you have consented. See our provider list above for where processing may
-        occur. [Specify the countries/regions involved for your chosen providers.]
+        occur. {COMPANY.dataCountries}
       </p>
 
       <h2 className={h2}>6. Retention</h2>
       <p>
         We keep personal information only as long as necessary for the purposes above or as required by law (for example,
-        tax and accounting records are typically retained for [5] years). When no longer needed, we delete or de-identify
+        tax and accounting records are typically retained for 5 years). When no longer needed, we delete or de-identify
         it. You can export your data before closing your account.
       </p>
 
@@ -118,7 +118,7 @@ export default function PrivacyPage() {
       </p>
 
       <h2 className={h2}>11. Contact</h2>
-      <p>Information Officer: [Information Officer name], [privacy@yourdomain.co.za].</p>
+      <p>Information Officer: {COMPANY.informationOfficer}, {COMPANY.privacyEmail}.</p>
     </LegalShell>
   );
 }

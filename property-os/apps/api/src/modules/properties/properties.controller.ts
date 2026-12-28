@@ -78,7 +78,8 @@ export class PropertiesController {
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
   ) {
     const canViewMoney = req.propertyUser?.hasPermission(Permission.PAYMENTS_VIEW) === true;
-    return this.propertiesService.getDashboard(propertyId, { canViewMoney });
+    const canViewBookings = req.propertyUser?.hasPermission(Permission.BOOKINGS_VIEW) === true;
+    return this.propertiesService.getDashboard(propertyId, { canViewMoney, canViewBookings });
   }
 
   @Get(':propertyId/settings/booking')

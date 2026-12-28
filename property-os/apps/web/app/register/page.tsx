@@ -122,16 +122,13 @@ function RegisterForm() {
           {planName ? 'Start free trial' : 'Create account'}
         </Button>
 
-        <div className="flex items-center gap-3 text-xs text-muted" aria-hidden>
-          <span className="h-px flex-1 bg-border" />or<span className="h-px flex-1 bg-border" />
-        </div>
-
-        <GoogleButton label="Sign up with Google" onBeforeRedirect={() => planName && rememberPlan(planParam)} />
-        <p className="text-center text-xs text-muted">
-          Signing up with Google means you also agree to our{' '}
-          <Link href="/legal/terms" target="_blank" className="text-primary hover:underline">Terms</Link> and{' '}
-          <Link href="/legal/privacy" target="_blank" className="text-primary hover:underline">Privacy Policy</Link>.
-        </p>
+        <GoogleButton label="Sign up with Google" onBeforeRedirect={() => planName && rememberPlan(planParam)}>
+          <p className="text-center text-xs text-muted">
+            Signing up with Google means you also agree to our{' '}
+            <Link href="/legal/terms" target="_blank" className="text-primary hover:underline">Terms</Link> and{' '}
+            <Link href="/legal/privacy" target="_blank" className="text-primary hover:underline">Privacy Policy</Link>.
+          </p>
+        </GoogleButton>
       </form>
     </AuthShell>
   );

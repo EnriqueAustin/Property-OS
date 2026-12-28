@@ -6,6 +6,7 @@ import { World } from './world';
 const NOT_TENANT_SCOPED: Record<string, string> = {
   'GET /health': 'liveness only',
   'GET /api/billing/plans': 'public price list',
+  'GET /api/features': 'which services the server is connected to',
   'GET /api/currencies': 'static list',
   'GET /api/currencies/convert': 'arithmetic on public rates',
   'GET /api/currencies/rates': 'public rates',
@@ -21,6 +22,10 @@ const NOT_TENANT_SCOPED: Record<string, string> = {
   'POST /api/auth/forgot-password': 'emails the account owner',
   'POST /api/auth/reset-password': 'one-time token',
   'POST /api/auth/accept-invite': 'one-time token',
+  'POST /api/auth/invitation': 'one-time token',
+  'POST /api/auth/invitation/accept':
+    'one-time token, sent to the signed-in user',
+  'POST /api/auth/invitation/decline': 'one-time token',
   'POST /api/auth/verify-email': 'one-time token',
   'POST /api/auth/2fa/verify': 'signed challenge',
   'POST /api/auth/2fa/setup': 'signed-in user only',

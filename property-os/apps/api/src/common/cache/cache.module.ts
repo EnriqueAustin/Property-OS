@@ -2,6 +2,7 @@ import { Module, Global } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { CacheService, REDIS_CLIENT } from './cache.service';
 import Redis from 'ioredis';
+import { redisOptions } from '../../config/redis';
 
 @Global()
 @Module({
@@ -9,11 +10,7 @@ import Redis from 'ioredis';
   providers: [
     {
       provide: REDIS_CLIENT,
-      useFactory: (config: ConfigService) => {
-        const host = config.get<string>('REDIS_HOST', 'localhost');
-        const port = config.get<number>('REDIS_PORT', 16379);
-        return new Redis({ host, port, lazyConnect: true });
-      },
+      useFactory: (config: ConfigService) => new Redis({ ...redisOptions(config), lazyConnect: true }),
       inject: [ConfigService],
     },
     CacheService,

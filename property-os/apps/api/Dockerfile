@@ -9,7 +9,7 @@
 # Runs as a non-root user and ships a health check that hits /health/live.
 
 # ---- base -------------------------------------------------------------------
-FROM node:20-alpine AS base
+FROM node:24-alpine AS base
 WORKDIR /app
 # libc6-compat helps some prebuilt native binaries run on Alpine/musl.
 RUN apk add --no-cache libc6-compat
@@ -22,7 +22,7 @@ COPY package.json package-lock.json turbo.json ./
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/web/package.json ./apps/web/package.json
 COPY packages ./packages
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci --fetch-retries=5 --workspace=api --include-workspace-root
 
 # ---- build ------------------------------------------------------------------
 FROM deps AS build
@@ -37,7 +37,7 @@ COPY package.json package-lock.json ./
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/web/package.json ./apps/web/package.json
 COPY packages ./packages
-RUN npm ci --omit=dev
+RUN --mount=type=cache,target=/root/.npm npm ci --fetch-retries=5 --workspace=api --omit=dev && mkdir -p apps/api/node_modules
 
 # ---- runner -----------------------------------------------------------------
 FROM base AS runner
@@ -47,11 +47,14 @@ RUN addgroup -S nodejs && adduser -S nestjs -G nodejs
 
 # Hoisted production node_modules + the compiled app.
 COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=prod-deps /app/apps/api/node_modules ./apps/api/node_modules
 COPY --from=build /app/apps/api/dist ./apps/api/dist
 COPY --from=build /app/apps/api/package.json ./apps/api/package.json
 COPY --from=build /app/package.json ./package.json
 
 WORKDIR /app/apps/api
+# A volume mounted here takes this owner the first time it is used.
+RUN mkdir uploads && chown nestjs:nodejs uploads
 USER nestjs
 
 ENV PORT=3001

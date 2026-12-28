@@ -1,3 +1,4 @@
+import { COMPANY } from '../../lib/company';
 import Link from 'next/link';
 import { Wordmark } from './brand';
 
@@ -55,7 +56,7 @@ export default function MarketingFooter() {
         </div>
 
         <p className="mt-8 border-t border-border pt-5 text-xs text-muted">
-          &copy; {new Date().getFullYear()} [Company Name] (Pty) Ltd. All rights reserved. Prices in ZAR, excl. VAT.
+          &copy; {new Date().getFullYear()} {COMPANY.name}. All rights reserved. Prices in ZAR, excl. VAT.
         </p>
       </div>
     </footer>

@@ -58,6 +58,10 @@ const KIND: Record<string, string> = {
   no_bookings: "No bookings",
   high_cancellation: "Many cancellations",
   revenue_drop: "Income down",
+  invoice_failed: "Invoice not made",
+  channel_conflict: "Booking clash",
+  payment_problem: "Payment",
+  email_failed: "Email not sent",
 };
 
 const FILTERS: [AlertStatus, string][] = [

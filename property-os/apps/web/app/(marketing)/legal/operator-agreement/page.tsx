@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { COMPANY } from '../../../lib/company';
 import Link from 'next/link';
 import LegalShell from '../../../components/marketing/legal-shell';
 
@@ -13,11 +14,10 @@ const h2 = 'text-lg font-semibold text-ink pt-2';
 
 export default function OperatorAgreementPage() {
   return (
-    <LegalShell title="Operator Agreement (POPIA s21)" updated="[Insert date]">
+    <LegalShell title="Operator Agreement (POPIA s21)" updated={COMPANY.legalPagesUpdated}>
       <p>
         This Operator Agreement (the &ldquo;Agreement&rdquo;) is entered into between the accommodation business using the
-        platform (the &ldquo;Property&rdquo;, acting as the <strong>responsible party</strong>) and [Company Name] (Pty)
-        Ltd (&ldquo;Property OS&rdquo;, acting as the <strong>operator</strong>) under section 21 of the Protection of
+        platform (the &ldquo;Property&rdquo;, acting as the <strong>responsible party</strong>) and {COMPANY.name} (&ldquo;Property OS&rdquo;, acting as the <strong>operator</strong>) under section 21 of the Protection of
         Personal Information Act, 2013 (POPIA). It governs our processing of personal information relating to the
         Property&apos;s guests and contacts (&ldquo;Guest Data&rdquo;) and forms part of our{' '}
         <Link href="/legal/terms" className="text-primary hover:underline">Terms of Service</Link>.
@@ -79,11 +79,11 @@ export default function OperatorAgreementPage() {
         protective than this Agreement. Current sub-operators include:
       </p>
       <ul className="list-disc pl-5 space-y-1">
-        <li>[Hosting / cloud infrastructure provider] — hosting and storage</li>
+        <li>{COMPANY.hostingProvider} — hosting and storage</li>
         <li>Resend — transactional email delivery</li>
-        <li>PayFast [and other payment providers] — payment processing</li>
-        <li>[Accounting integration providers, e.g. Xero / Sage / QuickBooks] — accounting sync (where enabled)</li>
-        <li>[Error monitoring / analytics provider] — reliability and monitoring</li>
+        <li>PayFast — payment processing</li>
+        <li>The accounting service a Property chooses to connect, if any — accounting sync</li>
+        <li>{COMPANY.monitoringProvider} — reliability and monitoring</li>
       </ul>
       <p>We will give reasonable notice of any new sub-operator so the Property may object on reasonable grounds.</p>
 
@@ -91,7 +91,7 @@ export default function OperatorAgreementPage() {
       <p>
         Where a sub-operator processes Guest Data outside South Africa, Property OS will ensure this is permitted under
         section 72 of POPIA, including through adequate protection or appropriate contractual safeguards.
-        [Specify countries/regions for your chosen providers.]
+        {COMPANY.dataCountries}
       </p>
 
       <h2 className={h2}>8. Assistance to the responsible party</h2>
@@ -116,7 +116,7 @@ export default function OperatorAgreementPage() {
       <h2 className={h2}>11. Acceptance</h2>
       <p>
         By accepting the Terms and using the platform to process Guest Data, the Property enters into this Operator
-        Agreement. A countersigned copy is available on request at [privacy@yourdomain.co.za].
+        Agreement. A countersigned copy is available on request at {COMPANY.privacyEmail}.
       </p>
     </LegalShell>
   );

@@ -5,6 +5,7 @@ import type { FormEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '../lib/auth-context';
+import { localPath } from '../lib/local-path';
 import { Button, Field, Input, Notice } from '../components/ui';
 import AuthShell from '../components/marketing/auth-shell';
 import GoogleButton from '../components/marketing/google-button';
@@ -22,7 +23,7 @@ function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const sessionExpired = searchParams.get('expired') === '1';
-  const returnTo = searchParams.get('returnTo');
+  const returnTo = localPath(searchParams.get('returnTo'));
   const googleFailed = searchParams.get('error') === 'google';
 
   // A Google sign-in that needs 2FA stashes its challenge token here, which keeps it out of the URL.
@@ -47,7 +48,7 @@ function LoginForm() {
       if (result.twoFactorRequired && result.challengeToken) {
         setChallengeToken(result.challengeToken);
       } else {
-        router.push(returnTo || '/dashboard');
+        router.push(returnTo);
       }
     } catch (err) {
       setError(err instanceof Error && err.message ? err.message : 'We could not sign you in. Check your email and password, then try again.');
@@ -62,7 +63,7 @@ function LoginForm() {
     setLoading(true);
     try {
       await verifyTwoFactor(challengeToken, code.trim());
-      router.push(returnTo || '/dashboard');
+      router.push(returnTo);
     } catch (err) {
       setError(err instanceof Error && err.message ? err.message : 'That code did not work. Check it and try again.');
     }
@@ -144,10 +145,6 @@ function LoginForm() {
             Forgot your password?
           </Link>
         </p>
-
-        <div className="flex items-center gap-3 text-xs text-muted" aria-hidden>
-          <span className="h-px flex-1 bg-border" />or<span className="h-px flex-1 bg-border" />
-        </div>
 
         <GoogleButton label="Sign in with Google" />
       </form>

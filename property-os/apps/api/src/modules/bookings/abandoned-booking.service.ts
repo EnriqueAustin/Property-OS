@@ -199,7 +199,7 @@ export class AbandonedBookingService {
         ab.recovery_email_sent_at = new Date();
         await this.abandonedRepo.save(ab);
 
-        this.logger.log(`Recovery email queued for ${ab.email} (property ${ab.property_id})`);
+        this.logger.log(`Recovery email queued for ${ab.id} (property ${ab.property_id})`);
       } catch (err) {
         this.logger.error(`Failed to send recovery email: ${err}`);
       }

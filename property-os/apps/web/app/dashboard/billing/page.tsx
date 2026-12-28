@@ -13,6 +13,7 @@ import {
 } from "../../components/ui";
 import type { Tone } from "../../components/ui";
 import { api } from "../../lib/api";
+import { useFeatures } from "../../lib/features";
 import { formatCurrency, formatDate } from "../../lib/format";
 import { ConfirmDialog } from "../_catalog/confirm-dialog";
 import { errorText } from "../_catalog/use-load";
@@ -107,6 +108,7 @@ export default function BillingPage() {
     }
   };
 
+  const canBuy = useFeatures()?.billing !== false;
   const sub = data?.sub;
   const plans = data?.plans ?? [];
   const canCancel =
@@ -223,7 +225,11 @@ export default function BillingPage() {
 
           <Panel
             title={sub.status === "active" ? "Change plan" : "Choose a plan"}
-            description="Payments are processed by PayFast. You can cancel any time."
+            description={
+              canBuy
+                ? "Payments are processed by PayFast. You can cancel any time."
+                : "Plans cannot be bought online yet. Contact support to subscribe."
+            }
             flush
           >
             <ul className="divide-y divide-border">
@@ -252,7 +258,7 @@ export default function BillingPage() {
                     </div>
                     <Button
                       variant={current ? "secondary" : "primary"}
-                      disabled={busyPlan !== null || current}
+                      disabled={busyPlan !== null || current || !canBuy}
                       loading={busyPlan === plan.code}
                       onClick={() => checkout(plan.code)}
                     >

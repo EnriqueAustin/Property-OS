@@ -122,7 +122,7 @@ export default function InvoicePrintPage() {
             </div>
           </div>
           <div className="sm:text-right">
-            <p className="text-xl font-semibold">{TITLE[invoice.invoice_type] ?? 'Tax invoice'}</p>
+            <p className="text-xl font-semibold">{TITLE[invoice.invoice_type] ?? (vat > 0 ? 'Tax invoice' : 'Invoice')}</p>
             <p className="mt-1 text-sm text-muted print:text-black">No. {invoice.invoice_number}</p>
             <Status value={invoice.status} label={statusLabel} tone={statusTone} className="mt-2 print:hidden" />
           </div>
@@ -176,7 +176,7 @@ export default function InvoicePrintPage() {
         </table>
 
         <dl className="ml-auto mt-6 w-full max-w-xs space-y-2 text-sm">
-          <Row label="Subtotal before VAT" amount={exVat} currency={cur} />
+          {vat > 0 && <Row label="Subtotal before VAT" amount={exVat} currency={cur} />}
           {vat > 0 && <Row label={`VAT at ${invoice.vat_rate}%`} amount={vat} currency={cur} />}
           <Row label="Total" amount={total} currency={cur} strong />
           {paid > 0 && <Row label="Paid so far" amount={-paid} currency={cur} />}

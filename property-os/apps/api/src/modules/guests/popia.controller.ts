@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -11,7 +12,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
-import { PopiaService } from './popia.service';
+import { Actor, PopiaService } from './popia.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import {
   GuestSessionGuard,
@@ -26,7 +27,14 @@ import {
   ConfirmErasureDto,
   CancelErasureDto,
   UpdateRetentionSettingsDto,
+  EraseGuestDto,
 } from './dto/consent.dto';
+
+const actorOf = (req: any): Actor => ({
+  userId: req.user?.userId ?? req.user?.sub,
+  ipAddress: req.ip,
+  userAgent: req.headers?.['user-agent'],
+});
 
 @Controller()
 export class PopiaController {
@@ -134,11 +142,33 @@ export class PopiaController {
     @Param('guestId', new ParseUUIDPipe()) guestId: string,
     @Req() req: any,
   ) {
-    return this.popia.revealIdNumber(propertyId, guestId, {
-      userId: req.user?.userId ?? req.user?.sub,
-      ipAddress: req.ip,
-      userAgent: req.headers?.['user-agent'],
-    });
+    return this.popia.revealIdNumber(propertyId, guestId, actorOf(req));
+  }
+
+  @Get('properties/:propertyId/guests/:guestId/data-export')
+  @UseGuards(PropertyGuard)
+  @RequirePermission(Permission.DATA_EXPORT)
+  @Throttle({ default: { ttl: 60000, limit: 20 } })
+  exportForProperty(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+    @Param('guestId', new ParseUUIDPipe()) guestId: string,
+    @Req() req: any,
+  ) {
+    return this.popia.exportForProperty(propertyId, guestId, actorOf(req));
+  }
+
+  @Post('properties/:propertyId/guests/:guestId/erase')
+  @HttpCode(200)
+  @UseGuards(PropertyGuard)
+  @RequirePermission(Permission.DATA_EXPORT)
+  @Throttle({ default: { ttl: 60000, limit: 20 } })
+  eraseForProperty(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+    @Param('guestId', new ParseUUIDPipe()) guestId: string,
+    @Body() dto: EraseGuestDto,
+    @Req() req: any,
+  ) {
+    return this.popia.eraseForProperty(propertyId, guestId, dto, actorOf(req));
   }
 
   @Get('properties/:propertyId/data-retention')

@@ -83,7 +83,7 @@ export class AdminService {
               COUNT(DISTINCT r.id) AS rooms_count,
               ${subSelect}
        FROM users u
-       JOIN property_users pu ON pu.user_id = u.id AND pu.role = 'owner'
+       JOIN property_users pu ON pu.user_id = u.id AND pu.role = 'owner' AND pu.accepted_at IS NOT NULL
        LEFT JOIN properties p ON p.id = pu.property_id
        LEFT JOIN rooms r ON r.property_id = p.id
        ${subJoin}
@@ -97,7 +97,7 @@ export class AdminService {
     const countRows = await this.dataSource.query(
       `SELECT COUNT(DISTINCT u.id) AS total
        FROM users u
-       JOIN property_users pu ON pu.user_id = u.id AND pu.role = 'owner'
+       JOIN property_users pu ON pu.user_id = u.id AND pu.role = 'owner' AND pu.accepted_at IS NOT NULL
        WHERE ${where}`,
       params,
     );
@@ -144,7 +144,7 @@ export class AdminService {
        JOIN properties p ON p.id = pu.property_id
        LEFT JOIN rooms r ON r.property_id = p.id
        LEFT JOIN bookings b ON b.property_id = p.id
-       WHERE pu.user_id = $1 AND pu.role = 'owner'
+       WHERE pu.user_id = $1 AND pu.role = 'owner' AND pu.accepted_at IS NOT NULL
        GROUP BY p.id
        ORDER BY p.created_at ASC`,
       [userId],
@@ -242,11 +242,12 @@ export class AdminService {
             FROM property_users pu
             WHERE pu.property_id IN (
               SELECT property_id FROM property_users
-              WHERE user_id = $1 AND role = 'owner'
+              WHERE user_id = $1 AND role = 'owner' AND accepted_at IS NOT NULL
             )
             AND pu.role <> 'owner'
+            AND pu.accepted_at IS NOT NULL
             AND pu.user_id NOT IN (
-              SELECT user_id FROM property_users WHERE role = 'owner' AND user_id <> $1
+              SELECT user_id FROM property_users WHERE role = 'owner' AND accepted_at IS NOT NULL AND user_id <> $1
             )
           )`,
       [ownerId, value],
@@ -354,7 +355,7 @@ export class AdminService {
     const signupRows = await this.dataSource.query(
       `SELECT date_trunc('week', u.created_at) AS week, COUNT(DISTINCT u.id) AS count
        FROM users u
-       JOIN property_users pu ON pu.user_id = u.id AND pu.role = 'owner'
+       JOIN property_users pu ON pu.user_id = u.id AND pu.role = 'owner' AND pu.accepted_at IS NOT NULL
        WHERE u.created_at >= date_trunc('week', now()) - INTERVAL '11 weeks'
        GROUP BY week
        ORDER BY week ASC`,

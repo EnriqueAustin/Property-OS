@@ -15,14 +15,14 @@ export function isRetryableConflict(err: unknown): boolean {
 export async function runSerializable<T>(
   dataSource: DataSource,
   work: (manager: EntityManager) => Promise<T>,
-  attempts = 6,
+  attempts = 12,
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await dataSource.transaction('SERIALIZABLE', work);
     } catch (err) {
       if (attempt >= attempts || !isRetryableConflict(err)) throw err;
-      await new Promise((resolve) => setTimeout(resolve, Math.random() * 25 * 2 ** attempt));
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(400, 25 * 2 ** attempt)));
     }
   }
 }

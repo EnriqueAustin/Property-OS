@@ -6,6 +6,7 @@ import {
   IsBoolean,
   IsEmail,
   IsEnum,
+  IsIn,
   IsOptional,
   IsString,
   IsInt,
@@ -48,6 +49,19 @@ export class CancelErasureDto {
 
   @IsEmail()
   email: string;
+}
+
+/** Fixed choices, because the reason goes into the audit log and must not name the guest. */
+export const ERASURE_REASONS = ['guest_request', 'no_longer_needed', 'other'] as const;
+
+export class EraseGuestDto {
+  /** The guest's surname, typed out. */
+  @IsString()
+  @MaxLength(100)
+  confirm: string;
+
+  @IsIn(ERASURE_REASONS)
+  reason: (typeof ERASURE_REASONS)[number];
 }
 
 export class UpdateRetentionSettingsDto {

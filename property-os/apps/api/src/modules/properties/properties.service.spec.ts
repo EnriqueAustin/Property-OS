@@ -67,7 +67,7 @@ describe('PropertiesService', () => {
   describe('listForUser', () => {
     it('should return properties linked to the user', async () => {
       mockPropertyUsersRepo.find.mockResolvedValue([
-        { property: mockProperty, user_id: 'user-1', is_active: true },
+        { property: mockProperty, user_id: 'user-1', is_active: true, hasPermission: () => true },
       ]);
 
       const result = await service.listForUser('user-1');
@@ -90,10 +90,19 @@ describe('PropertiesService', () => {
         property: mockProperty,
         user_id: 'user-1',
         property_id: 'prop-1',
+        hasPermission: () => true,
       });
 
       const result = await service.findOneForUser('user-1', 'prop-1');
       expect(result.id).toBe('prop-1');
+    });
+
+    it('hides the Wi-Fi password from members who do not deal with guests', async () => {
+      mockPropertyUsersRepo.findOne.mockResolvedValue({
+        property: { ...mockProperty, wifi_password: 'secret' },
+        hasPermission: () => false,
+      });
+      expect((await service.findOneForUser('user-1', 'prop-1')).wifi_password).toBeNull();
     });
 
     it('should throw ForbiddenException when user has no access', async () => {
@@ -115,8 +124,8 @@ describe('PropertiesService', () => {
       expect(result.description).toBe('Updated description');
     });
 
-    it('should regenerate slug when name changes', async () => {
-      const prop = { ...mockProperty };
+    it('picks a new address for a new name only while unpublished', async () => {
+      const prop = { ...mockProperty, is_published: false };
       mockPropertiesRepo.findOne
         .mockResolvedValueOnce(prop)
         .mockResolvedValueOnce(null);
@@ -125,6 +134,9 @@ describe('PropertiesService', () => {
       const result = await service.update('prop-1', { name: 'Mountain Lodge' });
 
       expect(result.slug).toBe('mountain-lodge');
+
+      mockPropertiesRepo.findOne.mockResolvedValueOnce({ ...mockProperty, is_published: true });
+      expect((await service.update('prop-1', { name: 'Other' })).slug).toBe(mockProperty.slug);
     });
 
     it('should throw NotFoundException for unknown property', async () => {
@@ -211,23 +223,29 @@ describe('PropertiesService', () => {
       const cachedDashboard = { property: { id: 'prop-1', name: 'Cached' }, kpis: {} };
       mockCache.get.mockResolvedValue(cachedDashboard);
 
-      const result = await service.getDashboard('prop-1', { canViewMoney: true });
+      const result = await service.getDashboard('prop-1', { canViewMoney: true, canViewBookings: true });
 
       expect(result).toEqual(cachedDashboard);
       expect(mockCache.get).toHaveBeenCalledWith('dashboard:prop-1:money');
       expect(mockDataSource.query).not.toHaveBeenCalled();
     });
 
+    it('leaves guests out for members who may not see bookings', async () => {
+      stubQueries();
+      const result = await service.getDashboard('prop-1', { canViewMoney: true });
+      expect([result.today.arrivals, result.today.inHouse, result.recent_bookings]).toEqual([[], [], []]);
+    });
+
     it('caches money and no-money views under different keys', async () => {
       stubQueries();
-      await service.getDashboard('prop-1', { canViewMoney: false });
+      await service.getDashboard('prop-1', { canViewMoney: false, canViewBookings: true });
       expect(mockCache.set).toHaveBeenCalledWith('dashboard:prop-1:nomoney', expect.any(Object), 30);
     });
 
     it('builds the today payload with ledger balances, deposits and room readiness', async () => {
       stubQueries();
 
-      const result = await service.getDashboard('prop-1', { canViewMoney: true });
+      const result = await service.getDashboard('prop-1', { canViewMoney: true, canViewBookings: true });
 
       expect(result.today.date).toBe(today);
       expect(result.today.arrivals).toHaveLength(1);
@@ -247,7 +265,7 @@ describe('PropertiesService', () => {
     it('hides every money field without payments:view', async () => {
       stubQueries();
 
-      const result = await service.getDashboard('prop-1', { canViewMoney: false });
+      const result = await service.getDashboard('prop-1', { canViewMoney: false, canViewBookings: true });
 
       expect(result.revenue).toBeNull();
       expect(result.kpis.revenue_mtd).toBeNull();

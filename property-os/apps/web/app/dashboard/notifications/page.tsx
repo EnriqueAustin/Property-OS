@@ -13,6 +13,7 @@ import {
 import type { Tone } from "../../components/ui";
 import { useAuth } from "../../lib/auth-context";
 import { api } from "../../lib/api";
+import { useFeatures } from "../../lib/features";
 import { formatDateTime } from "../../lib/format";
 import { useFlash } from "../_catalog/flash";
 import { errorText } from "../_catalog/use-load";
@@ -43,13 +44,17 @@ const STATUS: Record<string, [string, Tone]> = {
   failed: ["Not sent", "critical"],
 };
 
-// The API has no "is a provider connected" endpoint, so this reads the recent log instead.
-const NOT_CONNECTED = /not configured|no email provider|missing/i;
-
 function channelState(
   recent: MessageRecord[] | null,
   channel: "email" | "whatsapp",
+  connected: boolean | undefined,
 ): { label: string; tone: Tone; detail: string } {
+  if (connected === false)
+    return {
+      label: "Not connected",
+      tone: "critical",
+      detail: "Messages are only recorded here. Guests do not receive them.",
+    };
   const latest = recent?.find((m) => m.channel.toLowerCase() === channel);
   if (!latest)
     return {
@@ -57,17 +62,6 @@ function channelState(
       tone: "neutral",
       detail: "Nothing has been sent or tried on this channel.",
     };
-  if (
-    latest.status === "failed" &&
-    NOT_CONNECTED.test(latest.error_message ?? "")
-  ) {
-    return {
-      label: "Not connected",
-      tone: "critical",
-      detail:
-        "Messages are only recorded here. No provider is set up, so guests do not receive them.",
-    };
-  }
   if (latest.status === "failed")
     return {
       label: "Last one failed",
@@ -85,6 +79,7 @@ export default function MessagesPage() {
   const { property, can } = useAuth();
   const propertyId = property?.id;
   const flash = useFlash();
+  const features = useFeatures();
   const [tab, setTab] = useState<"log" | "wording">("log");
   const [channel, setChannel] = useState("");
   const [status, setStatus] = useState("");
@@ -135,8 +130,8 @@ export default function MessagesPage() {
     }
   };
 
-  const email = channelState(recent, "email");
-  const whatsapp = channelState(recent, "whatsapp");
+  const email = channelState(recent, "email", features?.email);
+  const whatsapp = channelState(recent, "whatsapp", features?.whatsapp);
   const canResend = can("notifications:manage");
   const totalPages = result?.meta?.totalPages ?? 1;
   const channelName = (m: MessageRecord) => (m.channel.toLowerCase() === 'email' ? 'Email' : 'WhatsApp');

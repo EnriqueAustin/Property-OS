@@ -177,6 +177,34 @@ describe('NotificationsService', () => {
     });
   });
 
+  describe('email results', () => {
+    const send = () =>
+      service.sendEmail('prop-1', 'book-1', 'pre_arrival' as any, 'guest' as any, 'g@example.com', 'Hi', '<p>Hi</p>');
+
+    it('stays waiting while the email is queued, until the queue reports back', async () => {
+      mockEmailProvider.send.mockResolvedValueOnce({ success: true, queued: true });
+      expect((await send()).status).toBe('pending');
+      expect(mockEmailProvider.send).toHaveBeenCalledWith(expect.objectContaining({ notificationId: 'notif-new' }));
+
+      mockNotifRepo.findOne.mockResolvedValueOnce({ ...mockNotification, status: 'pending' });
+      await service.recordEmailOutcome('notif-1', { success: true, providerRef: 'r' });
+      expect(mockNotifRepo.save).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'sent', provider_ref: 'r' }));
+      expect(mockAlerts.raiseAlert).not.toHaveBeenCalled();
+    });
+
+    it('marks it failed and tells the owner when it cannot be delivered', async () => {
+      mockEmailProvider.send.mockResolvedValueOnce({ success: false, error: 'Email is not configured' });
+      expect((await send()).status).toBe('failed');
+      expect(mockAlerts.raiseAlert).toHaveBeenCalledWith('prop-1', 'email_failed', expect.anything());
+    });
+
+    it('does not raise an alert about a failed alert email', async () => {
+      mockNotifRepo.findOne.mockResolvedValueOnce({ ...mockNotification, template: 'smart_alert' });
+      await service.recordEmailOutcome('notif-1', { success: false, error: 'x' });
+      expect(mockAlerts.raiseAlert).not.toHaveBeenCalled();
+    });
+  });
+
   describe('onBookingCreated', () => {
     it('should send email and WhatsApp to guest plus alert to owner', async () => {
       mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
@@ -257,11 +285,19 @@ describe('NotificationsService', () => {
       mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
       mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
 
-      mockSettingsRepo.findOne.mockResolvedValue(null);
+      mockSettingsRepo.findOne.mockResolvedValue({ whatsapp_booking_confirmation: true });
       await service.onBookingCancelled('book-1', 'Guest request');
 
       expect(mockEmailProvider.send).toHaveBeenCalled();
       expect(mockWhatsappProvider.send).toHaveBeenCalled();
+    });
+
+    it('sends no WhatsApp when the property has not switched it on', async () => {
+      mockBookingsRepo.findOne.mockResolvedValue(mockBooking);
+      mockPropertiesRepo.findOne.mockResolvedValue(mockProperty);
+      mockSettingsRepo.findOne.mockResolvedValue(null);
+      await service.onBookingCancelled('book-1');
+      expect(mockWhatsappProvider.send).not.toHaveBeenCalled();
     });
   });
 

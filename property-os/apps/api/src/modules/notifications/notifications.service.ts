@@ -23,6 +23,7 @@ import {
 import type { WhatsappStatusUpdate } from './whatsapp-webhook.controller';
 import { EmailProvider } from './providers/email.provider';
 import { WhatsappProvider } from './providers/whatsapp.provider';
+import type { EmailResult } from './providers/email.provider';
 import { EmailTemplatesService } from './email-templates.service';
 import {
   BookingTemplateData,
@@ -407,7 +408,7 @@ export class NotificationsService {
       );
     }
 
-    if (booking.guest?.phone) {
+    if (booking.guest?.phone && toggles.whatsapp_booking_confirmation) {
       await this.sendWhatsapp(
         property.id,
         booking.id,
@@ -599,11 +600,11 @@ export class NotificationsService {
         to: notification.recipient_email,
         subject: notification.subject || '',
         html: notification.body || '',
+        notificationId: notification.id,
       });
-      notification.status = result.success ? NotificationStatus.SENT : NotificationStatus.FAILED;
-      notification.sent_at = result.success ? new Date() : notification.sent_at;
-      notification.error_message = result.error ?? null as any;
-      notification.provider_ref = result.providerRef || notification.provider_ref;
+      if (!result.queued) return this.applyEmailOutcome(notification, result);
+      notification.status = NotificationStatus.PENDING;
+      notification.error_message = null as any;
     }
 
     return this.notificationsRepo.save(notification);
@@ -641,7 +642,7 @@ export class NotificationsService {
     return Array.isArray(rows) && rows.length > 0;
   }
 
-  private async sendEmail(
+  async sendEmail(
     propertyId: string,
     bookingId: string | null,
     template: NotificationTemplate,
@@ -664,20 +665,45 @@ export class NotificationsService {
     const saved = await this.notificationsRepo.save(notification);
 
     try {
-      const result = await this.emailProvider.send({ to, subject, html });
-      saved.status = result.success ? NotificationStatus.SENT : NotificationStatus.FAILED;
-      if (result.success) saved.sent_at = new Date();
-      saved.provider = 'email';
-      if (result.providerRef) saved.provider_ref = result.providerRef;
-      if (result.error) saved.error_message = result.error;
+      const result = await this.emailProvider.send({ to, subject, html, notificationId: saved.id });
+      if (result.queued) return saved;
+      return this.applyEmailOutcome(saved, result);
     } catch (err: any) {
-      saved.status = NotificationStatus.FAILED;
-      saved.error_message = err.message;
-      this.logger.error(`Email send failed: ${err.message}`);
+      return this.applyEmailOutcome(saved, { success: false, error: err.message });
     }
+  }
 
-    await this.notificationsRepo.save(saved);
+  /** Called by the email queue once an email has gone out or has failed for good. */
+  async recordEmailOutcome(notificationId: string, result: EmailResult) {
+    const notification = await this.notificationsRepo.findOne({ where: { id: notificationId } });
+    if (notification) await this.applyEmailOutcome(notification, result);
+  }
+
+  async applyEmailOutcome(notification: Notification, result: EmailResult): Promise<Notification> {
+    notification.provider = 'email';
+    notification.status = result.success ? NotificationStatus.SENT : NotificationStatus.FAILED;
+    notification.error_message = result.success ? (null as any) : (result.error ?? 'Email could not be sent');
+    if (result.success) notification.sent_at = new Date();
+    if (result.providerRef) notification.provider_ref = result.providerRef;
+    const saved = await this.notificationsRepo.save(notification);
+    if (!result.success) await this.alertEmailFailed(saved);
     return saved;
+  }
+
+  /** In-app only for failed alert emails: emailing about those would fail the same way. */
+  private async alertEmailFailed(n: Notification) {
+    if (n.template === NotificationTemplate.SMART_ALERT) return;
+    try {
+      await this.alerts.raiseAlert(n.property_id, AlertType.EMAIL_FAILED, {
+        title: 'Emails are not being delivered',
+        message: `"${n.subject}" to ${n.recipient_email} could not be sent: ${n.error_message}`,
+        severity: AlertSeverity.CRITICAL,
+        metadata: { notificationId: n.id, bookingId: n.booking_id },
+        suggestedAction: 'Contact the guest another way, then open Notifications to send it again.',
+      });
+    } catch (err: any) {
+      this.logger.error(`Could not raise an email-failed alert: ${err?.message ?? err}`);
+    }
   }
 
   private async sendWhatsapp(

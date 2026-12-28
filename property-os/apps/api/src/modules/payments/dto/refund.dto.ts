@@ -1,4 +1,4 @@
-import { IsEnum, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator';
+import { IsBoolean, IsEnum, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator';
 import { RefundReason } from '../entities/refund.entity';
 
 export class CreateRefundDto {
@@ -8,7 +8,7 @@ export class CreateRefundDto {
   @IsUUID()
   originalPaymentId: string;
 
-  @IsNumber()
+  @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0.01)
   amount: number;
 
@@ -33,4 +33,10 @@ export class ApproveRefundDto {
 export class RejectRefundDto {
   @IsString()
   reason: string;
+}
+
+export class SettleRefundDto {
+  /** Whether the guest really got the money, as seen in the PayFast dashboard. */
+  @IsBoolean()
+  paid: boolean;
 }

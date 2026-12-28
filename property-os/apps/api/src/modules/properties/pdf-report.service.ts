@@ -14,7 +14,6 @@ export const PDF_REPORT_TYPES = [
 ] as const;
 export type PdfReportType = (typeof PDF_REPORT_TYPES)[number];
 
-/** Types supported by ReportsService.exportCsv (it has no 'refunds'). */
 export const CSV_REPORT_TYPES: readonly string[] = PDF_REPORT_TYPES.filter((t) => t !== 'refunds');
 
 @Injectable()
@@ -191,7 +190,7 @@ export class PdfReportService {
       ['Gross Revenue', `R ${data.grossRevenue.toFixed(2)}`],
       ['Total Refunds', `R ${data.totalRefunds.toFixed(2)}`],
       ['Net Revenue', `R ${data.netRevenue.toFixed(2)}`],
-      ['VAT (15%)', `R ${data.vatAmount.toFixed(2)}`],
+      [`VAT (${data.vatRate}%)`, `R ${data.vatAmount.toFixed(2)}`],
       ['Revenue Ex VAT', `R ${data.revenueExVat.toFixed(2)}`],
       ['Deposits Collected', `R ${data.depositsCollected.toFixed(2)}`],
       ['Balances Collected', `R ${data.balancesCollected.toFixed(2)}`],

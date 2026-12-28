@@ -10,6 +10,7 @@ export interface PropertyRecord {
   description?: string;
   email?: string | null;
   phone?: string | null;
+  vat_number?: string | null;
   check_in_time?: string;
   check_out_time?: string;
   min_stay_nights?: number;
@@ -42,6 +43,7 @@ export function PropertyDetailsSection({
       description: record.description ?? "",
       email: record.email ?? "",
       phone: record.phone ?? "",
+      vatNumber: record.vat_number ?? "",
       checkIn: record.check_in_time ?? "14:00",
       checkOut: record.check_out_time ?? "10:00",
     },
@@ -51,12 +53,15 @@ export function PropertyDetailsSection({
         description: v.description,
         email: v.email.trim() || null,
         phone: v.phone.trim() || null,
+        vat_number: v.vatNumber.replace(/\s/g, "") || null,
         check_in_time: v.checkIn || undefined,
         check_out_time: v.checkOut || undefined,
       });
     },
   );
   const v = section.value;
+  const vatNumber = v.vatNumber.replace(/\s/g, "");
+  const vatBad = !!vatNumber && !/^4\d{9}$/.test(vatNumber);
   return (
     <SectionPanel
       id="property"
@@ -64,7 +69,7 @@ export function PropertyDetailsSection({
       description="Your name and contact details appear on quotes, invoices and your booking page."
       state={section}
       canEdit={canEdit}
-      invalid={!v.name.trim()}
+      invalid={!v.name.trim() || vatBad}
     >
       <Field
         label="Property name"
@@ -114,6 +119,21 @@ export function PropertyDetailsSection({
           />
         </Field>
       </div>
+      <Field
+        label="VAT number"
+        optional
+        hint="Only if you are registered for VAT. Your prices then include 15% VAT, and new invoices show it."
+        error={
+          vatBad ? "A VAT number has 10 digits and starts with 4." : undefined
+        }
+      >
+        <Input
+          inputMode="numeric"
+          value={v.vatNumber}
+          onChange={(e) => section.set({ vatNumber: e.target.value })}
+          className="sm:max-w-60"
+        />
+      </Field>
     </SectionPanel>
   );
 }

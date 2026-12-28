@@ -1,4 +1,6 @@
 import * as crypto from 'crypto';
+import { resolve4 } from 'dns/promises';
+import { isIPv4 } from 'net';
 import axios from 'axios';
 
 export interface PayfastPayload {
@@ -14,6 +16,7 @@ export interface PayfastPayload {
   amount: string;
   item_name: string;
   item_description?: string;
+  payment_method?: string;
 }
 
 const PAYFAST_LIVE_URL = 'https://www.payfast.co.za/eng/process';
@@ -23,94 +26,85 @@ const PAYFAST_LIVE_VALIDATE_URL = 'https://www.payfast.co.za/eng/query/validate'
 const PAYFAST_SANDBOX_VALIDATE_URL =
   'https://sandbox.payfast.co.za/eng/query/validate';
 
+/** PayFast signs PHP-urlencoded text: '+' for spaces and every symbol except - _ . as upper-case hex. */
+export function payfastEncode(value: string): string {
+  return encodeURIComponent(value)
+    .replace(/[!'()*~]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+    .replace(/%20/g, '+');
+}
+
+const md5 = (text: string) => crypto.createHash('md5').update(text).digest('hex');
+
+const withPassphrase = (params: string, passphrase: string | null | undefined) =>
+  passphrase ? `${params}&passphrase=${payfastEncode(passphrase.trim())}` : params;
+
+/** Signed checkout link. Field order is part of the signature, so keep PayFast's documented order. */
+export function signedPayfastUrl(
+  payload: object,
+  passphrase: string | null,
+  sandbox: boolean,
+): { url: string; signature: string } {
+  const paramString = Object.entries(payload)
+    .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
+    .map(([k, v]) => `${k}=${payfastEncode(String(v).trim())}`)
+    .join('&');
+  const signature = md5(withPassphrase(paramString, passphrase));
+  const baseUrl = sandbox ? PAYFAST_SANDBOX_URL : PAYFAST_LIVE_URL;
+  return { url: `${baseUrl}?${paramString}&signature=${signature}`, signature };
+}
+
 export function buildPayfastRedirectUrl(
   payload: PayfastPayload,
   passphrase: string | null,
   sandbox: boolean,
 ): { url: string; signature: string } {
-  const params: Record<string, string> = {};
-  for (const [k, v] of Object.entries(payload)) {
-    if (v !== undefined && v !== null && v !== '') {
-      params[k] = String(v).trim();
-    }
+  return signedPayfastUrl(payload, passphrase, sandbox);
+}
+
+/** Everything PayFast posted before `signature`, in the order it arrived and including blank fields. */
+function itnParamString(data: Record<string, string>): string {
+  const pairs: string[] = [];
+  for (const [k, v] of Object.entries(data)) {
+    if (k === 'signature') break;
+    pairs.push(`${k}=${payfastEncode(String(v ?? ''))}`);
   }
-
-  const paramString = Object.entries(params)
-    .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
-    .join('&');
-
-  const signatureInput = passphrase
-    ? `${paramString}&passphrase=${encodeURIComponent(passphrase)}`
-    : paramString;
-
-  const signature = crypto
-    .createHash('md5')
-    .update(signatureInput)
-    .digest('hex');
-
-  const baseUrl = sandbox ? PAYFAST_SANDBOX_URL : PAYFAST_LIVE_URL;
-
-  return { url: `${baseUrl}?${paramString}&signature=${signature}`, signature };
+  return pairs.join('&');
 }
 
 export function verifyPayfastSignature(
   data: Record<string, string>,
   passphrase: string | null,
 ): boolean {
-  const receivedSignature = data.signature;
-  if (!receivedSignature) return false;
-
-  const params = { ...data };
-  delete params.signature;
-
-  const paramString = Object.entries(params)
-    .filter(([, v]) => v !== undefined && v !== null && v !== '')
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}=${encodeURIComponent(String(v).trim())}`)
-    .join('&');
-
-  const signatureInput = passphrase
-    ? `${paramString}&passphrase=${encodeURIComponent(passphrase)}`
-    : paramString;
-
-  const expected = crypto
-    .createHash('md5')
-    .update(signatureInput)
-    .digest('hex');
-
-  return expected === receivedSignature;
+  if (!data.signature) return false;
+  return md5(withPassphrase(itnParamString(data), passphrase)) === data.signature;
 }
 
+/** PayFast could not be asked whether a notification is real: the answer is unknown, not "no". */
+export class PayfastUnreachableError extends Error {}
+
 /**
- * Server-to-server confirmation that an ITN really originated from PayFast.
- * PayFast's docs require posting the received data back to the validate
- * endpoint and treating the payment as genuine only when the response is
- * "VALID". Returns false on any error or non-VALID response.
+ * Asks PayFast itself whether it sent this notification. Throws
+ * PayfastUnreachableError when there is no answer, so the caller can have it resent.
  */
 export async function validatePayfastItn(
   data: Record<string, string>,
   sandbox: boolean,
 ): Promise<boolean> {
-  const params = new URLSearchParams();
-  for (const [k, v] of Object.entries(data)) {
-    if (v !== undefined && v !== null) {
-      params.append(k, String(v));
-    }
-  }
-
   const url = sandbox ? PAYFAST_SANDBOX_VALIDATE_URL : PAYFAST_LIVE_VALIDATE_URL;
-
+  let body: unknown;
   try {
-    const res = await axios.post(url, params.toString(), {
+    const res = await axios.post(url, itnParamString(data), {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       timeout: 10000,
     });
-    const text = typeof res.data === 'string' ? res.data : String(res.data);
-    const firstLine = text.trim().split(/\r?\n/)[0].trim().toUpperCase();
-    return firstLine === 'VALID';
-  } catch {
-    return false;
+    body = res.data;
+  } catch (err) {
+    throw new PayfastUnreachableError(err instanceof Error ? err.message : String(err));
   }
+  const answer = String(body).trim().split(/\r?\n/)[0].trim().toUpperCase();
+  if (answer === 'VALID') return true;
+  if (answer === 'INVALID') return false;
+  throw new PayfastUnreachableError('Unexpected answer from the PayFast validation service');
 }
 
 // -- Refunds API (api.payfast.co.za) ------------------------------------------
@@ -118,32 +112,27 @@ export async function validatePayfastItn(
 const PAYFAST_API_BASE = 'https://api.payfast.co.za';
 const PAYFAST_API_VERSION = 'v1';
 
-/**
- * Build the signature PayFast's REST API expects: an MD5 of every request
- * parameter (the merchant header fields + body fields + passphrase) sorted
- * alphabetically by key, URL-encoded with '+' for spaces. This differs from
- * the redirect/ITN signature, which is not alphabetically sorted in the same
- * way and lives in the existing functions above.
- */
+/** PayFast's REST API signs headers, body and passphrase together, sorted by name. */
 export function generatePayfastApiSignature(
   params: Record<string, string | number | undefined>,
   passphrase: string | null,
 ): string {
   const all: Record<string, string> = {};
   for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null && String(v) !== '') {
-      all[k] = String(v).trim();
-    }
+    if (v !== undefined && v !== null && String(v) !== '') all[k] = String(v).trim();
   }
   if (passphrase) all.passphrase = passphrase.trim();
-
-  const signatureInput = Object.keys(all)
-    .sort()
-    .map((k) => `${k}=${encodeURIComponent(all[k]).replace(/%20/g, '+')}`)
-    .join('&');
-
-  return crypto.createHash('md5').update(signatureInput).digest('hex');
+  return md5(
+    Object.keys(all)
+      .sort()
+      .map((k) => `${k}=${payfastEncode(all[k])}`)
+      .join('&'),
+  );
 }
+
+/** ISO time with an offset and no milliseconds, the only form the API accepts. */
+export const payfastTimestamp = (now = new Date()) =>
+  now.toISOString().replace(/\.\d{3}Z$/, '+00:00');
 
 export interface PayfastRefundParams {
   pfPaymentId: string;
@@ -160,6 +149,8 @@ export interface PayfastRefundResult {
   providerRef?: string;
   data?: any;
   error?: string;
+  /** PayFast never answered, so the refund may or may not have gone through. */
+  uncertain?: boolean;
 }
 
 /**
@@ -182,39 +173,23 @@ export async function refundPayfastPayment(
     };
   }
 
-  const timestamp = new Date().toISOString();
+  const timestamp = payfastTimestamp();
   const amountCents = Math.round(Number(opts.amount) * 100);
 
-  // Header fields + body fields are all part of the signature.
-  const signedParams: Record<string, string | number> = {
-    'merchant-id': opts.merchantId,
-    version: PAYFAST_API_VERSION,
-    timestamp,
+  const headers = { 'merchant-id': opts.merchantId, version: PAYFAST_API_VERSION, timestamp };
+  const reason = (opts.reason ?? '').trim();
+  const body = {
     amount: amountCents,
+    reason: reason.length >= 3 ? reason.slice(0, 255) : 'Booking refund',
+    notify_buyer: 1,
   };
-  if (opts.reason) signedParams.reason = opts.reason;
-
-  const signature = generatePayfastApiSignature(signedParams, opts.passphrase);
-
+  const signature = generatePayfastApiSignature({ ...headers, ...body }, opts.passphrase);
   const url = `${PAYFAST_API_BASE}/refunds/${encodeURIComponent(opts.pfPaymentId)}${
     opts.sandbox ? '?testing=true' : ''
   }`;
 
-  const bodyParams = new URLSearchParams();
-  bodyParams.append('amount', String(amountCents));
-  if (opts.reason) bodyParams.append('reason', opts.reason);
-
   try {
-    const res = await axios.put(url, bodyParams.toString(), {
-      headers: {
-        'merchant-id': opts.merchantId,
-        version: PAYFAST_API_VERSION,
-        timestamp,
-        signature,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      timeout: 15000,
-    });
+    const res = await axios.post(url, body, { headers: { ...headers, signature }, timeout: 15000 });
 
     const data = res.data;
     // PayFast returns { code, status, data } — treat anything other than a
@@ -243,23 +218,36 @@ export async function refundPayfastPayment(
       err?.response?.data?.status ||
       err?.message ||
       'PayFast refund request failed';
-    return { success: false, error: apiError, data: err?.response?.data };
+    return { success: false, error: apiError, data: err?.response?.data, uncertain: !err?.response || err.response.status >= 500 };
   }
 }
 
-export function isValidPayfastHost(ip: string): boolean {
-  const validHosts = [
-    '197.97.145.144',
-    '197.97.145.145',
-    '197.97.145.146',
-    '197.97.145.147',
-    '197.97.145.148',
-    '197.97.145.149',
-    '41.74.179.194',
-    '41.74.179.195',
-    '41.74.179.196',
-    '41.74.179.197',
-    '127.0.0.1', // local dev
-  ];
-  return validHosts.includes(ip);
+const PAYFAST_RANGES: [string, number][] = [
+  ['197.97.145.144', 28],
+  ['41.74.179.192', 27],
+  ['102.216.36.0', 28],
+  ['102.216.36.128', 28],
+  ['144.126.193.139', 32],
+];
+const PAYFAST_HOSTS = [
+  'www.payfast.co.za',
+  'sandbox.payfast.co.za',
+  'w1w.payfast.co.za',
+  'w2w.payfast.co.za',
+];
+
+const ipToInt = (ip: string) => ip.split('.').reduce((n, part) => n * 256 + Number(part), 0);
+
+/** True when the address is PayFast's, by published range or by looking up its hosts. */
+export async function isPayfastAddress(rawIp: string): Promise<boolean> {
+  const ip = rawIp.replace(/^::ffff:/, '');
+  if (!isIPv4(ip)) return false;
+  const address = ipToInt(ip);
+  const inRange = PAYFAST_RANGES.some(([base, bits]) => {
+    const size = 2 ** (32 - bits);
+    return Math.floor(address / size) === Math.floor(ipToInt(base) / size);
+  });
+  if (inRange) return true;
+  const found = await Promise.all(PAYFAST_HOSTS.map((h) => resolve4(h).catch(() => [] as string[])));
+  return found.flat().includes(ip);
 }

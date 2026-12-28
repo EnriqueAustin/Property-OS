@@ -4,17 +4,18 @@ import {
   NotFoundException,
   ForbiddenException,
   Logger,
-  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
-import { Repository } from 'typeorm';
+import { IsNull, Repository } from 'typeorm';
 import * as crypto from 'crypto';
 import { PropertyUser, PropertyUserRole } from './entities/property-user.entity';
 import { User, UserRole } from '../users/entities/user.entity';
 import { Property } from './entities/property.entity';
 import { InviteStaffDto, UpdateStaffRoleDto, UpdateStaffPermissionsDto } from './dto/staff.dto';
-import { EmailProvider } from '../notifications/providers/email.provider';
+import { EmailProvider, maskEmail } from '../notifications/providers/email.provider';
+import { escapeHtml, safeUrl } from '../notifications/templates/html-escape.util';
+import { removeUnusedAccount } from './staff-account.util';
 import {
   Permission,
   ALL_PERMISSIONS,
@@ -25,6 +26,11 @@ import {
 
 const INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 3 days
 
+const USER_ROLES: Partial<Record<PropertyUserRole, UserRole>> = {
+  [PropertyUserRole.OWNER]: UserRole.OWNER,
+  [PropertyUserRole.MANAGER]: UserRole.MANAGER,
+};
+
 @Injectable()
 export class StaffService {
   private readonly logger = new Logger(StaffService.name);
@@ -34,12 +40,10 @@ export class StaffService {
     private puRepo: Repository<PropertyUser>,
     @InjectRepository(User)
     private usersRepo: Repository<User>,
-    @Optional()
     @InjectRepository(Property)
-    private propertiesRepo?: Repository<Property>,
-    @Optional() private config?: ConfigService,
-    // Provided once PropertiesModule wires EmailProvider (see worker report).
-    @Optional() private emailProvider?: EmailProvider,
+    private propertiesRepo: Repository<Property>,
+    private config: ConfigService,
+    private emailProvider: EmailProvider,
   ) {}
 
   private sha256(value: string): string {
@@ -82,25 +86,46 @@ export class StaffService {
 
     const hidden = await this.membersAlsoWorkingElsewhere(propertyId, requester.user_id);
 
-    return members.map((m) => ({
-      id: m.id,
-      user_id: m.user_id,
-      role: m.role,
-      permissions: m.getEffectivePermissions(),
-      is_active: m.is_active,
-      created_at: m.created_at,
-      first_name: m.user?.first_name,
-      last_name: m.user?.last_name,
-      email: m.user?.email,
-      phone: hidden.has(m.user_id) ? null : m.user?.phone,
-      last_login_at: hidden.has(m.user_id) ? null : m.user?.last_login_at,
-    }));
+    return members.map((m) =>
+      m.accepted_at
+        ? {
+            id: m.id,
+            user_id: m.user_id,
+            role: m.role,
+            permissions: m.getEffectivePermissions(),
+            is_active: m.is_active,
+            pending: false,
+            created_at: m.created_at,
+            first_name: m.user?.first_name,
+            last_name: m.user?.last_name,
+            email: m.user?.email,
+            phone: hidden.has(m.user_id) ? null : m.user?.phone,
+            last_login_at: hidden.has(m.user_id) ? null : m.user?.last_login_at,
+          }
+        : this.invitationView(m, m.user.email),
+    );
   }
 
-  /**
-   * Members who also belong to a property the requester has no access to. An
-   * account can be added by email alone, so its details stay private to them.
-   */
+  /** Nothing here depends on whether the person already had an account. */
+  private invitationView(m: PropertyUser, email: string) {
+    return {
+      id: m.id,
+      user_id: null,
+      role: m.role,
+      permissions: m.getEffectivePermissions(),
+      is_active: false,
+      pending: true,
+      created_at: m.created_at,
+      invite_expires_at: m.invite_expires_at,
+      first_name: m.invited_as?.first_name ?? '',
+      last_name: m.invited_as?.last_name ?? '',
+      email,
+      phone: null,
+      last_login_at: null,
+    };
+  }
+
+  /** Members who also work for a property the requester has no access to. */
   private async membersAlsoWorkingElsewhere(
     propertyId: string,
     requesterId: string,
@@ -110,6 +135,7 @@ export class StaffService {
          FROM property_users here
          JOIN property_users elsewhere
            ON elsewhere.user_id = here.user_id AND elsewhere.property_id <> here.property_id
+          AND elsewhere.accepted_at IS NOT NULL
         WHERE here.property_id = $1
           AND here.user_id <> $2
           AND NOT EXISTS (
@@ -125,56 +151,73 @@ export class StaffService {
     this.assertCanGrantPermissions(requester, dto.role, dto.permissions);
 
     const email = dto.email.trim().toLowerCase();
-    let user = await this.usersRepo.findOne({ where: { email } });
-    let isNewUser = false;
+    const user = await this.findOrCreateInvitee(email, dto);
 
-    if (user) {
-      const existing = await this.puRepo.findOne({
-        where: { property_id: propertyId, user_id: user.id },
-      });
-      if (existing) throw new ConflictException('User is already a member of this property');
-    } else {
-      isNewUser = true;
-      user = this.usersRepo.create({
-        email,
-        first_name: dto.first_name,
-        last_name: dto.last_name,
-        phone: dto.phone ?? (null as any),
-        role: dto.role === PropertyUserRole.OWNER ? UserRole.OWNER : dto.role === PropertyUserRole.MANAGER ? UserRole.MANAGER : UserRole.STAFF,
-        is_active: true,
-        email_verified: false,
-        password_hash: null as any,
-      });
-      await this.usersRepo.save(user);
-    }
-
-    // New users have no password yet — send a one-time set-password invite link.
-    if (isNewUser) {
-      await this.sendInvite(user, propertyId);
+    const existing = await this.puRepo.findOne({
+      where: { property_id: propertyId, user_id: user.id },
+    });
+    if (existing) {
+      throw new ConflictException(
+        existing.accepted_at
+          ? 'User is already a member of this property'
+          : 'This person is already invited. Send the invitation again instead.',
+      );
     }
 
     // Empty permissions = the role's defaults apply (resolved at read time).
-    const permissions = dto.permissions ?? [];
+    const pu = await this.puRepo.save(
+      this.puRepo.create({
+        property_id: propertyId,
+        user_id: user.id,
+        role: dto.role,
+        permissions: dto.permissions ?? [],
+        is_active: false,
+        accepted_at: null,
+        invited_as: {
+          first_name: dto.first_name,
+          last_name: dto.last_name,
+          ...(dto.phone ? { phone: dto.phone } : {}),
+        },
+      }),
+    );
+    const emailSent = await this.sendInvite(pu, email);
+    return { ...this.invitationView(pu, email), emailSent };
+  }
 
-    const pu = this.puRepo.create({
-      property_id: propertyId,
-      user_id: user.id,
-      role: dto.role,
-      permissions,
-      is_active: true,
+  async resendInvite(propertyId: string, membershipId: string, requester: PropertyUser) {
+    const pu = await this.puRepo.findOne({
+      where: { id: membershipId, property_id: propertyId },
+      relations: ['user'],
     });
-    await this.puRepo.save(pu);
+    if (!pu) throw new NotFoundException('Staff member not found');
+    this.assertCanAssignRole(requester, pu.role);
+    this.assertCanGrantPermissions(requester, pu.role, pu.permissions);
+    if (pu.accepted_at) {
+      throw new ConflictException('This person has already accepted the invitation');
+    }
 
-    return {
-      id: pu.id,
-      user_id: user.id,
-      role: pu.role,
-      permissions: pu.getEffectivePermissions(),
-      is_active: pu.is_active,
-      first_name: user.first_name,
-      last_name: user.last_name,
-      email: user.email,
-    };
+    const emailSent = await this.sendInvite(pu, pu.user.email);
+    return { ...this.invitationView(pu, pu.user.email), emailSent };
+  }
+
+  /** Two properties may invite the same new person at the same moment. */
+  private async findOrCreateInvitee(email: string, dto: InviteStaffDto): Promise<User> {
+    const found = await this.usersRepo.findOne({ where: { email } });
+    if (found) return found;
+    await this.usersRepo
+      .createQueryBuilder()
+      .insert()
+      .values({
+        email,
+        first_name: dto.first_name,
+        last_name: dto.last_name,
+        role: USER_ROLES[dto.role] ?? UserRole.STAFF,
+        is_active: true,
+        email_verified: false,
+      })
+      .orIgnore()
+      .execute();
+    return this.usersRepo.findOneOrFail({ where: { email } });
   }
 
   async updateRole(
@@ -205,11 +248,8 @@ export class StaffService {
       this.assertCanGrantPermissions(requester, dto.role, dto.permissions);
     }
 
-    if (pu.role === PropertyUserRole.OWNER && dto.role !== PropertyUserRole.OWNER) {
-      const ownerCount = await this.puRepo.count({
-        where: { property_id: propertyId, role: PropertyUserRole.OWNER },
-      });
-      if (ownerCount <= 1) throw new ForbiddenException('Cannot remove the last owner');
+    if (dto.role !== PropertyUserRole.OWNER) {
+      await this.assertNotLastOwner(pu, 'Cannot remove the last owner');
     }
 
     // A role change resets to the new role's defaults (empty = defaults)
@@ -290,21 +330,25 @@ export class StaffService {
       throw new ForbiddenException('Only an owner can deactivate an owner or manager');
     }
 
-    if (pu.role === PropertyUserRole.OWNER && pu.is_active) {
-      const activeOwners = await this.puRepo.count({
-        where: { property_id: propertyId, role: PropertyUserRole.OWNER, is_active: true },
-      });
-      if (activeOwners <= 1) throw new ForbiddenException('Cannot deactivate the last active owner');
+    if (!pu.accepted_at) {
+      throw new ConflictException('This person has not accepted the invitation yet');
     }
+    await this.assertNotLastOwner(pu, 'Cannot deactivate the last active owner');
 
     pu.is_active = !pu.is_active;
     await this.puRepo.save(pu);
-    return pu;
+    return {
+      id: pu.id,
+      role: pu.role,
+      permissions: pu.getEffectivePermissions(),
+      is_active: pu.is_active,
+    };
   }
 
   async removeStaff(propertyId: string, membershipId: string, requester: PropertyUser) {
     const pu = await this.puRepo.findOne({ where: { id: membershipId, property_id: propertyId } });
     if (!pu) throw new NotFoundException('Staff member not found');
+    const userId = pu.user_id;
 
     if (
       (pu.role === PropertyUserRole.OWNER || pu.role === PropertyUserRole.MANAGER) &&
@@ -313,66 +357,64 @@ export class StaffService {
       throw new ForbiddenException('Only an owner can remove an owner or manager');
     }
 
-    if (pu.role === PropertyUserRole.OWNER) {
-      const ownerCount = await this.puRepo.count({
-        where: { property_id: propertyId, role: PropertyUserRole.OWNER },
-      });
-      if (ownerCount <= 1) throw new ForbiddenException('Cannot remove the last owner');
-    }
+    await this.assertNotLastOwner(pu, 'Cannot remove the last owner');
 
     await this.puRepo.remove(pu);
+    await removeUnusedAccount(this.puRepo.manager, userId);
   }
 
-  // -- Invite email -----------------------------------------------------------
+  /** An owner who has not accepted, or is switched off, cannot run the property. */
+  private async assertNotLastOwner(pu: PropertyUser, message: string) {
+    if (pu.role !== PropertyUserRole.OWNER || !pu.is_active) return;
+    const activeOwners = await this.puRepo.count({
+      where: { property_id: pu.property_id, role: PropertyUserRole.OWNER, is_active: true },
+    });
+    if (activeOwners <= 1) throw new ForbiddenException(message);
+  }
 
-  private async sendInvite(user: User, propertyId: string) {
+  /** Replaces any earlier link. Returns whether the email went out. */
+  private async sendInvite(pu: PropertyUser, email: string): Promise<boolean> {
     const rawToken = crypto.randomBytes(32).toString('hex');
-    user.invite_token = this.sha256(rawToken);
-    user.invite_expires = new Date(Date.now() + INVITE_TTL_MS);
-    await this.usersRepo.save(user);
+    const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
+    const { affected } = await this.puRepo.update(
+      { id: pu.id, accepted_at: IsNull() },
+      { invite_token_hash: this.sha256(rawToken), invite_expires_at: expiresAt },
+    );
+    if (!affected) throw new ConflictException('This invitation has just been answered');
+    pu.invite_expires_at = expiresAt;
 
-    const frontendUrl =
-      this.config?.get<string>('FRONTEND_URL') || 'http://localhost:3000';
-    const link = `${frontendUrl}/accept-invite?token=${rawToken}`;
-
-    let propertyName = 'your property';
-    try {
-      const property = await this.propertiesRepo?.findOne({ where: { id: propertyId } });
-      if (property?.name) propertyName = property.name;
-    } catch {
-      /* best-effort */
-    }
-
-    if (!this.emailProvider) {
-      this.logger.warn(
-        `Invite created for ${user.email} but no EmailProvider is wired into PropertiesModule — email not sent.`,
-      );
-      return;
-    }
+    const property = await this.propertiesRepo.findOne({
+      where: { id: pu.property_id },
+      select: { id: true, name: true },
+    });
+    const propertyName = property?.name || 'a property';
+    const frontendUrl = this.config.get<string>('FRONTEND_URL') || 'http://localhost:3000';
+    const link = `${frontendUrl.replace(/\/+$/, '')}/accept-invite?token=${rawToken}`;
 
     try {
       const result = await this.emailProvider.send({
-        to: user.email,
+        to: email,
         subject: `You've been invited to ${propertyName} on PropertyOS`,
-        html: this.inviteEmail(user.first_name, propertyName, link),
+        html: this.inviteEmail(pu.invited_as?.first_name ?? '', propertyName, link),
       });
       if (!result.success) {
-        this.logger.warn(`Invite email to ${user.email} not sent: ${result.error}`);
+        this.logger.warn(`Invite email to ${maskEmail(email)} not sent: ${result.error}`);
       }
+      return result.success;
     } catch (err: any) {
-      this.logger.error(`Invite email to ${user.email} failed: ${err.message}`);
+      this.logger.error(`Invite email to ${maskEmail(email)} failed: ${err.message}`);
+      return false;
     }
   }
 
   private inviteEmail(firstName: string, propertyName: string, link: string): string {
-    const name = firstName ? firstName : 'there';
     return `
       <div style="font-family: Arial, sans-serif; color: #0f172a;">
         <h2 style="margin:0 0 16px;">You've been invited</h2>
-        <p>Hi ${name},</p>
-        <p>You've been invited to join <strong>${propertyName}</strong> on PropertyOS. Click the button below to set your password and activate your account. This link expires in 3 days.</p>
+        <p>Hi ${escapeHtml(firstName) || 'there'},</p>
+        <p>You've been invited to join <strong>${escapeHtml(propertyName)}</strong> on PropertyOS. You only join if you accept. This link works once and expires in 3 days.</p>
         <p style="margin:24px 0;">
-          <a href="${link}" style="background:#2563eb;color:#ffffff;padding:10px 18px;border-radius:8px;text-decoration:none;">Set your password</a>
+          <a href="${safeUrl(link)}" style="background:#2563eb;color:#ffffff;padding:10px 18px;border-radius:8px;text-decoration:none;">See the invitation</a>
         </p>
         <p style="color:#475569;font-size:13px;">If you weren't expecting this invitation, you can ignore this email.</p>
       </div>

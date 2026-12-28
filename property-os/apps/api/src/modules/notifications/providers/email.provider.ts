@@ -3,15 +3,21 @@ import { ConfigService } from '@nestjs/config';
 import { Resend } from 'resend';
 import { EMAIL_ENQUEUER } from '../../queue/email-enqueuer';
 import type { EmailEnqueuer } from '../../queue/email-enqueuer';
+import { maskEmail } from './mask-email';
+
+export { maskEmail };
 
 export interface EmailPayload {
   to: string;
   subject: string;
   html: string;
   from?: string;
+  /** The notifications row to update once the queued email is really sent or has failed for good. */
+  notificationId?: string;
 }
 
-export type EmailResult = { success: boolean; providerRef?: string; error?: string };
+/** `queued` means accepted for sending, not sent: the outcome arrives later on the notification. */
+export type EmailResult = { success: boolean; queued?: boolean; providerRef?: string; error?: string };
 
 @Injectable()
 export class EmailProvider {
@@ -28,17 +34,21 @@ export class EmailProvider {
     }
   }
 
+  isConfigured(): boolean {
+    return !!this.resend;
+  }
+
   /**
    * Public API (unchanged for callers): hand the email to the queue so it is
    * sent by a worker with retries/backoff. Falls back to sending synchronously
    * when the queue is disabled or unavailable (dev / tests).
    */
   async send(payload: EmailPayload): Promise<EmailResult> {
-    if (this.emailQueue?.enabled) {
+    if (this.resend && this.emailQueue?.enabled) {
       const queued = await this.emailQueue.enqueue(payload);
       if (queued) {
         this.logger.log(`Email to ${maskEmail(payload.to)} queued`);
-        return { success: true };
+        return { success: true, queued: true };
       }
     }
     return this.sendNow(payload);
@@ -71,19 +81,11 @@ export class EmailProvider {
         return { success: false, error: error.message };
       }
 
-      this.logger.log(`Email sent to ${maskEmail(payload.to)} — id: ${data?.id}`);
+      this.logger.log(`Email sent to ${maskEmail(payload.to)}, id: ${data?.id}`);
       return { success: true, providerRef: data?.id };
     } catch (err: any) {
       this.logger.error(`Resend exception: ${err.message}`);
       return { success: false, error: err.message };
     }
   }
-}
-
-/** Mask an email address for logs (`jane.doe@x.com` -> `j***@x.com`). */
-export function maskEmail(email: string | null | undefined): string {
-  if (!email) return '';
-  const at = email.lastIndexOf('@');
-  if (at <= 0) return '***';
-  return `${email[0]}***${email.slice(at)}`;
 }

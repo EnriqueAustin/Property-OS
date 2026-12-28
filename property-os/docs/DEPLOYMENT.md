@@ -1,10 +1,7 @@
 # PropertyOS — Deployment & Operations
 
-Operational runbook for shipping PropertyOS to staging and production, covering
-hosting, managed Postgres with point-in-time recovery (PITR), the migration
-release step, secrets, backups, uptime monitoring and the full environment
-variable reference. Addresses the "P1 — Production & operations" items in
-[`SAAS-READINESS-AUDIT.md`](../SAAS-READINESS-AUDIT.md).
+How to put PropertyOS on a server, keep it backed up and know when it breaks.
+For a first client, follow section 8; the other sections explain the parts.
 
 ---
 
@@ -23,7 +20,10 @@ workspaces resolve. Build locally with:
 ```bash
 cd property-os
 docker build -f apps/api/Dockerfile -t propertyos-api .
-docker build -f apps/web/Dockerfile --build-arg NEXT_PUBLIC_API_URL=https://api.example.com -t propertyos-web .
+docker build -f apps/web/Dockerfile \
+  --build-arg NEXT_PUBLIC_API_URL=https://api.example.co.za \
+  --build-arg NEXT_PUBLIC_SITE_URL=https://app.example.co.za \
+  -t propertyos-web .
 ```
 
 ---
@@ -56,8 +56,8 @@ region. Suggested shape:
 - **API/Web:** ECS Fargate (or App Runner) running the two images, behind an ALB.
 - **Postgres:** RDS for PostgreSQL in `af-south-1`, Multi-AZ, automated backups
   + PITR enabled.
-- **Redis:** ElastiCache for Redis (enable AUTH + in-transit TLS — see §9 Redis
-  auth follow-up).
+- **Redis:** ElastiCache for Redis with AUTH and TLS
+  (`REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_TLS=true`).
 - **Object storage:** S3 bucket in `af-south-1` for uploads (`S3_*` vars).
 - **Secrets:** AWS Secrets Manager / SSM Parameter Store, injected as env vars.
 
@@ -83,24 +83,51 @@ avoid config drift.
 2. **Point-in-time recovery (PITR)** — continuous WAL archiving so you can
    restore to any second within the retention window (covers "oops, bad
    migration / bad delete at 14:32").
-3. **Encryption at rest** and **TLS in transit** (`DB_SSL`/sslmode where the
-   driver supports it).
+3. **Encryption at rest** and **TLS in transit** (`DB_SSL=true`, plus `DB_SSL_CA_FILE` if the
+   provider uses its own certificate).
 
-### Restore test (do this before go-live, then quarterly)
+### Your own backups
 
-A backup you have never restored is not a backup. Run a real restore drill:
+The provider's backups do not include uploaded photos, and they go away with the
+account. `deploy/backup.sh` saves the database and the photos together. It needs
+only Docker, and can run while the app is in use:
 
 ```bash
-# 1. In the managed console / CLI, restore the latest backup (or a PITR target)
-#    into a NEW throwaway instance — never over the live DB.
-# 2. Point a staging API at it and run the health check + a few read queries:
-curl -fsS https://staging-api.example.com/health/ready
-# 3. Spot-check row counts for bookings / payments / guests vs production.
-# 4. Record the RTO (time to restore) and tear the instance down.
+cd property-os
+./deploy/backup.sh .env.prod /var/backups/propertyos
 ```
 
-Document the measured **RTO** (restore time) and **RPO** (max data loss window —
-with PITR this is seconds) in your incident runbook.
+Run it every night from cron, then copy the folder to another provider. Backups
+hold guests' personal details, so keep them private. They are deleted after 30
+days (`BACKUP_KEEP_DAYS`).
+
+```cron
+0 1 * * * cd /opt/propertyos/property-os && ./deploy/backup.sh .env.prod /var/backups/propertyos >> /var/log/propertyos-backup.log 2>&1
+```
+
+The scripts use Postgres 16 tools. For a newer server, set the matching image, for
+example `PG_IMAGE=postgres:17-alpine`. Older tools refuse a newer server, and the
+backup then stops with an error. Have cron email you when the command fails.
+
+With S3 storage there is no photo volume: set `UPLOADS_VOLUME=` (empty) and turn
+on versioning for the bucket.
+
+### Restore test (before go-live, then every three months)
+
+1. Make a new, empty database. The script refuses one that already has tables,
+   so it cannot overwrite live data.
+2. Copy `.env.prod` to `.env.restore` and change `DB_*` to the new database.
+3. Restore:
+
+   ```bash
+   UPLOADS_VOLUME=restore-test-uploads ./deploy/restore.sh .env.restore /var/backups/propertyos/<backup>
+   ```
+
+It compares the row count and contents of every table with the backup, and fails
+if any differ. Write down how long it took, then delete the test database.
+
+To recover for real, do the same, then put the new `DB_*` values in `.env.prod`
+and restart. The encryption keys must be the ones used when the backup was made.
 
 ---
 
@@ -172,32 +199,44 @@ failure, elevated 5xx, and Sentry error-rate spikes.
 
 ---
 
-## 8. Production compose (single-host / small deploys)
+## 8. First deployment on one server
 
-`docker-compose.prod.yml` runs `api`, `web` and `redis` (Postgres is external).
-No pgAdmin, no default passwords; all config comes from an env file:
+`docker-compose.prod.yml` runs the API, the web app, Redis, and Caddy, which gets
+the HTTPS certificates by itself. Postgres is separate (section 4).
 
-```bash
-cd property-os
-cp apps/api/.env.example .env.prod   # fill in REAL secrets, point DB_* at managed PG
-docker compose -f docker-compose.prod.yml --env-file .env.prod \
-  run --rm api npm run migration:run:prod          # release step
-docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
-```
+1. Point two DNS names at the server, one for the app and one for the API. Use the
+   same parent domain (`app.example.co.za` and `api.example.co.za`), because
+   the sign-in cookies are not sent between unrelated domains.
+2. Open ports 80 and 443 only.
+3. Fill in the settings, tables and app:
 
-The dev `docker-compose.yml` (pgAdmin, weak passwords) is **local-only** and must
-never be used in production.
+   ```bash
+   cd property-os
+   cp deploy/env.prod.example .env.prod    # then fill in every value
+   docker compose -f docker-compose.prod.yml --env-file .env.prod build
+   docker compose -f docker-compose.prod.yml --env-file .env.prod run --rm api npm run migration:run:prod
+   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+   curl -fsS https://api.example.co.za/health/ready
+   ```
+
+4. Set up the nightly backup and do a restore test (section 4).
+5. Point an uptime monitor at `/health/ready` and at the web address (section 7).
+
+To update later, repeat the build, migration and `up -d` commands. Take a backup first.
+
+The dev `docker-compose.yml` has weak passwords and is for your own computer only.
 
 ---
 
-## 9. Known follow-ups / caveats
+## 9. When something is not set up
 
-- **Redis AUTH:** the cache client (`apps/api/src/common/cache/cache.module.ts`)
-  connects with host/port only. The prod compose keeps Redis on the internal
-  network with no published port. To use a managed Redis with AUTH/TLS, add
-  `REDIS_PASSWORD` / `REDIS_URL` support to that client.
-- **DB SSL:** add `ssl`/`sslmode=require` to the TypeORM config when the managed
-  provider requires TLS (most do).
+| Missing | What happens |
+|---|---|
+| Resend | The API will not start in production. If sending fails later, the owner gets an alert and the message shows as failed. |
+| Sentry | Errors are only in the container logs. |
+| A property's payment details | Guests are told the guest house will contact them. The room is held, and the owner gets an alert. |
+| Google, WhatsApp, Channex, accounting keys | Those options are hidden or shown as not connected. |
+| Platform PayFast account | Guest houses cannot pay for a subscription. |
 
 ---
 
@@ -210,14 +249,15 @@ Required in **production** (boot fails if missing — enforced by the Joi schema
 |-----|---------|
 | `NODE_ENV` | Must be `production`. |
 | `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | Managed Postgres connection. |
-| `JWT_SECRET` (≥16) | Access-token signing. |
-| `JWT_REFRESH_SECRET` (≥16) | Refresh-token signing. |
+| `JWT_SECRET` (≥32) | Access-token signing. |
+| `JWT_REFRESH_SECRET` (≥32) | Refresh-token signing. |
 | `FRONTEND_URL` | Base URL for email links / redirects (no localhost fallback in prod). |
 | `CORS_ORIGINS` | Comma-separated allow-list. App refuses to boot if this is `*` or empty in production. |
 | `ACCOUNTING_ENCRYPTION_KEY` (≥32) | Encrypts accounting OAuth tokens at rest. |
 | `RESEND_API_KEY` | Transactional email (Resend). |
 | `EMAIL_FROM` | From address for outbound email. |
-| `REDIS_HOST` **or** `REDIS_URL` | Redis connection (at least one required). |
+| `REDIS_HOST` | Redis connection. |
+| `API_URL` | Public address of the API. PayFast sends payment confirmations here. |
 
 Optional (validated if present):
 
@@ -226,22 +266,21 @@ Optional (validated if present):
 | `PORT` | `3001` | API listen port. |
 | `DB_PORT` | `5432` | Postgres port. |
 | `DB_POOL_MAX` | `20` | Connection pool size. |
-| `DB_SYNCHRONIZE` | `false` | Never `true` in prod. |
+| `DB_SSL`, `DB_SSL_CA_FILE` | `false` | TLS to Postgres, and the provider's own CA certificate if it has one. |
+| `TRUST_PROXY` | — | Proxies in front of the API. The compose file sets `1`. Without it, all visitors share one rate limit. |
 | `DB_MIGRATIONS_RUN` | `false` | Run migrations on boot. Keep `false`; use the release step. |
 | `JWT_EXPIRY` | `15m` | Access-token TTL. |
-| `JWT_REFRESH_EXPIRY` | `7d` | Refresh-token TTL. |
-| `API_URL`, `APP_URL` | — | Absolute URLs where referenced. |
 | `GUEST_PII_ENCRYPTION_KEY` (≥32) | — | Encrypts guest PII at rest. |
-| `REDIS_PORT` | — | With `REDIS_HOST`. |
+| `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_TLS` | — | For a managed Redis. |
 | `SENTRY_DSN` | — | Enables Sentry when set. |
 | `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE` | `0.1` | Sentry tuning. |
 | `LOG_LEVEL` | `info` (prod) | pino log level. |
 | `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_ENDPOINT` | — | Object storage for uploads. |
-| `PAYFAST_*` | — | PayFast payment gateway. |
+| `BILLING_PAYFAST_*` | — | The platform's PayFast account, for subscriptions. Guest payments use each property's own details from Settings. |
 | `WHATSAPP_*` | — | WhatsApp provider. |
 | `CHANNEX_API_KEY`, `CHANNEX_API_URL` | — | Channel-manager integration. |
 | Accounting OAuth (`XERO_*`, `SAGE_*`, `QBO_*`, `ZOHO_*`, `FRESHBOOKS_*`) | — | Per-provider client credentials. |
-| `NEXT_PUBLIC_API_URL` | — | **Web build arg** — baked into the client bundle at build time. |
+| `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_SITE_URL`, `NEXT_PUBLIC_UPLOADS_URL` | — | **Web build args**, built into the pages. The compose file sets them. |
 
 Unlisted keys are allowed (schema uses `.unknown(true)`) so new integration vars
 don't block boot.

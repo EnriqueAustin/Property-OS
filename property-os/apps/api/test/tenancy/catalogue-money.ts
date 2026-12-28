@@ -38,7 +38,12 @@ export const moneyRoutes: Catalogue = {
     params: (t) => ({ bookingId: t.ids.moneyBooking }),
   },
   [`PATCH ${P}/payment-settings`]: {
-    body: () => ({ eftBranchCode: '250655' }),
+    body: () => ({
+      eftBankName: 'FNB',
+      eftAccountHolder: 'Example Lodge',
+      eftAccountNumber: '62000000000',
+      eftBranchCode: '250655',
+    }),
   },
 
   [`POST ${P}/refunds`]: {
@@ -66,6 +71,15 @@ export const moneyRoutes: Catalogue = {
   },
   [`PATCH ${P}/refunds/:refundId/process`]: {
     params: (t) => ({ refundId: t.ids.approvedRefund }),
+  },
+  [`PATCH ${P}/refunds/:refundId/settle`]: {
+    params: (t) => ({ refundId: t.ids.refundToReject }),
+    body: () => ({ paid: true }),
+    control: {
+      status: 400,
+      message: 'This refund is not waiting for an answer',
+      because: 'only a refund PayFast never answered can be settled',
+    },
   },
 
   [`POST ${P}/bookings/:bookingId/invoice`]: {

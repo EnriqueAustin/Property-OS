@@ -9,6 +9,7 @@ import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { join } from 'path';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { FeaturesController } from './modules/features/features.controller';
 import { AuthModule } from './modules/auth/auth.module';
 import { PropertiesModule } from './modules/properties/properties.module';
 import { InventoryModule } from './modules/inventory/inventory.module';
@@ -85,6 +86,8 @@ import { CsrfGuard } from './modules/auth/guards/csrf.guard';
 import { GuestAccessModule } from './modules/bookings/guest-access/guest-access.module';
 import { EnquiriesModule } from './modules/enquiries/enquiries.module';
 import { DataExportModule } from './modules/data-export/data-export.module';
+import { BookingImportModule } from './modules/booking-import/booking-import.module';
+import { databaseSsl } from './config/database';
 import { envValidationSchema } from './config/env.validation';
 
 @Module({
@@ -121,6 +124,8 @@ import { envValidationSchema } from './config/env.validation';
           res.setHeader('X-Content-Type-Options', 'nosniff');
           res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
           res.setHeader('Content-Disposition', 'inline');
+          // The web app runs on another origin and shows these photos.
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
         },
       },
     }),
@@ -181,11 +186,10 @@ import { envValidationSchema } from './config/env.validation';
           AccountingSyncLog,
           AbandonedBooking,
         ],
-        synchronize: configService.get<string>('DB_SYNCHRONIZE') === 'true',
-        // Don't run migrations on every boot by default: with >1 API instance
-        // it races. Run them as a dedicated release step (`npm run migration:run`).
-        // Opt in per-environment with DB_MIGRATIONS_RUN=true (audit P1).
-        migrationsRun: configService.get<string>('DB_MIGRATIONS_RUN') === 'true',
+        synchronize: false,
+        // With more than one instance, migrations race on boot: run them as a release step instead.
+        migrationsRun: String(configService.get('DB_MIGRATIONS_RUN')) === 'true',
+        ssl: databaseSsl(),
         // Load every migration by glob so new files (AddRoomPhotos,
         // AddBookingMode, PII encryption, erasure requests, …) register
         // automatically instead of having to be hand-listed here (audit P1).
@@ -227,8 +231,9 @@ import { envValidationSchema } from './config/env.validation';
     GuestAccessModule,
     EnquiriesModule,
     DataExportModule,
+    BookingImportModule,
   ],
-  controllers: [AppController],
+  controllers: [AppController, FeaturesController],
   providers: [
     AppService,
     {

@@ -561,7 +561,7 @@ describe('FrontdeskService', () => {
     });
 
     it('answers 409 when the serialization failures continue', async () => {
-      for (let i = 0; i < 6; i++) mockDataSource.transaction.mockRejectedValueOnce({ code: '40001' });
+      for (let i = 0; i < 12; i++) mockDataSource.transaction.mockRejectedValueOnce({ code: '40001' });
       await expect(service.moveBooking('prop-1', 'booking-1', { roomId: 'room-2' }, OWNER)).rejects.toThrow(
         ConflictException,
       );

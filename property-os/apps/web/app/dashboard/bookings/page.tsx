@@ -2,8 +2,8 @@
 
 import { Suspense, useCallback, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { Plus, Search } from 'lucide-react';
-import { Button, DataList, Field, Input, Money, PageHeader, Panel, Select, Skeleton, Status } from '../../components/ui';
+import { Plus, Search, Upload } from 'lucide-react';
+import { Button, DataList, Field, Input, LinkButton, Money, PageHeader, Panel, Select, Skeleton, Status } from '../../components/ui';
 import { api } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
 import { formatDate, formatDateTime } from '../../lib/format';
@@ -94,13 +94,17 @@ function BookingsInner() {
   const filtered = !!(query || status || source);
   const newButton = can('bookings:manage') && <Button icon={<Plus size={18} aria-hidden />} onClick={() => setCreating(true)}>New booking</Button>;
 
+  const importLink = can('bookings:manage') && can('payments:manage') && (
+    <LinkButton href="/dashboard/bookings/import" variant="secondary" icon={<Upload size={18} aria-hidden />}>Import bookings</LinkButton>
+  );
+
   if (bookingId) {
     return <BookingDetail bookingId={bookingId} onBack={() => router.push('/dashboard/bookings')} onListChanged={() => void load()} />;
   }
 
   return (
     <div className="mx-auto max-w-5xl space-y-5">
-      <PageHeader title="Bookings" description="Find a stay by the guest’s name or the booking reference." actions={newButton} />
+      <PageHeader title="Bookings" description="Find a stay by the guest’s name or the booking reference." actions={<>{importLink}{newButton}</>} />
 
       <div className="grid gap-3 sm:grid-cols-[1fr_12rem_12rem]">
         <Field label="Search">

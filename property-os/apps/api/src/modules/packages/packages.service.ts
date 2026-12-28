@@ -98,10 +98,11 @@ export class PackagesService {
       .createQueryBuilder('pkg')
       .leftJoin('pkg.property', 'p')
       .where('p.slug = :slug', { slug: propertySlug })
+      .andWhere('p.is_active = true')
       .andWhere('pkg.is_active = true');
 
     if (stage === 'booking') {
-      qb.andWhere('pkg.available_at_booking = true');
+      qb.andWhere('p.is_published = true').andWhere('pkg.available_at_booking = true');
     } else {
       qb.andWhere('pkg.available_at_checkin = true');
     }

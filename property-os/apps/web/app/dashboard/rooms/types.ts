@@ -28,11 +28,4 @@ export interface RoomType {
   amenities: Amenity[];
 }
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
-const UPLOADS_URL = API_BASE.replace('/api', '/uploads');
-
-export { API_BASE };
-
-export function photoUrl(photo: string): string {
-  return photo.startsWith('http') ? photo : `${UPLOADS_URL}/${photo}`;
-}
+export { API_URL as API_BASE, photoUrl } from '../../lib/api-url';

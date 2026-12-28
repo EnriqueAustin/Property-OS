@@ -44,7 +44,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: property-os/package-lock.json
 
@@ -70,7 +70,6 @@ jobs:
           DB_USER: postgres
           DB_PASSWORD: password
           DB_NAME: property_os_test
-          DB_SYNCHRONIZE: 'true'
           REDIS_HOST: localhost
           REDIS_PORT: 6379
           JWT_SECRET: test-jwt-secret-0123456789
@@ -85,7 +84,6 @@ jobs:
           DB_USER: postgres
           DB_PASSWORD: password
           DB_NAME: property_os_test
-          DB_SYNCHRONIZE: 'true'
           REDIS_HOST: localhost
           REDIS_PORT: 6379
           QUEUE_DISABLED: 'true'
@@ -144,7 +142,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: property-os/package-lock.json
 

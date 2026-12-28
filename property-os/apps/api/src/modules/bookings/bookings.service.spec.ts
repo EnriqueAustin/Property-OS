@@ -545,7 +545,7 @@ describe('BookingsService', () => {
   });
 
   describe('getGuestbook wifi password', () => {
-    const prop = { id: 'prop-1', name: 'P', wifi_name: 'net', wifi_password: 'secret', check_in_time: '14:00', check_out_time: '10:00' };
+    const prop = { id: 'prop-1', is_published: true, name: 'P', wifi_name: 'net', wifi_password: 'secret', check_in_time: '14:00', check_out_time: '10:00' };
 
     it('hides the password without a guest session', async () => {
       propertiesRepo.findOne.mockResolvedValue(prop);

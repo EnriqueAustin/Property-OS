@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { ArrowLeft } from 'lucide-react';
 import { Button, ErrorState, Panel, Skeleton } from '../../components/ui';
@@ -60,6 +60,7 @@ export default function BookingPage() {
   const [promo, setPromo] = useState<Promo>(EMPTY_PROMO);
   const [consent, setConsent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const attempt = useRef({ stay: '', id: '' });
   const [submitError, setSubmitError] = useState('');
   const [result, setResult] = useState<BookingResult | null>(null);
   const [asking, setAsking] = useState(false);
@@ -179,6 +180,10 @@ export default function BookingPage() {
     if (!choice || !availability || !property) return;
     setSubmitting(true);
     setSubmitError('');
+    const stay = JSON.stringify([
+      choice.individual?.id ?? choice.room.roomTypeId, choice.plan?.id, availability.checkIn, availability.checkOut, guest.email.trim().toLowerCase(),
+    ]);
+    if (attempt.current.stay !== stay) attempt.current = { stay, id: crypto.randomUUID() };
     try {
       const booking = await guestRequest<BookingResult>('/public/bookings', {
         method: 'POST',
@@ -200,6 +205,8 @@ export default function BookingPage() {
           promoCode: promo.valid ? promo.code.trim() : undefined,
           ratePlanId: choice.plan?.id,
           packages: pickedExtras.size > 0 ? Array.from(pickedExtras).map((packageId) => ({ packageId, quantity: 1 })) : undefined,
+          consent,
+          requestId: attempt.current.id,
         },
       });
       if (booking.guestSession?.token) saveGuestToken(booking.guestSession.token);
@@ -207,6 +214,9 @@ export default function BookingPage() {
       setStep('done');
       window.scrollTo({ top: 0 });
     } catch (err) {
+      // Without a clear refusal the booking may exist, so the next try must repeat the same request.
+      const refused = err instanceof GuestApiError && err.status >= 400 && err.status < 500 && err.status !== 429;
+      if (refused) attempt.current = { stay: '', id: '' };
       setSubmitError(errorMessage(err, 'We could not make this booking. Please try again.'));
     }
     setSubmitting(false);

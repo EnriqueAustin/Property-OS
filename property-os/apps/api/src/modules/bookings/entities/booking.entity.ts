@@ -37,6 +37,10 @@ export enum BookingSource {
 @Entity('bookings')
 @Check('chk_booking_dates', '"check_out" > "check_in"')
 @Index('idx_bookings_property', ['property_id'])
+@Index('uq_bookings_request', ['property_id', 'request_id', 'group_index'], {
+  unique: true,
+  where: '"request_id" IS NOT NULL',
+})
 @Index('idx_bookings_room', ['room_id'])
 @Index('idx_bookings_guest', ['guest_id'])
 @Index('idx_bookings_dates', ['property_id', 'check_in', 'check_out'])
@@ -107,6 +111,10 @@ export class Booking {
 
   @Column({ type: 'varchar', length: 255, nullable: true })
   source_ref: string;
+
+  /** Chosen by the booking page, so a request that is sent twice makes one booking. */
+  @Column({ type: 'uuid', nullable: true })
+  request_id: string | null;
 
   @Column({ type: 'int', default: 1 })
   guest_count: number;

@@ -77,13 +77,23 @@ describeWithDb('Booking safety', () => {
   afterAll(() => app?.close());
 
   it('lets two properties take bookings at the same moment', async () => {
-    const statuses: number[] = [];
+    const failed: unknown[] = [];
     for (let i = 0; i < 12; i++) {
       const pair = await Promise.all([book(a, 20 + i), book(b, 20 + i)]);
-      statuses.push(...pair.map((r) => r.status));
+      failed.push(...pair.filter((r) => r.status !== 201).map((r) => r.body.error));
     }
-    expect(statuses).toEqual(Array(24).fill(201));
+    expect(failed).toEqual([]);
   });
+
+  it('takes every booking when eight properties are busy at once', async () => {
+    const houses = await Promise.all(Array.from({ length: 8 }, openHouse));
+    const failed: unknown[] = [];
+    for (let i = 0; i < 6; i++) {
+      const round = await Promise.all(houses.map((house) => book(house, 20 + i)));
+      failed.push(...round.filter((r) => r.status !== 201).map((r) => r.body.error));
+    }
+    expect(failed).toEqual([]);
+  }, 60_000);
 
   it('gives a room to only one of several simultaneous requests', async () => {
     const statuses = (await Promise.all(Array.from({ length: 5 }, () => book(a, 60)))).map((r) => r.status);

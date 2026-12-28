@@ -36,13 +36,21 @@ import {
   BookingCancelledEvent,
   BookingModifiedEvent,
 } from './events/booking.events';
+import { PAYMENT_EVENTS, PaymentNoMethodEvent } from '../payments/events/payment.events';
 import { PricingService } from '../pricing/pricing.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { RatePlansService } from '../inventory/rate-plans.service';
 import { PromosService } from '../promos/promos.service';
 import { TourismLevyService } from '../tourism-levy/tourism-levy.service';
 import { PaymentsService } from '../payments/payments.service';
+import { PaymentType } from '../payments/entities/payment.entity';
 import { RatePlan } from '../inventory/entities/rate-plan.entity';
+import {
+  ConsentStatus,
+  ConsentType,
+  GuestConsent,
+  consentPurpose,
+} from '../guests/entities/guest-consent.entity';
 import { Package, PackagePricingType } from '../packages/entities/package.entity';
 import { BookingPackage } from '../packages/entities/booking-package.entity';
 import { holdExpiryOf } from './booking-holds';
@@ -66,9 +74,12 @@ export interface CreateBookingOpts {
   /** Run inside the booking transaction, before anything else and just before commit. */
   beforeCreate?: (manager: EntityManager) => Promise<void>;
   afterCreate?: (manager: EntityManager, booking: Booking) => Promise<void>;
+  /** Runs after commit, before anyone is told about the booking. */
+  beforeNotify?: (bookings: Booking[]) => Promise<void>;
   /** Unauthenticated widget booking: no backdating, never mutates existing guests. */
   isPublic?: boolean;
   property?: Property;
+  requestId?: string;
   /** Per-room guest counts (same order as roomIds). */
   guestCounts?: number[];
   ratePlanId?: string;
@@ -363,6 +374,7 @@ export class BookingsService {
           promo_code: opts.promoCode && p.discount > 0 ? opts.promoCode.toUpperCase() : undefined,
           discount_amount: p.discount,
           deposit_amount: opts.quote?.deposit,
+          request_id: opts.requestId ?? null,
         });
         const saved = await manager.save(booking);
         if (overrideTotals) {
@@ -436,6 +448,8 @@ export class BookingsService {
     if (!isChannel) {
       await this.applyTourismLevy(property.id, created.bookings);
     }
+
+    await opts.beforeNotify?.(created.bookings);
 
     // Emit only after commit so listeners can load the booking.
     for (const b of created.bookings) {
@@ -540,7 +554,7 @@ export class BookingsService {
     hooks: Required<Pick<CreateBookingOpts, 'beforeCreate' | 'afterCreate'>>,
   ): Promise<Booking> {
     const room = await this.findBestAvailableRoom(stay.propertyId, stay.roomTypeId, stay.checkIn, stay.checkOut);
-    return (await this.createBooking(
+    const booking = (await this.createBooking(
       {
         propertyId: stay.propertyId,
         roomId: room.id,
@@ -558,17 +572,106 @@ export class BookingsService {
         quote,
         ratePlanId: stay.ratePlanId ?? undefined,
         status: quote.deposit > 0 ? BookingStatus.PENDING : BookingStatus.CONFIRMED,
+        beforeNotify: (bookings) => this.holdIfUnpayable(bookings),
       },
     )) as Booking;
+    return booking;
+  }
+
+  /**
+   * A guest who has no way to pay online needs time for the property to arrange
+   * payment, not the short online-payment hold, and the owner has to know.
+   */
+  private async holdIfUnpayable(bookings: Booking[]) {
+    const [first] = bookings;
+    if (first.status !== BookingStatus.PENDING) return;
+    try {
+      const methods = await this.paymentsService.getPublicPaymentMethods(first.property_id);
+      if (methods.payfast || methods.eft) return;
+      const settings = await this.paymentsService.getSettings(first.property_id);
+      const holdExpiresAt = await this.paymentsService.holdForEft(first, settings);
+      for (const booking of bookings) booking.hold_expires_at = holdExpiresAt;
+      this.eventEmitter.emit(
+        PAYMENT_EVENTS.NO_METHOD,
+        new PaymentNoMethodEvent(first.property_id, first.id, first.reference_number, holdExpiresAt),
+      );
+    } catch (err: any) {
+      this.logger.error(`Could not extend the hold on booking ${first.id}: ${err?.message ?? err}`);
+    }
+  }
+
+  private async saveConsent(manager: EntityManager, booking: Booking, client: { ip?: string; userAgent?: string }) {
+    const consent = {
+      guest_id: booking.guest_id,
+      property_id: booking.property_id,
+      consent_type: ConsentType.DATA_PROCESSING,
+      status: ConsentStatus.GRANTED,
+    };
+    if (await manager.existsBy(GuestConsent, consent)) return;
+    await manager.save(GuestConsent, {
+      ...consent,
+      purpose: consentPurpose(consent.consent_type),
+      ip_address: client.ip,
+      user_agent: client.userAgent,
+    });
   }
 
   // -- Public booking (widget) — supports multi-room --------------------------
 
-  async createPublicBooking(dto: PublicBookingDto): Promise<any> {
+  async createPublicBooking(
+    dto: PublicBookingDto,
+    client: { ip?: string; userAgent?: string } = {},
+  ): Promise<any> {
     const property = await this.propertiesRepo.findOne({
       where: { slug: dto.propertySlug, is_active: true, is_published: true },
     });
     if (!property) throw new NotFoundException('Property not found');
+
+    const earlier = await this.findByRequest(property.id, dto);
+    if (earlier) return this.publicBookingResult(property, earlier);
+    try {
+      return this.publicBookingResult(property, await this.bookPublic(property, dto, client));
+    } catch (err) {
+      // Two copies of one request can arrive together. The one that loses finds the winner's booking.
+      const winner = await this.findByRequest(property.id, dto);
+      if (winner) return this.publicBookingResult(property, winner);
+      throw err;
+    }
+  }
+
+  private async findByRequest(propertyId: string, dto: PublicBookingDto): Promise<Booking[] | null> {
+    if (!dto.requestId) return null;
+    const bookings = await this.bookingsRepo.find({
+      where: { property_id: propertyId, request_id: dto.requestId },
+      relations: ['guest', 'room', 'room.room_type'],
+      order: { group_index: 'ASC' },
+    });
+    if (!bookings.length) return null;
+    const sameGuest = bookings[0].guest?.email?.toLowerCase() === dto.guest.email?.trim().toLowerCase();
+    if (!sameGuest || bookings.some((b) => b.status === BookingStatus.CANCELLED)) {
+      throw new ConflictException('This booking request was already used. Please try again.');
+    }
+    const levies: Array<{ booking_id: string; total: string }> = await this.dataSource.query(
+      'SELECT booking_id, SUM(total_levy) AS total FROM tourism_levy_records WHERE booking_id = ANY($1) GROUP BY booking_id',
+      [bookings.map((b) => b.id)],
+    );
+    if (levies.length) {
+      const settings = await this.tourismLevyService.getSettings(propertyId);
+      for (const booking of bookings) {
+        Object.assign(booking, {
+          tourism_levy: Number(levies.find((l) => l.booking_id === booking.id)?.total ?? 0),
+          tourism_levy_included: settings?.include_in_total !== false,
+        });
+      }
+    }
+    return bookings;
+  }
+
+  private async bookPublic(
+    property: Property,
+    dto: PublicBookingDto,
+    client: { ip?: string; userAgent?: string },
+  ): Promise<Booking[]> {
 
     // Guesthouse mode: guest picked a specific room
     // Hotel mode: guest picked a room type, system auto-assigns
@@ -612,7 +715,6 @@ export class BookingsService {
       }
     }
 
-    const isMultiRoom = resolvedRooms.length > 1;
     const needsDeposit = property.deposit_required && Number(property.deposit_percentage) > 0;
 
     // Single transaction: availability, restrictions, price, promo, packages.
@@ -631,14 +733,24 @@ export class BookingsService {
         isPublic: true,
         property,
         guestCounts: resolvedRooms.map((r) => r.guestCount ?? dto.guestCount ?? 1),
+        requestId: dto.requestId,
         ratePlanId: dto.ratePlanId,
         packages: dto.packages,
         promoCode: dto.promoCode?.trim() || undefined,
         status: needsDeposit ? BookingStatus.PENDING : BookingStatus.CONFIRMED,
+        afterCreate: async (manager, booking) => {
+          if (dto.consent) await this.saveConsent(manager, booking, client);
+        },
+        beforeNotify: (created) => this.holdIfUnpayable(created),
       },
     );
 
-    const bookings = Array.isArray(bookingResult) ? bookingResult : [bookingResult];
+    return Array.isArray(bookingResult) ? bookingResult : [bookingResult];
+  }
+
+  private async publicBookingResult(property: Property, bookings: Booking[]) {
+    const isMultiRoom = bookings.length > 1;
+    const needsDeposit = property.deposit_required && Number(property.deposit_percentage) > 0;
     const totalDiscountAmount = this.round2(
       bookings.reduce((sum, b) => sum + Number(b.discount_amount || 0), 0),
     );
@@ -712,7 +824,7 @@ export class BookingsService {
     guests?: number,
   ) {
     const property = await this.propertiesRepo.findOne({
-      where: { slug, is_active: true },
+      where: { slug, is_active: true, is_published: true },
     });
     if (!property) throw new NotFoundException('Property not found');
 
@@ -828,6 +940,7 @@ export class BookingsService {
       });
       hasSession = !!b;
     }
+    if (!property.is_published && !hasSession) throw new NotFoundException('Property not found');
 
     return {
       propertyName: property.name,
@@ -848,7 +961,7 @@ export class BookingsService {
 
   async getPublicProperty(slug: string) {
     const property = await this.propertiesRepo.findOne({
-      where: { slug, is_active: true },
+      where: { slug, is_active: true, is_published: true },
     });
     if (!property) throw new NotFoundException('Property not found');
 
@@ -892,7 +1005,7 @@ export class BookingsService {
 
   async getPublicRatePlans(slug: string) {
     const property = await this.propertiesRepo.findOne({
-      where: { slug, is_active: true },
+      where: { slug, is_active: true, is_published: true },
     });
     if (!property) throw new NotFoundException('Property not found');
 
@@ -1457,8 +1570,9 @@ export class BookingsService {
       : [booking];
     const depositAmount = this.sumDeposits(group);
 
-    if (paymentType === 'eft' || (!settings.payfast_enabled && settings.eft_enabled)) {
-      if (!settings.eft_enabled) {
+    const methods = await this.paymentsService.getPublicPaymentMethods(booking.property_id);
+    if (paymentType === 'eft' || (!methods.payfast && methods.eft)) {
+      if (!methods.eft) {
         throw new BadRequestException('Online payment not configured');
       }
       return {
@@ -1475,11 +1589,18 @@ export class BookingsService {
       };
     }
 
-    if (settings.payfast_enabled) {
-      const result = await this.paymentsService.initiatePayfast(booking.property_id, {
+    if (methods.payfast) {
+      const viaSnapscan = paymentType === 'snapscan';
+      const payment = {
         bookingId: booking.id,
-        paymentType: paymentType as any || 'balance',
-      });
+        paymentType:
+          viaSnapscan || !paymentType
+            ? await this.paymentsService.nextPaymentType(booking)
+            : (paymentType as PaymentType),
+      };
+      const result = viaSnapscan
+        ? await this.paymentsService.initiateSnapscan(booking.property_id, payment)
+        : await this.paymentsService.initiatePayfast(booking.property_id, payment);
       return {
         redirectUrl: result.redirectUrl,
         status: booking.status,

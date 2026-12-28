@@ -48,7 +48,7 @@ export class GuestsService {
     const search = query.search?.toString().trim();
     if (search) {
       const cond =
-        "(g.first_name ILIKE :s ESCAPE '\' OR g.last_name ILIKE :s ESCAPE '\' OR g.email ILIKE :s ESCAPE '\' OR g.phone ILIKE :s ESCAPE '\')";
+        "(g.first_name ILIKE :s OR g.last_name ILIKE :s OR g.email ILIKE :s OR g.phone ILIKE :s)";
       const params = { s: `%${escapeLike(search)}%` };
       qb.andWhere(cond, params);
       totalQb.andWhere(cond, params);

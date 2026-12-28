@@ -4,6 +4,8 @@ import './common/logging/instrument';
 
 import { NestFactory } from '@nestjs/core';
 import { Logger } from 'nestjs-pino';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { trustProxySetting } from './config/trust-proxy';
 import { AppModule } from './app.module';
 import { ValidationPipe } from '@nestjs/common';
 import helmet from 'helmet';
@@ -39,11 +41,13 @@ process.on('uncaughtException', (err) => {
 async function bootstrap() {
   // bufferLogs so early boot logs are flushed through the pino logger once DI
   // is ready, giving us structured JSON logs from the first line.
-  const app = await NestFactory.create(AppModule, { bufferLogs: true, rawBody: true });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bufferLogs: true, rawBody: true });
   const logger = app.get(Logger);
   app.useLogger(logger);
   appLogger = logger;
 
+  app.set('trust proxy', trustProxySetting());
+  app.enableShutdownHooks();
   app.use(helmet());
   app.use(cookieParser());
   // Mount the API under /api, but keep the health probes at the root so load

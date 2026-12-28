@@ -28,6 +28,10 @@ export class CreatePropertyDto {
   description?: string;
 
   @IsOptional()
+  @Matches(/^4\d{9}$/, { message: 'A VAT number has 10 digits and starts with 4' })
+  vat_number?: string | null;
+
+  @IsOptional()
   @IsString()
   address_line1?: string;
 

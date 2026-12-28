@@ -1,4 +1,5 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
+import { API_URL } from '../../lib/api-url';
+
 
 /** Shared by the booking, pay, portal and quote pages so a session opened on one works on the others. */
 const GUEST_TOKEN_KEY = 'pos_guest_token';

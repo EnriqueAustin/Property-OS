@@ -67,7 +67,7 @@ export function ReviewStep({ property, choice, availability, extras, extraPrices
         <Rows rows={rows} className="[&_dd]:tabular" />
         {holds ? (
           <p className="mt-3 text-sm text-muted">
-            Nothing is charged on this page. We hold the room, then you pay the deposit on the next page.
+            Nothing is charged on this page. We hold the room, then show you how to pay the deposit.
           </p>
         ) : (
           <p className="mt-3 text-sm text-muted">No deposit is needed. Your booking is confirmed straight away.</p>
@@ -105,7 +105,7 @@ export function ReviewStep({ property, choice, availability, extras, extraPrices
           <Button className="w-full" onClick={submit} loading={submitting}>
             {holds ? `Hold this room, deposit ${formatCurrency(totals.deposit, currency)}` : `Book now, ${formatCurrency(totals.total, currency)}`}
           </Button>
-          {holds && <p className="text-center text-sm text-muted">You pay the deposit on the next page. The booking is confirmed once it is paid.</p>}
+          {holds && <p className="text-center text-sm text-muted">The next page shows how to pay the deposit. The booking is confirmed once it is paid.</p>}
         </div>
       </Panel>
     </div>

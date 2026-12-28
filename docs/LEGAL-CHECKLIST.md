@@ -7,15 +7,9 @@
 
 ## 1. Company & registration placeholders
 
-Fill these in everywhere they appear (`[Company Name]`, `[Company registration number]`,
-`[Registered business address]`, `[Information Officer name]`, contact emails/phones):
+Every legal page, the contact page and the footer read them from one file:
 
-- [ ] `apps/web/app/(marketing)/legal/terms/page.tsx`
-- [ ] `apps/web/app/(marketing)/legal/privacy/page.tsx`
-- [ ] `apps/web/app/(marketing)/legal/operator-agreement/page.tsx`
-- [ ] `apps/web/app/(marketing)/legal/cookies/page.tsx`
-- [ ] `apps/web/app/(marketing)/contact/page.tsx`
-- [ ] `apps/web/app/components/marketing/footer.tsx` (company name + VAT note)
+- [ ] Replace each `[bracketed]` value in `property-os/apps/web/app/lib/company.ts`.
 - [ ] Set `NEXT_PUBLIC_SITE_URL` env var (used for Open Graph / `metadataBase`) to the production domain.
 
 ## 2. POPIA — Information Officer
@@ -46,21 +40,13 @@ Fill these in everywhere they appear (`[Company Name]`, `[Company registration n
 - [ ] Confirm cross-border transfer wording matches the actual regions your providers process in
       (POPIA s72).
 
-## 5. Terms of Service acceptance logging  (**requires API/back-end work — not owned by this worker**)
+## 5. Terms of Service acceptance logging
 
-The web signup now shows a required **"I agree to the Terms of Service and Privacy Policy"** checkbox
-(`apps/web/app/register/page.tsx`) and the booking consent links to the Privacy Policy and Terms. The
-acceptance is **not yet persisted** server-side. Needed:
+The time an owner accepts the Terms is stored as `accepted_terms_at` on the user, and guest
+consent is stored with the booking.
 
-- [ ] **Store `accepted_terms_at` (timestamptz) on the user record at registration.** Owner of auth/user
-      files is **W-F** — the API change: add an `accepted_terms_at` column (migration) and set it in the
-      `POST /auth/register` handler (and ideally capture the terms version + IP for evidentiary value).
-      The web form could pass an `acceptedTerms`/`termsVersion` flag through `register()` once the API
-      accepts it.
-- [ ] Log guest POPIA consent timestamp on public bookings (likely already captured via POPIA consent
-      tracking — verify it records time + policy version).
-- [ ] Keep a versioned history of the Terms/Privacy documents so you can prove which version a user
-      accepted.
+- [ ] Keep a dated copy of each version of the Terms and Privacy Policy, so you can show which one
+      applied when a user signed up.
 
 ## 6. VAT
 
@@ -86,4 +72,4 @@ acceptance is **not yet persisted** server-side. Needed:
 
 _Marketing/legal web pages live under `apps/web/app/(marketing)/`. The landing page is
 `apps/web/app/page.tsx`. This checklist lives in the repo-root `docs/` folder (the project's actual docs
-location; there is no `property-os/docs/`)._
+location; `property-os/docs/` holds the deployment and Channex guides)._

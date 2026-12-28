@@ -4,8 +4,8 @@ import { Suspense, useEffect } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Loader2 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { API_URL } from '../../lib/api-url';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
 const CHALLENGE_KEY = 'pos_2fa_challenge';
 
 function Waiting({ text }: { text: string }) {

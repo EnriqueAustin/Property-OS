@@ -14,7 +14,8 @@ import {
   ABANDONED_BOOKING_RECOVERY_EVENT,
   isValidRecoveryEmail,
 } from '../bookings/abandoned-booking.service';
-import { PAYMENT_EVENTS, PaymentUnplacedEvent } from '../payments/events/payment.events';
+import { AlertSeverity, AlertType } from '../alerts/entities/smart-alert.entity';
+import { PAYMENT_EVENTS, PaymentNoMethodEvent, PaymentUnmatchedEvent, PaymentUnplacedEvent } from '../payments/events/payment.events';
 
 export interface AbandonedRecoveryPayload {
   propertyId: string;
@@ -75,23 +76,60 @@ export class NotificationsEventsListener {
 
   @OnEvent(PAYMENT_EVENTS.UNPLACED)
   async onPaymentUnplaced(e: PaymentUnplacedEvent) {
+    const amount = `R ${Number(e.amount).toFixed(2)}`;
+    await this.reportMoneyProblem(e.propertyId, `unplaced:${e.bookingId}`, {
+      title: `Payment needs attention: booking ${e.referenceNumber}`,
+      message: `A ${e.method} payment of ${amount} arrived for booking ${e.referenceNumber} after its hold ran out, and the room is no longer free. The booking is still cancelled.`,
+      suggestedAction: 'Refund the guest, or make a new booking and move the payment to it.',
+      metadata: { bookingId: e.bookingId },
+    });
+  }
+
+  @OnEvent(PAYMENT_EVENTS.UNMATCHED)
+  async onPaymentUnmatched(e: PaymentUnmatchedEvent) {
+    await this.reportMoneyProblem(e.propertyId, `unmatched:${e.paymentId}`, {
+      title: 'A PayFast payment was not recorded',
+      message: `PayFast took R ${e.receivedAmount} from a guest, but it was not recorded because ${e.problem}.`,
+      suggestedAction:
+        'Check the payment in your PayFast dashboard, record it on the booking, and correct the PayFast details in Settings.',
+      metadata: { bookingId: e.bookingId, paymentId: e.paymentId },
+    });
+  }
+
+  @OnEvent(PAYMENT_EVENTS.NO_METHOD)
+  async onNoPaymentMethod(e: PaymentNoMethodEvent) {
+    await this.reportMoneyProblem(e.propertyId, `no-method:${e.bookingId}`, {
+      title: `Booking ${e.referenceNumber} cannot pay its deposit`,
+      message:
+        `A guest booked and owes a deposit, but no payment method is switched on, so they cannot pay online. ` +
+        (e.holdExpiresAt ? 'The room is held for now and is released if no payment is recorded.' : 'The booking is not confirmed yet.'),
+      suggestedAction: 'Contact the guest to arrange payment, then set up PayFast or EFT in Settings, Payments.',
+      metadata: { bookingId: e.bookingId },
+    });
+  }
+
+  /** Always reaches the owner: in the app, and by email even when alert emails are switched off. */
+  private async reportMoneyProblem(
+    propertyId: string,
+    key: string,
+    alert: { title: string; message: string; suggestedAction: string; metadata: Record<string, any> },
+  ) {
     try {
-      const property = await this.propertiesRepo.findOne({ where: { id: e.propertyId } });
+      const data = { ...alert, severity: AlertSeverity.CRITICAL };
+      await this.alerts.raiseAlert(propertyId, AlertType.PAYMENT_PROBLEM, data, key);
+      if ((await this.alerts.getSettings(propertyId))?.email_alerts) return;
+      const property = await this.propertiesRepo.findOne({ where: { id: propertyId } });
       if (!property?.email) return;
-      const html =
-        `<p>A ${escapeHtml(e.method)} payment of R ${escapeHtml(Number(e.amount).toFixed(2))} arrived for booking ` +
-        `<strong>${escapeHtml(e.referenceNumber)}</strong> after its hold ran out, and the room is no longer free.</p>` +
-        '<p>The booking is still cancelled. Refund the guest, or make a new booking and move the payment to it.</p>';
       await this.notifications.sendStandaloneEmail(
         property.id,
         NotificationTemplate.SMART_ALERT,
         RecipientType.OWNER,
         property.email,
-        `Payment needs attention: booking ${e.referenceNumber}`,
-        html,
+        alert.title,
+        `<p>${escapeHtml(alert.message)}</p><p>${escapeHtml(alert.suggestedAction)}</p>`,
       );
     } catch (err: any) {
-      this.logger.error(`Unplaced-payment email failed: ${err?.message ?? err}`);
+      this.logger.error(`Could not report a payment problem: ${err?.message ?? err}`);
     }
   }
 

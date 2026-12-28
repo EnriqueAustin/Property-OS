@@ -14,7 +14,7 @@ import { RefundsService } from './refunds.service';
 import { PropertyGuard } from '../../common/guards/property.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Permission } from '../../common/permissions/permissions.enum';
-import { CreateRefundDto, ApproveRefundDto, RejectRefundDto } from './dto/refund.dto';
+import { CreateRefundDto, ApproveRefundDto, RejectRefundDto, SettleRefundDto } from './dto/refund.dto';
 
 @Controller('properties/:propertyId/refunds')
 @UseGuards(PropertyGuard)
@@ -45,8 +45,9 @@ export class RefundsController {
   @RequirePermission(Permission.PAYMENTS_VIEW)
   capability(
     @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+    @Req() req: any,
   ) {
-    return this.refunds.getRefundCapability(propertyId);
+    return this.refunds.getRefundCapability(propertyId, req.user?.userId ?? req.user?.sub);
   }
 
   @Get(':refundId')
@@ -91,5 +92,15 @@ export class RefundsController {
   ) {
     const userId = req.user?.userId ?? req.user?.sub;
     return this.refunds.processRefund(refundId, propertyId, userId);
+  }
+
+  @Patch(':refundId/settle')
+  @RequirePermission(Permission.PAYMENTS_MANAGE)
+  settle(
+    @Param('propertyId', new ParseUUIDPipe()) propertyId: string,
+    @Param('refundId', new ParseUUIDPipe()) refundId: string,
+    @Body() dto: SettleRefundDto,
+  ) {
+    return this.refunds.settleRefund(refundId, propertyId, dto.paid);
   }
 }

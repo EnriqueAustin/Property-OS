@@ -10,7 +10,7 @@ import { PaymentSettings } from './entities/payment-settings.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { Property } from '../properties/entities/property.entity';
 import { PAYMENT_EVENTS } from './events/payment.events';
-import { verifyPayfastSignature, buildPayfastRedirectUrl } from './utils/payfast.util';
+import { PayfastUnreachableError, buildPayfastRedirectUrl, verifyPayfastSignature } from './utils/payfast.util';
 
 // Keep the real signature / URL helpers, but stub the server-to-server
 // validation call so tests don't hit the network.
@@ -25,10 +25,12 @@ const mockValidateItn = validatePayfastItn as jest.Mock;
 const crypto = require('crypto');
 
 function signItn(body: Record<string, string>, passphrase: string): string {
+  // Written out again from PayFast's rules (posted order, blanks kept, PHP urlencode) rather than using the app's own helper.
+  const php = (v: string) =>
+    encodeURIComponent(v).replace(/%20/g, '+').replace(/[!'()*~]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
   const paramString = Object.entries(body)
-    .filter(([k, v]) => k !== 'signature' && v !== undefined && v !== null && v !== '')
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}=${encodeURIComponent(String(v).trim())}`)
+    .filter(([k]) => k !== 'signature')
+    .map(([k, v]) => `${k}=${php(v)}`)
     .join('&');
   return crypto
     .createHash('md5')
@@ -83,7 +85,9 @@ const mockRepo = () => ({
 const mockEventEmitter = { emit: jest.fn() };
 let ledgerFolio: any[] = [];
 let ledgerPayments: any[] = [];
+const itnManager = { query: jest.fn(async () => []), createQueryBuilder: jest.fn() };
 const mockDataSource = {
+  transaction: jest.fn((fn: any) => fn(itnManager)),
   query: jest.fn(async (sql: string) => (sql.includes('FROM folio_items') ? ledgerFolio : ledgerPayments)),
 };
 const mockConfigService = { get: jest.fn((key: string) => {
@@ -163,7 +167,7 @@ describe('PaymentsService', () => {
 
   describe('handlePayfastItn', () => {
     const basePayment = () => ({
-      id: 'pay-1',
+      id: '11111111-1111-4111-8111-111111111111',
       property_id: 'prop-1',
       booking_id: 'booking-1',
       amount: 2000,
@@ -173,7 +177,7 @@ describe('PaymentsService', () => {
 
     const completeItn = () => {
       const body: Record<string, string> = {
-        m_payment_id: 'pay-1',
+        m_payment_id: '11111111-1111-4111-8111-111111111111',
         payment_status: 'COMPLETE',
         pf_payment_id: 'pf-123',
         merchant_id: 'merchant-1',
@@ -195,7 +199,7 @@ describe('PaymentsService', () => {
         andWhere: jest.fn().mockReturnThis(),
         execute: jest.fn().mockResolvedValue({ affected: 1 }),
       };
-      paymentsRepo.createQueryBuilder.mockReturnValue(qb as any);
+      itnManager.createQueryBuilder.mockReturnValue(qb as any);
 
       await service.handlePayfastItn(completeItn(), '127.0.0.1');
 
@@ -213,7 +217,8 @@ describe('PaymentsService', () => {
 
       await service.handlePayfastItn(
         {
-          m_payment_id: 'pay-1',
+          m_payment_id: '11111111-1111-4111-8111-111111111111',
+          merchant_id: 'merchant-1',
           signature: 'bad-sig',
           payment_status: 'COMPLETE',
           amount_gross: '2000.00',
@@ -222,7 +227,8 @@ describe('PaymentsService', () => {
       );
 
       expect(paymentsRepo.save).not.toHaveBeenCalled();
-      expect(mockEventEmitter.emit).not.toHaveBeenCalled();
+      expect(mockEventEmitter.emit).toHaveBeenCalledTimes(1);
+      expect(mockEventEmitter.emit).toHaveBeenCalledWith(PAYMENT_EVENTS.UNMATCHED, expect.anything());
     });
 
     it('should reject an amount mismatch even with a valid signature', async () => {
@@ -231,7 +237,7 @@ describe('PaymentsService', () => {
       mockValidateItn.mockResolvedValue(true);
 
       const body: Record<string, string> = {
-        m_payment_id: 'pay-1',
+        m_payment_id: '11111111-1111-4111-8111-111111111111',
         payment_status: 'COMPLETE',
         pf_payment_id: 'pf-123',
         merchant_id: 'merchant-1',
@@ -242,7 +248,30 @@ describe('PaymentsService', () => {
       await service.handlePayfastItn(body, '127.0.0.1');
 
       expect(paymentsRepo.save).not.toHaveBeenCalled();
-      expect(paymentsRepo.createQueryBuilder).not.toHaveBeenCalled();
+      expect(itnManager.createQueryBuilder).not.toHaveBeenCalled();
+      expect(mockEventEmitter.emit).toHaveBeenCalledTimes(1);
+      expect(mockEventEmitter.emit).toHaveBeenCalledWith(PAYMENT_EVENTS.UNMATCHED, expect.anything());
+    });
+
+    it('asks PayFast to resend when it could not be reached to check', async () => {
+      paymentsRepo.findOne.mockResolvedValue(basePayment());
+      settingsRepo.findOne.mockResolvedValue(mockSettings);
+      mockValidateItn.mockRejectedValue(new PayfastUnreachableError('timeout'));
+
+      await expect(service.handlePayfastItn(completeItn(), '127.0.0.1')).rejects.toMatchObject({ status: 503 });
+      expect(itnManager.createQueryBuilder).not.toHaveBeenCalled();
+    });
+
+    it('ignores a notification addressed to another merchant', async () => {
+      paymentsRepo.findOne.mockResolvedValue(basePayment());
+      settingsRepo.findOne.mockResolvedValue(mockSettings);
+      mockValidateItn.mockResolvedValue(true);
+      const body = { ...completeItn(), merchant_id: 'someone-else' };
+      body.signature = signItn(body, 'test-pass');
+
+      await service.handlePayfastItn(body, '127.0.0.1');
+
+      expect(itnManager.createQueryBuilder).not.toHaveBeenCalled();
       expect(mockEventEmitter.emit).not.toHaveBeenCalled();
     });
 
@@ -256,7 +285,7 @@ describe('PaymentsService', () => {
 
       await service.handlePayfastItn(completeItn(), '127.0.0.1');
 
-      expect(paymentsRepo.createQueryBuilder).not.toHaveBeenCalled();
+      expect(itnManager.createQueryBuilder).not.toHaveBeenCalled();
       expect(mockEventEmitter.emit).not.toHaveBeenCalled();
     });
 
@@ -272,7 +301,7 @@ describe('PaymentsService', () => {
         andWhere: jest.fn().mockReturnThis(),
         execute: jest.fn().mockResolvedValue({ affected: 0 }),
       };
-      paymentsRepo.createQueryBuilder.mockReturnValue(qb as any);
+      itnManager.createQueryBuilder.mockReturnValue(qb as any);
 
       await service.handlePayfastItn(completeItn(), '127.0.0.1');
 
@@ -287,7 +316,7 @@ describe('PaymentsService', () => {
       await service.handlePayfastItn(completeItn(), '127.0.0.1');
 
       expect(paymentsRepo.save).not.toHaveBeenCalled();
-      expect(paymentsRepo.createQueryBuilder).not.toHaveBeenCalled();
+      expect(itnManager.createQueryBuilder).not.toHaveBeenCalled();
       expect(mockEventEmitter.emit).not.toHaveBeenCalled();
     });
 
@@ -297,7 +326,7 @@ describe('PaymentsService', () => {
       mockValidateItn.mockResolvedValue(true);
 
       const body: Record<string, string> = {
-        m_payment_id: 'pay-1',
+        m_payment_id: '11111111-1111-4111-8111-111111111111',
         payment_status: 'FAILED',
         pf_payment_id: 'pf-123',
         merchant_id: 'merchant-1',
@@ -477,18 +506,26 @@ describe('PaymentsService', () => {
     it('C11: snapscan with SnapScan disabled is a clean 400', async () => {
       settingsRepo.findOne.mockResolvedValue({ ...mockSettings, snapscan_enabled: false });
       await expect(
-        service.initiatePayfast('prop-1', { bookingId: 'booking-1', paymentType: 'snapscan' as any }),
+        service.initiateSnapscan('prop-1', { bookingId: 'booking-1', paymentType: PaymentType.BALANCE }),
       ).rejects.toThrow(BadRequestException);
     });
 
-    it('C11: snapscan routes to SnapScan when enabled', async () => {
+    it('C11: opens SnapScan directly on the PayFast page', async () => {
       settingsRepo.findOne.mockResolvedValue({ ...mockSettings, snapscan_enabled: true });
-      const result: any = await service.initiatePayfast('prop-1', {
+      const result = await service.initiateSnapscan('prop-1', {
         bookingId: 'booking-1',
-        paymentType: 'snapscan' as any,
+        paymentType: PaymentType.BALANCE,
       });
-      expect(result.paymentMethod).toBe('snapscan');
       expect(result.amount).toBe(2000);
+      expect(new URL(result.redirectUrl).searchParams.get('payment_method')).toBe('ss');
+    });
+
+    it('refuses to switch on a payment method guests could not use', async () => {
+      settingsRepo.findOne.mockResolvedValue({ ...mockSettings, payfast_merchant_key: null });
+      await expect(service.updateSettings('prop-1', { payfastEnabled: true })).rejects.toThrow('merchant key');
+      settingsRepo.findOne.mockResolvedValue({ ...mockSettings, eft_account_number: ' ' });
+      await expect(service.updateSettings('prop-1', { eftEnabled: true })).rejects.toThrow('account number');
+      expect(settingsRepo.save).not.toHaveBeenCalled();
     });
 
     it('B16: return/cancel go to /pay/{ref}?status=…, notify_url has the /api prefix', async () => {
@@ -516,12 +553,17 @@ describe('PaymentsService', () => {
     });
 
     it('C10: payment link is emailed to the guest and the URL returned', async () => {
-      const send = jest.fn().mockResolvedValue({});
+      const send = jest.fn().mockResolvedValue({ success: true });
       (service as any).emailProvider = { send };
       const result = await service.generatePaymentLink('prop-1', 'booking-1');
       expect(result.paymentUrl).toBe('http://localhost:3000/pay/POS-2026-0001');
       expect(result.emailed).toBe(true);
       expect(send).toHaveBeenCalledWith(expect.objectContaining({ to: 'john@example.com' }));
+    });
+
+    it('does not claim the link was emailed when email is not set up', async () => {
+      (service as any).emailProvider = { send: jest.fn().mockResolvedValue({ success: false, error: 'no key' }) };
+      expect((await service.generatePaymentLink('prop-1', 'booking-1')).emailed).toBe(false);
     });
 
     it('C10: an email failure still returns the link', async () => {
@@ -541,7 +583,7 @@ describe('PayFast Utilities', () => {
         amount: '100.00',
       };
       const crypto = require('crypto');
-      const paramString = 'amount=100.00&merchant_id=test-merchant';
+      const paramString = 'merchant_id=test-merchant&amount=100.00';
       const sig = crypto.createHash('md5')
         .update(`${paramString}&passphrase=${encodeURIComponent('secret')}`)
         .digest('hex');

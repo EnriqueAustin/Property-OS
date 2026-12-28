@@ -1,3 +1,4 @@
+import { Permission } from '../../common/permissions/permissions.enum';
 import {
   Injectable,
   NotFoundException,
@@ -95,6 +96,21 @@ export interface DashboardResult {
   }>;
 }
 
+/** The guest Wi-Fi password is for people who deal with guests, not every member. */
+function detailsFor(link: PropertyUser): Property {
+  if (![Permission.BOOKINGS_VIEW, Permission.SETTINGS_VIEW].some((p) => link.hasPermission(p))) link.property.wifi_password = null as any;
+  return link.property;
+}
+
+function withoutGuests(result: DashboardResult): DashboardResult {
+  return {
+    ...result,
+    today: { ...result.today, arrivals: [], departures: [], inHouse: [] },
+    todays_activity: [],
+    recent_bookings: [],
+  };
+}
+
 @Injectable()
 export class PropertiesService {
   constructor(
@@ -130,7 +146,7 @@ export class PropertiesService {
       where: { user_id: userId, is_active: true },
       relations: ['property'],
     });
-    return links.map((l) => l.property);
+    return links.filter((l) => l.property).map(detailsFor);
   }
 
   async findOneForUser(userId: string, propertyId: string): Promise<Property> {
@@ -140,7 +156,7 @@ export class PropertiesService {
     });
     if (!link) throw new ForbiddenException('No access to this property');
     if (!link.property) throw new NotFoundException('Property not found');
-    return link.property;
+    return detailsFor(link);
   }
 
   async update(
@@ -152,8 +168,8 @@ export class PropertiesService {
     });
     if (!property) throw new NotFoundException('Property not found');
 
-    // If name changed, regenerate slug uniqueness
-    if (dto.name && dto.name !== property.name) {
+    // Once published the address is on websites and in sent messages, so a new name keeps it.
+    if (dto.name && dto.name !== property.name && !property.is_published) {
       property.slug = await this.generateUniqueSlug(dto.name, propertyId);
     }
 
@@ -161,11 +177,13 @@ export class PropertiesService {
     return this.propertiesRepository.save(property);
   }
 
-  async getDashboard(propertyId: string, opts: { canViewMoney?: boolean } = {}) {
+  async getDashboard(propertyId: string, opts: { canViewMoney?: boolean; canViewBookings?: boolean } = {}) {
     const canViewMoney = opts.canViewMoney === true;
+    const canViewBookings = opts.canViewBookings === true;
+    const show = (result: DashboardResult) => (canViewBookings ? result : withoutGuests(result));
     const cacheKey = `dashboard:${propertyId}:${canViewMoney ? 'money' : 'nomoney'}`;
     const cached = await this.cache.get<DashboardResult>(cacheKey);
-    if (cached) return cached;
+    if (cached) return show(cached);
 
     const property = await this.propertiesRepository.findOne({
       where: { id: propertyId },
@@ -372,7 +390,7 @@ export class PropertiesService {
     };
 
     await this.cache.set(cacheKey, result, 30);
-    return result;
+    return show(result);
   }
 
   private async roomsNeedingClean(propertyId: string, today: string): Promise<Set<string>> {

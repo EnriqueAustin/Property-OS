@@ -4,11 +4,12 @@ import {
   Logger,
   Optional,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { Payment, PaymentProvider, PaymentStatus, PaymentType } from './entities/payment.entity';
 import { PaymentSettings } from './entities/payment-settings.entity';
 import { Booking, BookingSource, BookingStatus } from '../bookings/entities/booking.entity';
@@ -19,7 +20,7 @@ import {
   reinstatedEvent,
 } from '../bookings/booking-holds';
 import { BOOKING_EVENTS } from '../bookings/events/booking.events';
-import { DEFAULT_TIMEZONE } from '../../common/dates';
+import { DEFAULT_TIMEZONE, todayIn } from '../../common/dates';
 import { Property } from '../properties/entities/property.entity';
 import {
   ConfirmEftPaymentDto,
@@ -29,17 +30,27 @@ import {
 } from './dto/create-payment.dto';
 import { UpdatePaymentSettingsDto } from './dto/payment-settings.dto';
 import {
+  PayfastUnreachableError,
   buildPayfastRedirectUrl,
-  verifyPayfastSignature,
-  isValidPayfastHost,
+  isPayfastAddress,
   validatePayfastItn,
+  verifyPayfastSignature,
 } from './utils/payfast.util';
-import { PAYMENT_EVENTS, PaymentCompletedEvent, PaymentFailedEvent } from './events/payment.events';
+import {
+  PAYMENT_EVENTS,
+  PaymentCompletedEvent,
+  PaymentFailedEvent,
+  PaymentUnmatchedEvent,
+} from './events/payment.events';
 import { computeLedger, computeLedgers, ledgerToMoney } from './utils/ledger';
 import { fromCents, toCents } from './utils/money';
 import { apiPublicBaseUrl } from './utils/urls';
 import { EmailProvider } from '../notifications/providers/email.provider';
 import { escapeHtml, safeUrl } from '../notifications/templates/html-escape.util';
+
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+const has = (value?: string | null) => !!value?.trim();
 
 @Injectable()
 export class PaymentsService {
@@ -63,217 +74,158 @@ export class PaymentsService {
   // -- PayFast: initiate redirect ---------------------------------------------
 
   async initiatePayfast(propertyId: string, dto: InitiatePayfastPaymentDto) {
-    // The public pay page sends paymentType 'snapscan' (C11): route it to SnapScan, which
-    // returns a clean 400 when SnapScan isn't enabled, and charge the balance.
-    if ((dto.paymentType as string) === 'snapscan') {
-      return this.initiateSnapscan(propertyId, { ...dto, paymentType: PaymentType.BALANCE });
-    }
-    const booking = await this.getBookingForProperty(dto.bookingId, propertyId);
     const settings = await this.getSettings(propertyId);
-
     if (!settings.payfast_enabled) {
       throw new BadRequestException('PayFast is not enabled for this property');
     }
+    return this.startPayfast(propertyId, settings, dto);
+  }
 
+  async initiateSnapscan(propertyId: string, dto: InitiatePayfastPaymentDto) {
+    const settings = await this.getSettings(propertyId);
+    if (!settings.payfast_enabled || !settings.snapscan_enabled) {
+      throw new BadRequestException('SnapScan is not enabled for this property');
+    }
+    const started = await this.startPayfast(propertyId, settings, dto, 'snapscan');
+    return { ...started, paymentMethod: 'snapscan' };
+  }
+
+  private async startPayfast(
+    propertyId: string,
+    settings: PaymentSettings,
+    dto: InitiatePayfastPaymentDto,
+    method?: 'snapscan',
+  ) {
+    if (!settings.payfast_merchant_id || !settings.payfast_merchant_key) {
+      throw new BadRequestException('PayFast is missing its merchant ID or key. Add them in Settings, Payments.');
+    }
+    const booking = await this.getBookingForProperty(dto.bookingId, propertyId);
+    if (booking.currency && booking.currency !== 'ZAR') {
+      throw new BadRequestException(`PayFast only takes rand, and this booking is in ${booking.currency}`);
+    }
     const amount = dto.amount ?? (await this.calcAmount(propertyId, booking, dto.paymentType));
 
-    const payment = this.paymentsRepo.create({
-      booking_id: booking.id,
-      property_id: propertyId,
-      amount,
-      currency: booking.currency,
-      payment_type: dto.paymentType,
-      status: PaymentStatus.PENDING,
-      provider: PaymentProvider.PAYFAST,
-    });
-    const saved = await this.paymentsRepo.save(payment);
+    const saved = await this.paymentsRepo.save(
+      this.paymentsRepo.create({
+        booking_id: booking.id,
+        property_id: propertyId,
+        amount,
+        currency: booking.currency,
+        payment_type: dto.paymentType,
+        status: PaymentStatus.PENDING,
+        provider: PaymentProvider.PAYFAST,
+        provider_data: method ? { payment_method: method } : undefined,
+      }),
+    );
 
     const { url, signature } = buildPayfastRedirectUrl(
       {
-        merchant_id: settings.payfast_merchant_id!,
-        merchant_key: settings.payfast_merchant_key!,
+        merchant_id: settings.payfast_merchant_id,
+        merchant_key: settings.payfast_merchant_key,
         ...this.payfastUrls(booking.reference_number),
-        name_first: booking.guest?.first_name || 'Guest',
-        name_last: booking.guest?.last_name || '',
+        name_first: (booking.guest?.first_name || 'Guest').slice(0, 100),
+        name_last: (booking.guest?.last_name || '').slice(0, 100),
         email_address: booking.guest?.email || '',
         m_payment_id: saved.id,
         amount: amount.toFixed(2),
         item_name: `Booking ${booking.reference_number}`,
         item_description: `${dto.paymentType} for ${booking.nights} night(s)`,
+        payment_method: method === 'snapscan' ? 'ss' : undefined,
       },
       settings.payfast_passphrase,
       settings.payfast_sandbox,
     );
 
-    saved.provider_data = { signature };
+    saved.provider_data = { ...(saved.provider_data || {}), signature };
     await this.paymentsRepo.save(saved);
 
-    return {
-      paymentId: saved.id,
-      redirectUrl: url,
-      amount,
-      sandbox: settings.payfast_sandbox,
-    };
-  }
-
-  // -- SnapScan via PayFast: initiate ------------------------------------------
-
-  async initiateSnapscan(propertyId: string, dto: InitiatePayfastPaymentDto) {
-    const booking = await this.getBookingForProperty(dto.bookingId, propertyId);
-    const settings = await this.getSettings(propertyId);
-
-    if (!settings.payfast_enabled || !settings.snapscan_enabled) {
-      throw new BadRequestException('SnapScan is not enabled for this property');
-    }
-
-    const amount = dto.amount ?? (await this.calcAmount(propertyId, booking, dto.paymentType));
-
-    const payment = this.paymentsRepo.create({
-      booking_id: booking.id,
-      property_id: propertyId,
-      amount,
-      currency: booking.currency,
-      payment_type: dto.paymentType,
-      status: PaymentStatus.PENDING,
-      provider: PaymentProvider.PAYFAST,
-      provider_data: { payment_method: 'snapscan' },
-    });
-    const saved = await this.paymentsRepo.save(payment);
-
-    const { url, signature } = buildPayfastRedirectUrl(
-      {
-        merchant_id: settings.payfast_merchant_id!,
-        merchant_key: settings.payfast_merchant_key!,
-        ...this.payfastUrls(booking.reference_number),
-        name_first: booking.guest?.first_name || 'Guest',
-        name_last: booking.guest?.last_name || '',
-        email_address: booking.guest?.email || '',
-        m_payment_id: saved.id,
-        amount: amount.toFixed(2),
-        item_name: `Booking ${booking.reference_number}`,
-        item_description: `${dto.paymentType} for ${booking.nights} night(s)`,
-        payment_method: 'sc',
-      } as any,
-      settings.payfast_passphrase,
-      settings.payfast_sandbox,
-    );
-
-    saved.provider_data = { ...saved.provider_data, signature };
-    await this.paymentsRepo.save(saved);
-
-    return {
-      paymentId: saved.id,
-      redirectUrl: url,
-      amount,
-      paymentMethod: 'snapscan',
-      sandbox: settings.payfast_sandbox,
-    };
+    return { paymentId: saved.id, redirectUrl: url, amount, sandbox: settings.payfast_sandbox };
   }
 
   // -- PayFast ITN webhook (Instant Transaction Notification) -----------------
 
+  /**
+   * Records what PayFast says happened to a payment. Returning normally tells
+   * PayFast "received"; throwing makes it send the notification again later.
+   */
   async handlePayfastItn(body: Record<string, string>, sourceIp: string) {
-    this.logger.log(`PayFast ITN received from ${sourceIp}`);
-
-    const paymentId = body.m_payment_id;
-    if (!paymentId) {
-      this.logger.warn('ITN missing m_payment_id');
+    const paymentId = body?.m_payment_id;
+    const payment = UUID.test(paymentId ?? '')
+      ? await this.paymentsRepo.findOne({ where: { id: paymentId } })
+      : null;
+    if (!payment) {
+      this.logger.warn(`ITN for unknown payment from ${sourceIp}`);
       return;
     }
-
-    const payment = await this.paymentsRepo.findOne({
-      where: { id: paymentId },
-    });
-    if (!payment) {
-      this.logger.warn(`ITN for unknown payment: ${paymentId}`);
+    if (payment.status === PaymentStatus.COMPLETED) {
+      this.logger.log(`ITN replay for already-completed payment ${paymentId}, ignored`);
       return;
     }
 
     const settings = await this.getSettings(payment.property_id);
-
-    // (e) IP allow-list. Only bypass it outside production, or when THIS
-    // property is explicitly in PayFast sandbox mode. A global sandbox flag
-    // must never open the allow-list in production.
-    const nodeEnv = this.config.get<string>('NODE_ENV') || process.env.NODE_ENV;
-    const isProduction = nodeEnv === 'production';
-    const allowIpSkip = !isProduction || settings.payfast_sandbox === true;
-    if (!allowIpSkip && !isValidPayfastHost(sourceIp)) {
-      this.logger.warn(`ITN rejected: invalid source IP ${sourceIp}`);
+    if (!settings.payfast_merchant_id || body.merchant_id !== settings.payfast_merchant_id.trim()) {
+      this.logger.warn(`ITN for payment ${paymentId} names a different merchant, rejected`);
       return;
     }
 
-    // (d) Signature check. A bad signature is rejected and logged only — it must
-    // never mutate the real payment (otherwise anyone could grief it to FAILED).
-    const signatureValid = verifyPayfastSignature(
-      body,
-      settings.payfast_passphrase,
-    );
-    if (!signatureValid) {
-      this.logger.warn(
-        `ITN signature mismatch for payment ${paymentId} — rejected, payment left unchanged`,
-      );
+    const signatureValid = verifyPayfastSignature(body, settings.payfast_passphrase);
+    const amountValid = !!body.amount_gross && toCents(body.amount_gross) === toCents(payment.amount);
+
+    let genuine: boolean;
+    try {
+      genuine = await validatePayfastItn(body, settings.payfast_sandbox);
+    } catch (err) {
+      if (!(err instanceof PayfastUnreachableError)) throw err;
+      this.logger.error(`Could not check ITN for payment ${paymentId} with PayFast: ${err.message}`);
+      throw new ServiceUnavailableException('PayFast could not be reached to check this notification');
+    }
+    if (!genuine) {
+      this.logger.warn(`PayFast did not recognise the ITN for payment ${paymentId}, rejected`);
       return;
     }
 
-    // (a) Amount must match the payment exactly (compare in cents to avoid
-    // floating-point drift). Reject any mismatch.
-    const grossRaw = body.amount_gross;
-    if (grossRaw === undefined || grossRaw === null || grossRaw === '') {
-      this.logger.warn(`ITN missing amount_gross for payment ${paymentId} — rejected`);
-      return;
-    }
-    const expectedCents = Math.round(Number(payment.amount) * 100);
-    const receivedCents = Math.round(Number(grossRaw) * 100);
-    if (!Number.isFinite(receivedCents) || receivedCents !== expectedCents) {
-      this.logger.warn(
-        `ITN amount mismatch for payment ${paymentId}: expected ${expectedCents}c, got ${grossRaw} — rejected`,
-      );
-      return;
-    }
-
-    // (b) Server-to-server validation with PayFast. Only "VALID" is trusted.
-    const serverValidated = await validatePayfastItn(body, settings.payfast_sandbox);
-    if (!serverValidated) {
-      this.logger.warn(
-        `ITN server validation failed for payment ${paymentId} — rejected`,
-      );
+    if (!signatureValid || !amountValid) {
+      const problem = signatureValid
+        ? `PayFast reported R ${body.amount_gross}, but R ${Number(payment.amount).toFixed(2)} was requested`
+        : 'the PayFast passphrase in Settings does not match the one on your PayFast account';
+      this.logger.error(`Payment ${paymentId} was not recorded: ${problem}`);
+      if (body.payment_status === 'COMPLETE') {
+        this.eventEmitter.emit(
+          PAYMENT_EVENTS.UNMATCHED,
+          new PaymentUnmatchedEvent(payment.property_id, payment.booking_id, payment.id, body.amount_gross, problem),
+        );
+      }
       return;
     }
 
-    // (c) Idempotency. A replayed ITN for an already-completed payment is
-    // acknowledged with 200 but not re-processed (no duplicate events).
-    if (payment.status === PaymentStatus.COMPLETED) {
-      this.logger.log(
-        `ITN replay for already-completed payment ${paymentId} — ignored`,
-      );
-      return;
+    // Published ranges change and proxies hide the caller, so an unknown address is
+    // only reported: PayFast itself has already vouched for the notification above.
+    if (!settings.payfast_sandbox && !(await isPayfastAddress(sourceIp))) {
+      this.logger.warn(`ITN for payment ${paymentId} came from ${sourceIp}, not a known PayFast address`);
     }
 
     const payfastStatus = body.payment_status;
     const mergedProviderData = { ...(payment.provider_data || {}), itn: body };
 
     if (payfastStatus === 'COMPLETE') {
-      // Conditional, atomic transition so two concurrent COMPLETE ITNs can't
-      // both win and double-emit. Only the row still not COMPLETED is updated.
-      const result = await this.paymentsRepo
-        .createQueryBuilder()
-        .update(Payment)
-        .set({
-          status: PaymentStatus.COMPLETED,
-          paid_at: new Date(),
-          provider_ref: body.pf_payment_id,
-          provider_data: mergedProviderData as any,
-        })
-        .where('id = :id', { id: paymentId })
-        .andWhere('status != :completed', { completed: PaymentStatus.COMPLETED })
-        .execute();
-
-      if (!result.affected) {
-        this.logger.log(
-          `ITN race for payment ${paymentId}: already completed concurrently — not re-emitting`,
-        );
-        return;
-      }
+      const recorded = await this.dataSource.transaction(async (manager) => {
+        const result = await manager
+          .createQueryBuilder()
+          .update(Payment)
+          .set({
+            status: PaymentStatus.COMPLETED,
+            paid_at: new Date(),
+            provider_ref: body.pf_payment_id,
+            provider_data: mergedProviderData as any,
+          })
+          .where('id = :id', { id: paymentId })
+          .andWhere('status != :completed', { completed: PaymentStatus.COMPLETED })
+          .execute();
+        if (!result.affected) return false;
+        await this.shareGroupDeposit(manager, payment, body.pf_payment_id);
+        return true;
+      });
+      if (!recorded) return;
 
       this.logger.log(`Payment ${paymentId} completed via PayFast`);
       this.eventEmitter.emit(
@@ -286,7 +238,7 @@ export class PaymentsService {
     payment.provider_ref = body.pf_payment_id;
     payment.provider_data = mergedProviderData;
 
-    if (payfastStatus === 'FAILED') {
+    if (payfastStatus === 'FAILED' || payfastStatus === 'CANCELLED') {
       payment.status = PaymentStatus.FAILED;
       payment.failed_at = new Date();
       await this.paymentsRepo.save(payment);
@@ -299,6 +251,55 @@ export class PaymentsService {
 
     payment.status = PaymentStatus.PROCESSING;
     await this.paymentsRepo.save(payment);
+  }
+
+  /**
+   * One card payment covers the deposit of every room in a group booking. Splits
+   * it into one payment per room, so each room's balance is right.
+   */
+  private async shareGroupDeposit(manager: EntityManager, payment: Payment, providerRef?: string) {
+    if (payment.payment_type !== PaymentType.DEPOSIT) return;
+    const rooms: { id: string; owed_cents: string }[] = await manager.query(
+      `SELECT b.id, GREATEST(ROUND(COALESCE(b.deposit_amount, 0) * 100) - COALESCE(
+                (SELECT SUM(ROUND(p.amount * 100) * CASE WHEN p.payment_type = 'refund' THEN -1 ELSE 1 END)
+                   FROM payments p
+                  WHERE p.booking_id = b.id AND p.status = 'completed' AND p.id <> $2), 0), 0)::bigint AS owed_cents
+         FROM bookings b
+        WHERE b.group_id = (SELECT group_id FROM bookings WHERE id = $1) AND b.id <> $1
+          AND (b.status <> 'cancelled' OR b.cancellation_reason LIKE 'Auto-cancelled:%')
+        ORDER BY b.group_index`,
+      [payment.booking_id, payment.id],
+    );
+    if (!rooms.length) return;
+    const [own] = await manager.query(
+      `SELECT ROUND(COALESCE(deposit_amount, 0) * 100)::bigint AS cents FROM bookings WHERE id = $1`,
+      [payment.booking_id],
+    );
+    let spare = toCents(payment.amount) - Number(own.cents);
+    const shares: Payment[] = [];
+    for (const room of rooms) {
+      const cents = Math.min(Number(room.owed_cents), spare);
+      if (cents <= 0) continue;
+      spare -= cents;
+      shares.push(
+        manager.create(Payment, {
+          booking_id: room.id,
+          property_id: payment.property_id,
+          amount: fromCents(cents),
+          currency: payment.currency,
+          payment_type: PaymentType.DEPOSIT,
+          status: PaymentStatus.COMPLETED,
+          provider: payment.provider,
+          provider_ref: providerRef,
+          provider_data: { shared_from: payment.id },
+          paid_at: new Date(),
+        }),
+      );
+    }
+    if (!shares.length) return;
+    await manager.save(Payment, shares);
+    const moved = shares.reduce((sum, s) => sum + toCents(s.amount), 0);
+    await manager.update(Payment, payment.id, { amount: fromCents(toCents(payment.amount) - moved) });
   }
 
   // -- EFT: initiate ----------------------------------------------------------
@@ -390,7 +391,7 @@ export class PaymentsService {
     if (dto.eftReference) payment.eft_reference = dto.eftReference;
     if (dto.notes) payment.notes = dto.notes;
 
-    const saved = await this.saveReceivedPayment(payment);
+    const saved = await this.saveReceivedPayment(payment, true);
     this.eventEmitter.emit(
       PAYMENT_EVENTS.COMPLETED,
       new PaymentCompletedEvent(saved.booking_id, Number(saved.amount), 'EFT'),
@@ -445,15 +446,22 @@ export class PaymentsService {
    * Stores money staff say has arrived. If the booking's hold ran out in the
    * meantime, the room is taken back in the same transaction, or a 409 says it has gone.
    */
-  private async saveReceivedPayment(payment: Payment): Promise<Payment> {
+  private async saveReceivedPayment(payment: Payment, coversGroup = false): Promise<Payment> {
     const booking = await this.bookingsRepo.findOne({
       where: { id: payment.booking_id, property_id: payment.property_id },
     });
-    if (!isAutoCancelled(booking)) return this.paymentsRepo.save(payment);
+    const save = async (manager: EntityManager) => {
+      const row = await manager.save(Payment, payment);
+      if (coversGroup) await this.shareGroupDeposit(manager, row);
+      return row;
+    };
+    if (!isAutoCancelled(booking)) {
+      return coversGroup && booking?.group_id ? this.dataSource.transaction(save) : this.paymentsRepo.save(payment);
+    }
 
     const { saved, reinstated } = await this.dataSource.transaction(async (manager) => ({
       reinstated: await reinstateAutoCancelled(manager, payment.booking_id),
-      saved: await manager.save(Payment, payment),
+      saved: await save(manager),
     }));
     for (const id of reinstated) {
       this.eventEmitter.emit(BOOKING_EVENTS.MODIFIED, reinstatedEvent(id, payment.property_id));
@@ -564,6 +572,26 @@ export class PaymentsService {
     if (dto.eftAccountType !== undefined) settings.eft_account_type = dto.eftAccountType;
     if (dto.eftHoldHours !== undefined) settings.eft_hold_hours = dto.eftHoldHours;
 
+    const missing = [
+      ...(settings.payfast_enabled
+        ? [
+            !has(settings.payfast_merchant_id) && 'PayFast merchant ID',
+            !has(settings.payfast_merchant_key) && 'PayFast merchant key',
+          ]
+        : []),
+      ...(settings.eft_enabled
+        ? [
+            !has(settings.eft_bank_name) && 'bank name',
+            !has(settings.eft_account_holder) && 'account holder',
+            !has(settings.eft_account_number) && 'account number',
+            !has(settings.eft_branch_code) && 'branch code',
+          ]
+        : []),
+    ].filter(Boolean);
+    if (missing.length) {
+      throw new BadRequestException(`Guests could not pay yet. Still needed: ${missing.join(', ')}`);
+    }
+
     await this.settingsRepo.save(settings);
     // B3: never echo decrypted secrets back to the client.
     return this.getSettingsSafe(propertyId);
@@ -594,6 +622,8 @@ export class PaymentsService {
       daysUntilCheckIn: number;
     }> = [];
     const ledgers = await computeLedgers(this.dataSource, propertyId, bookings);
+    const property = await this.propertiesRepo.findOne({ where: { id: propertyId } });
+    const today = Date.parse(todayIn(property?.timezone));
     for (const booking of bookings) {
       const l = ledgers[booking.id];
       const { totalPaid, totalRefunded, balance } = ledgerToMoney(l);
@@ -610,9 +640,7 @@ export class PaymentsService {
           balance,
           currency: booking.currency,
           balanceDueDate: booking.balance_due_date,
-          daysUntilCheckIn: Math.ceil(
-            (new Date(booking.check_in).getTime() - Date.now()) / (1000 * 60 * 60 * 24),
-          ),
+          daysUntilCheckIn: Math.round((Date.parse(booking.check_in) - today) / 86_400_000),
         });
       }
     }
@@ -636,7 +664,7 @@ export class PaymentsService {
     if (to && this.emailProvider) {
       try {
         const property = await this.propertiesRepo.findOne({ where: { id: propertyId } });
-        await this.emailProvider.send({
+        const result = await this.emailProvider.send({
           to,
           subject: `Payment link for booking ${booking.reference_number}`,
           html: this.paymentLinkEmailHtml(
@@ -647,7 +675,7 @@ export class PaymentsService {
             paymentUrl,
           ),
         });
-        emailed = true;
+        emailed = result.success;
       } catch (err: any) {
         this.logger.error(`Payment link email failed for booking ${bookingId}: ${err?.message ?? err}`);
       }
@@ -685,14 +713,22 @@ export class PaymentsService {
     `;
   }
 
-  /** Which online methods the guest pay page should offer (C11). */
+  /** Which methods a guest can really use: switched on and fully filled in. */
   async getPublicPaymentMethods(propertyId: string) {
     const s = await this.getSettings(propertyId);
+    const payfast = s.payfast_enabled && has(s.payfast_merchant_id) && has(s.payfast_merchant_key);
     return {
-      payfast: !!s.payfast_enabled,
-      snapscan: !!s.payfast_enabled && !!s.snapscan_enabled,
-      eft: !!s.eft_enabled,
+      payfast: !!payfast,
+      snapscan: !!payfast && !!s.snapscan_enabled,
+      eft: !!s.eft_enabled && has(s.eft_account_number),
+      testMode: !!payfast && !!s.payfast_sandbox,
     };
+  }
+
+  /** What a guest should pay next: the deposit while it is outstanding, then the balance. */
+  async nextPaymentType(booking: Booking): Promise<PaymentType> {
+    if (booking.status !== BookingStatus.PENDING) return PaymentType.BALANCE;
+    return (await this.depositOwedCents(booking)) > 0 ? PaymentType.DEPOSIT : PaymentType.BALANCE;
   }
 
   // -- Helpers ----------------------------------------------------------------
@@ -708,7 +744,7 @@ export class PaymentsService {
 
   /**
    * Amount to charge for an online payment (C4):
-   *   deposit -> stored booking deposit (legacy fallback 50% of room total)
+   *   deposit -> what is still owed on the deposit, for every room of a group (legacy fallback 50% of room total)
    *   balance -> outstanding ledger balance (room + folio - discounts - payments + refunds)
    *   full    -> ledger total (room + folio - discounts)
    * Rejects a zero/negative balance and any other type (e.g. refund) with a 400.
@@ -721,8 +757,11 @@ export class PaymentsService {
     if (paymentType === PaymentType.DEPOSIT) {
       // Use the deposit stored at booking time (property deposit_percentage).
       // Fall back to 50% only for legacy bookings created before it was persisted.
-      const stored = Number(booking.deposit_amount);
-      if (stored > 0) return stored;
+      if (Number(booking.deposit_amount) > 0) {
+        const owed = await this.depositOwedCents(booking);
+        if (owed <= 0) throw new BadRequestException('The deposit for this booking has already been paid');
+        return fromCents(owed);
+      }
       return Math.ceil(Number(booking.total_price) * 0.5 * 100) / 100;
     }
     if (paymentType !== PaymentType.BALANCE && paymentType !== PaymentType.FULL) {
@@ -734,6 +773,22 @@ export class PaymentsService {
       throw new BadRequestException('This booking has no outstanding balance');
     }
     return fromCents(ledger.balanceCents);
+  }
+
+  private async depositOwedCents(booking: Booking): Promise<number> {
+    const rooms = booking.group_id
+      ? (await this.bookingsRepo.find({ where: { group_id: booking.group_id } })).filter(
+          (b) => b.id === booking.id || b.status !== BookingStatus.CANCELLED,
+        )
+      : [booking];
+    const received = await this.paymentsRepo.find({
+      where: { booking_id: In(rooms.map((b) => b.id)), status: PaymentStatus.COMPLETED },
+    });
+    const paid = received.reduce(
+      (sum, p) => sum + (p.payment_type === PaymentType.REFUND ? -1 : 1) * toCents(p.amount),
+      0,
+    );
+    return rooms.reduce((sum, b) => sum + toCents(b.deposit_amount || 0), 0) - paid;
   }
 
   /**

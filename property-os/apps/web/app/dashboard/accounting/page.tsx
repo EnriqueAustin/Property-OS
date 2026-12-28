@@ -6,6 +6,7 @@ import { Button, DataList, Dialog, EmptyState, ErrorState, Notice, PageHeader, P
 import type { Tone } from '../../components/ui';
 import { useAuth } from '../../lib/auth-context';
 import { api } from '../../lib/api';
+import { useFeatures } from '../../lib/features';
 import { formatDateTime } from '../../lib/format';
 
 interface AccountingConnection {
@@ -47,7 +48,9 @@ const entityLabel = (e: string) => e.replace(/_/g, ' ').replace(/^./, (c) => c.t
 export default function AccountingPage() {
   const { property, can } = useAuth();
   const propertyId = property?.id;
-  const canManage = can('accounting:manage');
+  const features = useFeatures();
+  const available = PROVIDERS.filter((p) => features?.accounting.includes(p.value));
+  const canManage = can('accounting:manage') && available.length > 0;
   const [connections, setConnections] = useState<AccountingConnection[] | null>(null);
   const [logs, setLogs] = useState<SyncLog[] | null>(null);
   const [error, setError] = useState('');
@@ -157,7 +160,9 @@ export default function AccountingPage() {
           <SkeletonRows rows={2} />
         ) : connections.length === 0 ? (
           <EmptyState title="Nothing connected yet" action={canManage ? <Button onClick={() => setConnectOpen(true)}>Connect software</Button> : undefined}>
-            Connect Xero, Sage, QuickBooks, Zoho Books or FreshBooks and invoices and payments can be sent across.
+            {features && available.length === 0
+              ? 'No accounting software can be connected yet. You can download invoices and payments under Data export for your bookkeeper.'
+              : 'Connect your accounting software and invoices and payments can be sent across.'}
           </EmptyState>
         ) : (
           <ul className="divide-y divide-border">

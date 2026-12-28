@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { COMPANY } from '../../lib/company';
 
 export const metadata: Metadata = {
   title: 'Contact',
@@ -7,16 +8,16 @@ export const metadata: Metadata = {
 };
 
 const CHANNELS = [
-  { title: 'Sales & general', value: '[sales@yourdomain.co.za]', note: 'Questions about plans, demos and onboarding.' },
-  { title: 'Support', value: '[support@yourdomain.co.za]', note: 'For existing customers needing a hand.' },
-  { title: 'Privacy / Information Officer', value: '[privacy@yourdomain.co.za]', note: 'POPIA requests, data access and erasure.' },
+  { title: 'Sales & general', value: COMPANY.salesEmail, note: 'Questions about plans, demos and onboarding.' },
+  { title: 'Support', value: COMPANY.supportEmail, note: 'For existing customers needing a hand.' },
+  { title: 'Privacy / Information Officer', value: COMPANY.privacyEmail, note: 'POPIA requests, data access and erasure.' },
 ];
 
 const DETAILS = [
-  ['Company', '[Company Name] (Pty) Ltd'],
-  ['Registration no.', '[Company registration number]'],
-  ['Registered address', '[Registered business address]'],
-  ['Information Officer', '[Information Officer name & contact]'],
+  ['Company', COMPANY.name],
+  ['Registration no.', COMPANY.registration],
+  ['Registered address', COMPANY.address],
+  ['Information Officer', `${COMPANY.informationOfficer}, ${COMPANY.privacyEmail}`],
 ];
 
 export default function ContactPage() {

@@ -11,7 +11,7 @@ import { generateBookingReference } from '../bookings/booking-reference';
 import { PricingService } from '../pricing/pricing.service';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, In, Like, Repository } from 'typeorm';
 import { randomBytes } from 'crypto';
 import { Channel, ChannelStatus, ChannelType } from './entities/channel.entity';
 import { ChannelMapping } from './entities/channel-mapping.entity';
@@ -458,6 +458,7 @@ export class ChannelsService {
       return 'skipped';
     }
     if (isCancelled) return 'skipped';
+    if (await this.adoptImportedBooking(channel, event)) return 'skipped';
 
     const checkIn = event.dtstart;
     const checkOut = event.dtend;
@@ -624,6 +625,30 @@ export class ChannelsService {
   }
 
   /**
+   * A stay the owner brought in from a file also appears in the calendar feed.
+   * Links the two, so the feed doesn't book the same guest a second room.
+   */
+  private async adoptImportedBooking(channel: Channel, event: ICalEvent): Promise<boolean> {
+    const roomTypeIds = (channel.mappings || []).filter((m) => m.is_active).map((m) => m.room_type_id);
+    if (!roomTypeIds.length) return false;
+    const booking = await this.bookingsRepo.findOne({
+      where: {
+        property_id: channel.property_id,
+        source: CHANNEL_TO_SOURCE[channel.type],
+        source_ref: Like('import:%'),
+        check_in: event.dtstart,
+        check_out: event.dtend,
+        status: In([BookingStatus.CONFIRMED, BookingStatus.PENDING, BookingStatus.CHECKED_IN]),
+        room: { room_type_id: In(roomTypeIds) },
+      },
+      order: { reference_number: 'ASC' },
+    });
+    if (!booking) return false;
+    await this.bookingsRepo.update(booking.id, { source_ref: event.uid });
+    return true;
+  }
+
+  /**
    * B19: future, still-active bookings this feed created (same source, a UID
    * in source_ref, not a Channex booking) whose UID no longer appears.
    */
@@ -634,6 +659,7 @@ export class ChannelsService {
       .where('b.property_id = :pid', { pid: channel.property_id })
       .andWhere('b.source = :source', { source: CHANNEL_TO_SOURCE[channel.type] })
       .andWhere('b.source_ref IS NOT NULL')
+      .andWhere("b.source_ref NOT LIKE 'import:%'")
       .andWhere('b.status IN (:...statuses)', {
         statuses: [BookingStatus.CONFIRMED, BookingStatus.PENDING],
       })

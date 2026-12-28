@@ -7,9 +7,9 @@ import { Button, DataList, Dialog, Field, Input, LinkButton, Money, Notice, Page
 import { api } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
 import { formatDate } from '../../lib/format';
+import { API_URL } from '../../lib/api-url';
 import { errorText } from '../_catalog/use-load';
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
+import { EraseGuestForm, GuestDataRequests } from './guest-data-requests';
 
 interface Guest {
   id: string;
@@ -36,7 +36,7 @@ interface GuestBooking {
   roomType?: string;
 }
 
-interface GuestDetail extends Guest {
+interface GuestDetail extends Pick<Guest, 'id' | 'first_name' | 'last_name' | 'email' | 'phone' | 'country' | 'notes'> {
   bookings: GuestBooking[];
 }
 
@@ -58,7 +58,8 @@ export default function GuestsPage() {
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
   const [error, setError] = useState('');
-  const [openId, setOpenId] = useState<string | null>(null);
+  const [open, setOpen] = useState<Guest | null>(null);
+  const [erasedNotice, setErasedNotice] = useState('');
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -99,6 +100,8 @@ export default function GuestsPage() {
         }
       />
 
+      {erasedNotice && <Notice tone="positive">{erasedNotice}</Notice>}
+
       <Field label="Search" className="max-w-md">
         <div className="relative">
           <Search size={16} aria-hidden className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
@@ -114,7 +117,7 @@ export default function GuestsPage() {
           loading={!rows && !error}
           error={error}
           onRetry={load}
-          onOpen={(g) => setOpenId(g.id)}
+          onOpen={(g) => { setErasedNotice(''); setOpen(g); }}
           openLabel={(g) => `Open ${fullName(g)}`}
           empty={query ? { title: 'No guests match', body: 'Try a different name, email or phone number.' } : { title: 'No guests yet', body: 'Guests are added when you make a booking.' }}
           columns={[
@@ -148,17 +151,42 @@ export default function GuestsPage() {
         )}
       </Panel>
 
-      {openId && propertyId && (
-        <GuestDialog propertyId={propertyId} guestId={openId} canEdit={can('guests:manage')} onClose={() => setOpenId(null)} onSaved={() => void load()} />
+      {open && propertyId && (
+        <GuestDialog
+          propertyId={propertyId}
+          summary={open}
+          canEdit={can('guests:manage')}
+          canHandleData={can('data:export')}
+          onClose={() => setOpen(null)}
+          onSaved={() => void load()}
+          onErased={() => {
+            setOpen(null);
+            setErasedNotice("The guest's personal details were erased.");
+            void load();
+          }}
+        />
       )}
     </div>
   );
 }
 
-function GuestDialog({ propertyId, guestId, canEdit, onClose, onSaved }: { propertyId: string; guestId: string; canEdit: boolean; onClose: () => void; onSaved: () => void }) {
+interface GuestDialogProps {
+  propertyId: string;
+  /** The row they were opened from, which has the totals. */
+  summary: Guest;
+  canEdit: boolean;
+  canHandleData: boolean;
+  onClose: () => void;
+  onSaved: () => void;
+  onErased: () => void;
+}
+
+function GuestDialog({ propertyId, summary, canEdit, canHandleData, onClose, onSaved, onErased }: GuestDialogProps) {
+  const guestId = summary.id;
   const [guest, setGuest] = useState<GuestDetail | null>(null);
   const [error, setError] = useState('');
   const [editing, setEditing] = useState(false);
+  const [erasing, setErasing] = useState(false);
   const [form, setForm] = useState({ first_name: '', last_name: '', email: '', phone: '', country: '', notes: '' });
   const [saveError, setSaveError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -204,11 +232,13 @@ function GuestDialog({ propertyId, guestId, canEdit, onClose, onSaved }: { prope
   };
 
   return (
-    <Dialog open onClose={onClose} title={guest ? fullName(guest) : 'Guest'} wide>
+    <Dialog open onClose={onClose} title={!guest ? 'Guest' : erasing ? `Erase ${fullName(guest)}'s data?` : fullName(guest)} wide>
       {error ? (
         <Notice tone="critical" action={<Button size="sm" variant="secondary" onClick={load}>Try again</Button>}>{error}</Notice>
       ) : !guest ? (
         <div role="status" aria-label="Loading" className="space-y-3"><Skeleton className="h-6 w-1/2" /><Skeleton className="h-24 w-full" /></div>
+      ) : erasing ? (
+        <EraseGuestForm propertyId={propertyId} guest={guest} onCancel={() => setErasing(false)} onErased={onErased} />
       ) : editing ? (
         <form onSubmit={save} noValidate className="space-y-4">
           {saveError && <Notice tone="critical">{saveError}</Notice>}
@@ -229,8 +259,8 @@ function GuestDialog({ propertyId, guestId, canEdit, onClose, onSaved }: { prope
         <div className="space-y-5">
           <div className="space-y-1 text-sm">
             <p className="flex flex-wrap items-center gap-2">
-              {guest.isRepeatGuest && <Status value="repeat" label="Repeat guest" tone="positive" />}
-              <span>{stays(guest.stayCount)}, <Money amount={guest.totalSpent} /> booked in total</span>
+              {summary.isRepeatGuest && <Status value="repeat" label="Repeat guest" tone="positive" />}
+              <span>{stays(summary.stayCount)}, <Money amount={summary.totalSpent} /> booked in total</span>
             </p>
             {guest.phone && <p><a className="inline-flex min-h-11 items-center text-primary underline" href={`tel:${guest.phone}`}>{guest.phone}</a></p>}
             {guest.email && <p><a className="inline-flex min-h-11 items-center break-all text-primary underline" href={`mailto:${guest.email}`}>{guest.email}</a></p>}
@@ -260,6 +290,7 @@ function GuestDialog({ propertyId, guestId, canEdit, onClose, onSaved }: { prope
               </ul>
             )}
           </div>
+          {canHandleData && <GuestDataRequests propertyId={propertyId} guest={guest} onErase={() => setErasing(true)} />}
         </div>
       )}
     </Dialog>

@@ -1,4 +1,4 @@
-import { IsEmail, IsOptional, IsString, Length, Matches, MinLength } from 'class-validator';
+import { IsEmail, IsOptional, IsString, Length, Matches, MaxLength, MinLength } from 'class-validator';
 import { Transform } from 'class-transformer';
 
 const normalizeEmail = ({ value }: { value: unknown }) =>
@@ -97,8 +97,15 @@ export class ChangePasswordDto {
   newPassword: string;
 }
 
+export class InvitationTokenDto {
+  @IsString()
+  @MaxLength(200)
+  token: string;
+}
+
 export class AcceptInviteDto {
   @IsString()
+  @MaxLength(200)
   token: string;
 
   @IsString()

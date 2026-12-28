@@ -85,7 +85,7 @@ export function AcceptForm({ quote, submitting, error, onAccept }: AcceptFormPro
         <Button className="w-full" onClick={submit} loading={submitting}>
           {holds ? `Accept and hold the room, deposit ${formatCurrency(quote.depositAmount, quote.currency)}` : `Accept and book, ${formatCurrency(quote.total, quote.currency)}`}
         </Button>
-        {holds && <p className="text-center text-sm text-muted">Nothing is charged yet. You pay the deposit on the next page, and the booking is confirmed once it is paid.</p>}
+        {holds && <p className="text-center text-sm text-muted">Nothing is charged yet. The next page shows how to pay the deposit, and the booking is confirmed once it is paid.</p>}
       </div>
     </Panel>
   );

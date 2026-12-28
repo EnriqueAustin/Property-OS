@@ -10,7 +10,7 @@
 # Runs as a non-root user with a health check on the home route.
 
 # ---- base -------------------------------------------------------------------
-FROM node:20-alpine AS base
+FROM node:24-alpine AS base
 WORKDIR /app
 RUN apk add --no-cache libc6-compat
 
@@ -20,14 +20,19 @@ COPY package.json package-lock.json turbo.json ./
 COPY apps/web/package.json ./apps/web/package.json
 COPY apps/api/package.json ./apps/api/package.json
 COPY packages ./packages
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci --fetch-retries=5 --workspace=web --include-workspace-root
 
 # ---- build ------------------------------------------------------------------
 FROM deps AS build
 COPY . .
 # Public, build-time API URL is baked into the client bundle; pass at build.
 ARG NEXT_PUBLIC_API_URL
+ARG NEXT_PUBLIC_SITE_URL
+ARG NEXT_PUBLIC_UPLOADS_URL
 ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
+ENV NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL}
+ENV NEXT_PUBLIC_UPLOADS_URL=${NEXT_PUBLIC_UPLOADS_URL}
+RUN test -n "$NEXT_PUBLIC_API_URL" || (echo "Set the NEXT_PUBLIC_API_URL build argument" && exit 1)
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN npx turbo run build --filter=web
 

@@ -1,8 +1,9 @@
 import { LinkButton, Panel, Status } from '../../components/ui';
 import type { Tone } from '../../components/ui';
 import type { Channel } from './types';
+import { useFeatures } from '../../lib/features';
 
-function channexState(channels: Channel[]): { label: string; tone: Tone; text: string } {
+function channexState(channels: Channel[], available: boolean): { label: string; tone: Tone; text: string } {
   const channex = channels.find((c) => c.type === 'channex');
   if (channex?.channex_property_id) {
     return { label: 'Connected', tone: 'positive', text: 'Your Channex property is linked. Open the setup page to check rooms and run a sync.' };
@@ -11,14 +12,15 @@ function channexState(channels: Channel[]): { label: string; tone: Tone; text: s
     return { label: 'Needs linking', tone: 'attention', text: 'The Channex channel exists but is not linked to a Channex property yet. Finish it on the setup page.' };
   }
   return {
-    label: 'Not set up',
+    label: available ? 'Not set up' : 'Not available yet',
     tone: 'neutral',
-    text: 'Channex is a channel manager that can pass prices, availability and bookings to Booking.com and Airbnb. It needs a Channex account key to be set on the server first.',
+    text: 'Channex is a channel manager that can pass prices, availability and bookings to Booking.com and Airbnb.',
   };
 }
 
 export function Overview({ channels }: { channels: Channel[] }) {
-  const channex = channexState(channels);
+  const available = !!useFeatures()?.channex;
+  const channex = channexState(channels, available);
   const feeds = channels.filter((c) => c.type !== 'channex');
   const rows: { name: string; status: string; tone: Tone; text: string }[] = [
     {
@@ -32,13 +34,13 @@ export function Overview({ channels }: { channels: Channel[] }) {
       name: 'Booking.com and Airbnb directly',
       status: 'Not available yet',
       tone: 'neutral',
-      text: 'There is no direct link to either site yet. Use their calendar feed below, or connect them through Channex.',
+      text: `There is no direct link to either site yet. Use their calendar feed below${available ? ', or connect them through Channex' : ''}.`,
     },
   ];
   return (
     <Panel
       title="What can be connected"
-      actions={<LinkButton href="/dashboard/channels/channex" variant="secondary" size="sm">Channex setup</LinkButton>}
+      actions={available && <LinkButton href="/dashboard/channels/channex" variant="secondary" size="sm">Channex setup</LinkButton>}
     >
       <dl className="divide-y divide-border">
         {rows.map((r) => (

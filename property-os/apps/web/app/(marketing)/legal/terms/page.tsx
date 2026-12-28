@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { COMPANY } from '../../../lib/company';
 import Link from 'next/link';
 import LegalShell from '../../../components/marketing/legal-shell';
 
@@ -12,11 +13,11 @@ const h2 = 'text-lg font-semibold text-ink pt-2';
 
 export default function TermsPage() {
   return (
-    <LegalShell title="Terms of Service" updated="[Insert date]">
+    <LegalShell title="Terms of Service" updated={COMPANY.legalPagesUpdated}>
       <p>
         These Terms of Service (&ldquo;Terms&rdquo;) govern your access to and use of the Property OS platform, websites
-        and services (the &ldquo;Service&rdquo;), operated by [Company Name] (Pty) Ltd, registration number
-        [Company registration number], of [Registered business address] (&ldquo;Property OS&rdquo;, &ldquo;we&rdquo;,
+        and services (the &ldquo;Service&rdquo;), operated by {COMPANY.name}, registration number
+        {COMPANY.registration}, of {COMPANY.address} (&ldquo;Property OS&rdquo;, &ldquo;we&rdquo;,
         &ldquo;us&rdquo;). By creating an account or using the Service you agree to these Terms.
       </p>
 
@@ -109,7 +110,7 @@ export default function TermsPage() {
 
       <h2 className={h2}>13. Contact</h2>
       <p>
-        Questions about these Terms: [legal@yourdomain.co.za]. See also our{' '}
+        Questions about these Terms: {COMPANY.legalEmail}. See also our{' '}
         <Link href="/legal/privacy" className="text-primary hover:underline">Privacy Policy</Link>.
       </p>
     </LegalShell>

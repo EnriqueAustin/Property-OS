@@ -1,3 +1,5 @@
+import { photoUrl } from '../../lib/api-url';
+
 export function PhotoStrip({ photos, label }: { photos: string[]; label: string }) {
   if (photos.length === 0) return null;
   return (
@@ -10,7 +12,7 @@ export function PhotoStrip({ photos, label }: { photos: string[]; label: string 
       >
         {photos.map((src) => (
           // eslint-disable-next-line @next/next/no-img-element -- owner-supplied photo URLs from any host
-          <img key={src} src={src} alt={label} loading="lazy" className="h-48 min-w-full snap-center object-cover sm:h-56" />
+          <img key={src} src={photoUrl(src)} alt={label} loading="lazy" className="h-48 min-w-full snap-center object-cover sm:h-56" />
         ))}
       </div>
       {photos.length > 1 && <p className="px-4 pt-2 text-xs text-muted">{photos.length} photos. Swipe to see more.</p>}

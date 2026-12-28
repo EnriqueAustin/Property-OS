@@ -1,16 +1,6 @@
-# Production-ish compose for PropertyOS (audit P1).
-#
-# Postgres is intentionally NOT defined here: production uses a managed Postgres
-# with automated backups + PITR (see docs/DEPLOYMENT.md). Point DB_HOST at that
-# managed instance. There is no pgAdmin and there are NO default passwords —
-# every secret comes from an env file that is never committed:
-#
-#   cp apps/api/.env.example .env.prod   # then fill in real secrets
-#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
-#
-# Run migrations as a one-off release step before/at deploy:
-#   docker compose -f docker-compose.prod.yml --env-file .env.prod \
-#     run --rm api npm run migration:run:prod
+# Production on one server: the API, the web app, Redis and HTTPS. Postgres is
+# not here, because it needs a managed service with point-in-time recovery.
+# docs/DEPLOYMENT.md has the steps.
 
 services:
   api:
@@ -27,8 +17,12 @@ services:
       # Redis runs in-compose; override to a managed Redis by changing these.
       REDIS_HOST: ${REDIS_HOST:-redis}
       REDIS_PORT: ${REDIS_PORT:-6379}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - uploads:/app/apps/api/uploads
+      - ./deploy/certs:/certs:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -44,15 +38,17 @@ services:
       context: .
       dockerfile: apps/web/Dockerfile
       args:
-        # Public API URL baked into the client bundle at build time.
-        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+        # Built into the pages, so a change needs a new build.
+        NEXT_PUBLIC_API_URL: ${API_URL:?set API_URL in .env.prod}
+        NEXT_PUBLIC_SITE_URL: ${FRONTEND_URL:?set FRONTEND_URL in .env.prod}
+        NEXT_PUBLIC_UPLOADS_URL: ${S3_PUBLIC_BASE_URL:-}
     image: propertyos-web:latest
     restart: unless-stopped
     environment:
       NODE_ENV: production
       PORT: 3000
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - api
     healthcheck:
@@ -65,10 +61,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    # Persist to disk. NOTE: no port is published, so Redis is only reachable on
-    # the internal compose network. For a managed Redis with AUTH/TLS instead,
-    # point REDIS_HOST/REDIS_PORT (and add REDIS_PASSWORD support in the client —
-    # see docs/DEPLOYMENT.md) at it and drop this service.
+    # No port is published, so only the containers here can reach it.
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
@@ -78,5 +71,24 @@ services:
       timeout: 5s
       retries: 5
 
+  # Gets and renews the HTTPS certificates by itself once both names point here.
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      FRONTEND_URL: ${FRONTEND_URL}
+      API_URL: ${API_URL}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - web
+      - api
+
 volumes:
+  uploads:
+  caddy_data:
   redis_data:

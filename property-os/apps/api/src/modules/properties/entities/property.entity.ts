@@ -29,6 +29,10 @@ export class Property {
   @Column({ type: 'varchar', length: 50 })
   property_type: string;
 
+  /** Set only when the business is VAT-registered. Without it, invoices charge no VAT. */
+  @Column({ type: 'varchar', length: 20, nullable: true })
+  vat_number: string | null;
+
   @Column({ type: 'varchar', length: 255, nullable: true })
   address_line1: string;
 
